@@ -31,8 +31,8 @@ ulimit -c 0 2>/dev/null || true
 # RELEASE VERSION METADATA
 # ======================================
 SCRIPT_NAME="bash4llm"
-SCRIPT_VERSION="2.9.0.0"
-SCRIPT_DATE="2026-12-20"
+SCRIPT_VERSION="2.8.5.3"
+SCRIPT_DATE="2026-08-16"
 
 # Core Provider API Contract Version
 BASH4LLM_SUPPORTED_PROVIDER_API=1
@@ -3269,17 +3269,27 @@ _update_thread_index() {
 
 _thread_delete_locked() {
   local tid="$1" tfile="$2" mfile="$3" ifile="$4" t_idx="$5"
+  if [ -L "$t_idx" ]; then
+    log_error "SEC" "Temporary thread index file is a symlink: $t_idx"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
   rm -f -- "$tfile" 2>/dev/null || true
   rm -f -- "${tfile}.concurrency.lock" 2>/dev/null || true
   rm -rf -- "${tfile}.concurrency.lockdir" 2>/dev/null || true
   rm -f -- "$mfile" 2>/dev/null || true
 
+  if [ -L "$ifile" ]; then
+    log_error "SEC" "Thread index file is a symlink: $ifile"
+    rm -f -- "$t_idx" 2>/dev/null || true
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
   if [ -f "$ifile" ]; then
-    if jq --arg tid "$tid" ".threads = (.threads - [\$tid])" "$ifile" > "$t_idx" 2>/dev/null; then
-      mv -f "$t_idx" "$ifile" 2>/dev/null
+    if jq --arg tid "$tid" '.threads = ((.threads // []) - [$tid])' "$ifile" > "$t_idx" 2>/dev/null; then
+      chmod 600 "$t_idx" 2>/dev/null || true
+      mv -f -- "$t_idx" "$ifile" 2>/dev/null
       chmod 600 "$ifile" 2>/dev/null || true
     else
-      rm -f "$t_idx" 2>/dev/null || true
+      rm -f -- "$t_idx" 2>/dev/null || true
     fi
   fi
 }
@@ -3295,12 +3305,15 @@ thread_delete_core() {
   local thread_file="${THREAD_DIR:-${BASH4LLM_HISTORY_DIR:-.}/threads}/${tid}.ndjson"
   local meta_file="${BASH4LLM_CONFIG_DIR%/}/ui_state/threads/${tid}.json"
   local idx_file="${BASH4LLM_CONFIG_DIR%/}/ui_state/threads/index.json"
-  local tmp_idx=""
+  local tmp_idx="" del_rc=0
 
-  tmp_idx="${BASH4LLM_TMPDIR%/}/idx_del.$$.tmp"
+  tmp_idx="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" idx_del 2>/dev/null)" || return "$BASH4LLM_ERR_TMP"
 
-  lock_exec "$HISTORY_LOCK" 10 -- _thread_delete_locked "$tid" "$thread_file" "$meta_file" "$idx_file" "$tmp_idx"
-  rm -f "$tmp_idx" 2>/dev/null || true
+  lock_exec "$HISTORY_LOCK" 10 -- _thread_delete_locked "$tid" "$thread_file" "$meta_file" "$idx_file" "$tmp_idx" || del_rc=$?
+  rm -f -- "$tmp_idx" 2>/dev/null || true
+  if [ "$del_rc" -ne 0 ]; then
+    return "$del_rc"
+  fi
 
   if type thread_cache_invalidate >/dev/null 2>&1; then
     thread_cache_invalidate "$tid" >/dev/null 2>&1 || true
@@ -4699,7 +4712,7 @@ validate_key_groq() {
   if type _mktemp_in_dir >/dev/null 2>&1; then
     tmpout="$(_mktemp_in_dir "$BASH4LLM_TMPDIR" 2>/dev/null || true)"
   fi
-  [ -n "$tmpout" ] || tmpout="$(_tmpf file "$BASH4LLM_TMPDIR" groq-key-diag 2>/dev/null || mktemp "${BASH4LLM_TMPDIR}/groq-key-diag.XXXXXX")"
+  [ -n "$tmpout" ] || tmpout="$(_tmpf file "$BASH4LLM_TMPDIR" groq-key-diag 2>/dev/null)" || return "${BASH4LLM_ERR_TMP:-15}"
   errf="${tmpout}.err"
 
   # Execute API key validation GET request through the secure authoritative path
@@ -5513,6 +5526,24 @@ finalize_and_output() {
     return "$BASH4LLM_ERR_TMP"
   fi
 
+  if [ -n "${OUT_PATH:-}" ] && { [ "$mode" = "text" ] || [ "$mode" = "raw" ]; } && [ "${FORCE_SAVE_MODE:-}" != "nosave" ]; then
+    local _out_norm="${OUT_PATH%/}" _out_parent=""
+    [ -z "$_out_norm" ] && _out_norm="/"
+    if [ -L "$_out_norm" ]; then
+      log_error "SEC" "Symbolic link detected on --out path: $OUT_PATH"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    _out_parent="$(dirname "$_out_norm")"
+    if [ -L "${_out_parent%/}" ]; then
+      log_error "SEC" "Symbolic link detected on --out parent directory: $_out_parent"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    if [ -e "$_out_norm" ] && [ ! -d "$_out_norm" ] && [ ! -f "$_out_norm" ]; then
+      log_error "SEC" "Unsafe non-regular file type on --out path: $OUT_PATH"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+  fi
+
   # Print a safe terminal-only separation newline to stderr to prevent visual clutter
   if [ "${QUIET:-0}" -ne 1 ] && [ -t 2 ]; then
     printf '\n' >&2
@@ -5550,7 +5581,18 @@ finalize_and_output() {
         dest_dir="$BASH4LLM_HISTORY_DIR"
         dest_path="$dest_dir/$(date +%Y%m%d-%H%M%S)-groq-output-$$.txt"
       fi
+      if [ -L "${dest_dir%/}" ]; then
+        log_error "SEC" "Symbolic link detected on output directory: $dest_dir"
+        return "${BASH4LLM_ERR_SEC:-17}"
+      fi
       safe_mkdir "$dest_dir" 700
+      if [ -z "$OUT_PATH" ]; then
+        chmod 700 "$dest_dir" 2>/dev/null || true
+      fi
+      if [ -L "$dest_path" ] || { [ -e "$dest_path" ] && [ ! -f "$dest_path" ]; }; then
+        log_error "SEC" "Symbolic link or non-regular file detected on output path: $dest_path"
+        return "${BASH4LLM_ERR_SEC:-17}"
+      fi
 
       if [ -z "${RUN_TMPDIR:-}" ] || [ ! -d "$RUN_TMPDIR" ]; then
         log_error "TMP" "cannot create or access RUN_TMPDIR ($BASH4LLM_TMPDIR). Aborting."
@@ -5559,8 +5601,9 @@ finalize_and_output() {
 
       tmp_save="$(_tmpf file "$RUN_TMPDIR" save.tmp 2>/dev/null)" || return "$BASH4LLM_ERR_TMP"
       printf '%s\n' "$text" > "$tmp_save" 2>/dev/null || { rm -f "$tmp_save" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+      chmod 600 "$tmp_save" 2>/dev/null || true
 
-      lock_exec "$HISTORY_LOCK" 10 -- mv -f "$tmp_save" "$dest_path" || { rm -f "$tmp_save" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+      lock_exec "$HISTORY_LOCK" 10 -- mv -f -- "$tmp_save" "$dest_path" || { rm -f "$tmp_save" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
       chmod 600 "$dest_path" 2>/dev/null || true
     fi
   fi
