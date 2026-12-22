@@ -11,34 +11,35 @@
 # ======================================
 # Single file, Idempotent, Transparent, Optional Extras
 # --------------------------------------
-# TARGET OS:
+# TARGET OS (Termux empirically verified; others theoretical until validated):
 # GNU/Linux (Debian, Ubuntu, Fedora & derivatives)
 # macOS (Apple Silicon/Intel): Homebrew bash >= 4.0 (/bin/bash 3.2 excluded)
 # Windows: WSL 2 (managed dirs on Tier-1 ext4/tmpfs only; Tier-2 drvfs/9p/
 #   virtiofs forbidden) | Cygwin (per-mount acl/noacl; UNC // rejected)
 # Android: Termux (app-private storage)
-# BSD (FreeBSD, OpenBSD, NetBSD, DragonFly)
+# BSD: FreeBSD, OpenBSD (>= 7.8 for base head -c), NetBSD, DragonFly BSD
 #
 # REQUIREMENTS:
-# Runtime : bash >= 4.0 | Builtin: printf | stat (gstat fallback, GNU/BSD)
-# Core (29 via type -P): bash jq curl mktemp base64 find awk sed grep tr sort
-#   head wc tee date mv chmod cp rm cat basename dirname id mkdir touch sleep
-#   uname cut tail  (probes: jq >= 1.6 --rawfile [>= 1.8.2 rec., CVE-2026-49839],
-#   head -c, sed -E, mktemp -d; xargs/rmdir removed)
-# On-demand: stty (TTY secret input), comm (external providers),
-#   sha256sum|openssl|shasum, openssl (Vault/Ed25519), ssh-keygen,
-#   readlink (macOS /var), flock (optional; BSD/macOS/Termux use lockdir)
+# Core start: Runtime bash >= 4.0 | Builtin printf | stat (gstat fallback, GNU/BSD)
+#   29 PATH executables (type -P, incl. bash for subshells/exec): bash jq curl
+#   mktemp base64 find awk sed grep tr sort head wc tee date mv chmod cp rm
+#   cat basename dirname id mkdir touch sleep uname cut tail
+#   Boot probes: jq >= 1.6 --rawfile [>= 1.8.2 rec., CVE-2026-49839], head -c, sed -E, mktemp -d
+# Feature/On-demand: stty (TTY input), comm (external providers),
+#   openssl >= 1.1.1/3+ with -rawin (signed extras & Vault; see _resolve_openssl_bin),
+#   readlink (macOS /var), sha256sum|openssl|shasum (SHA-256), ssh-keygen (SSHSIG),
+#   flock (Linux/WSL2/Cygwin; Termux/macOS/BSD use lockdir)
 #
 # PER-OS PACKAGES & VARIANTS:
-#   Debian/Ubuntu (WSL 2): apt: bash coreutils findutils mawk sed grep curl jq util-linux openssl ca-certificates
+#   Debian/Ubuntu (WSL 2): apt: bash coreutils findutils mawk sed grep curl jq util-linux openssl ca-certificates (Ubuntu 26.04 uutils fallback: coreutils-from-gnu)
 #   Fedora (WSL 2)       : dnf: bash coreutils findutils gawk sed grep curl jq util-linux openssl ca-certificates
-#   macOS (Homebrew)     : brew: bash jq curl (brew bin before /bin; coreutils optional)
+#   macOS (Homebrew)     : brew: bash jq curl (brew bin before /bin); + openssl@3 for signed extras/Vault
 #   Cygwin               : setup: bash coreutils findutils gawk sed grep curl jq util-linux openssl ca-certificates
 #   Termux (Android)     : pkg: bash coreutils findutils gawk sed grep curl jq util-linux openssl-tool ca-certificates
-#   FreeBSD              : pkg: bash jq curl (base64 in base 14+, else pkg base64/coreutils)
-#   OpenBSD              : pkg_add: bash jq curl base64 (base64 not in base; stat %HT in base)
-#   NetBSD               : pkgin: bash jq curl (base64 in base; else pkgin base64)
-#   DragonFly BSD        : pkg: bash jq curl base64 (verify base vs pkg for base64)
+#   FreeBSD              : pkg: bash jq curl (+ base64 if < 14; + openssl if base < 1.1.1)
+#   OpenBSD (>= 7.8)     : pkg_add: bash jq curl base64; + openssl (eopenssl) for signed extras/Vault
+#   NetBSD               : pkgin: bash jq curl (+ base64, mozilla-rootcerts if minimal)
+#   DragonFly BSD        : pkg: bash jq curl (+ base64 if missing); + openssl for signed extras/Vault
 # --------------------------------------
 
 ########################################
@@ -48,14 +49,12 @@
 # POSIX-safe interpreter and Bash >= 4.0 gate MUST precede set -euo pipefail,
 # BASH_SOURCE[0] indexing, declare -A, and any Bash 4.0+ parameter expansion.
 if [ -z "${BASH_VERSION:-}" ]; then
-  printf 'bash4llm: FATAL ERROR: Bash 4.0 or newer is required (non-Bash shell detected).
-' >&2
+  printf 'bash4llm: FATAL ERROR: Bash 4.0 or newer is required (non-Bash shell detected).\n' >&2
   return 15 2>/dev/null || exit 15
 fi
 
 if [ -z "${BASH_VERSINFO[0]:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
-  printf 'bash4llm: FATAL ERROR: Bash 4.0 or newer is required (detected: %s).
-' "${BASH_VERSION:-unknown}" >&2
+  printf 'bash4llm: FATAL ERROR: Bash 4.0 or newer is required (detected: %s).\n' "${BASH_VERSION:-unknown}" >&2
   if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
     exit 15
   else
@@ -109,9 +108,8 @@ elif [ "$_uname_s" = "Darwin" ]; then
 # 3. Unsupported Windows POSIX shims (MSYS2 / MinGW / Git Bash): reject explicitly
 #    instead of falling through to Linux or mapping to Cygwin.
 elif [[ "$_uname_s" == *"MSYS"* ]] || [[ "$_uname_s" == *"MINGW"* ]]; then
-  printf 'bash4llm: FATAL ERROR: MSYS2/MinGW environments are not supported (%s). Use WSL 2 or Cygwin.
-' "$_uname_s" >&2
-  if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  printf 'bash4llm: FATAL ERROR: MSYS2/MinGW environments are not supported (%s). Use WSL 2 or Cygwin.\n' "$_uname_s" >&2
+  if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
     exit 15
   else
     return 15 2>/dev/null || exit 15
@@ -1008,9 +1006,7 @@ _get_owner() {
     return 1
   fi
   case "$out" in
-    *$'
-'*|*$'
-'*) return 1 ;;
+    *$'\n'*|*$'\r'*) return 1 ;;
   esac
   printf '%s' "$out"
   return 0
@@ -1053,9 +1049,7 @@ _is_allowed_system_symlink() {
   fi
   target="${target%X}"
   case "$target" in
-    $'private/var
-'|$'/private/var
-') ;;
+    $'private/var\n'|$'/private/var\n') ;;
     *) return 1 ;;
   esac
 
@@ -1156,7 +1150,7 @@ _verify_path_no_symlinks() {
       fi
       [ -z "$cur" ] && continue
       [ -d "$cur" ] || { _B4L_PATH_ERR_REASON="ENOTDIR"; return 1; }
-      parent="$(cd -- "$cur/.." >/dev/null 2>&1 && pwd -P)" || { _B4L_PATH_ERR_REASON="UNVERIFIABLE"; return 1; }
+      parent="$(cd -P -- "$cur/.." >/dev/null 2>&1 && pwd -P)" || { _B4L_PATH_ERR_REASON="UNVERIFIABLE"; return 1; }
       cur="${parent%/}"
       continue
     fi
@@ -1398,22 +1392,111 @@ _strip_secret_vars() {
 _run_clean_env() {
   [ "$#" -gt 0 ] || return 1
   (
-    exec 3>&- 3<&- 8>&- 2>/dev/null || true
     _strip_secret_vars
-    exec "$@"
+    exec "$@" 3>&- 3<&- 8>&-
   )
 }
 
+# --------------------------------------------------
+# Function: _resolve_openssl_bin
+# Purpose: Resolve OpenSSL binary in "any" or "ed25519" mode.
+# Return codes: 0=found, 1=absent, 2=LibreSSL without -rawin, 3=legacy OpenSSL (<1.1.1 / no -rawin), 4=exec error
+# --------------------------------------------------
+if ! _is_readonly_func _resolve_openssl_bin; then
+_resolve_openssl_bin() {
+  local mode="${1:-any}"
+  local cand="" path_bin="" eossl_bin="" ver_str="" pkey_help=""
+  local saw_libressl=0 saw_legacy=0 saw_exec_err=0 fallback_libressl_rawin=""
+  local -a candidates=() seen_cands=()
+  local existing="" dup=0
+
+  # 1. User PATH always takes precedence
+  path_bin="$(type -P openssl 2>/dev/null || true)"
+  [ -n "$path_bin" ] && candidates+=("$path_bin")
+
+  # 2. Official non-base OpenSSL 3 paths (late-2026 package layouts).
+  #    Update this list (or prepend the OpenSSL bin dir to PATH) if an OS or package manager changes paths:
+  #      - OpenBSD (pkg_add openssl -> security/openssl/3.5): eopenssl in PATH, /usr/local/bin/eopenssl, /usr/local/bin/eopenssl35
+  #      - macOS Apple Silicon (brew install openssl@3, keg-only): /opt/homebrew/opt/openssl@3/bin/openssl
+  #      - macOS Intel (brew install openssl@3, keg-only): /usr/local/opt/openssl@3/bin/openssl
+  #      - DragonFly BSD / FreeBSD (pkg install openssl -> security/openssl): /usr/local/bin/openssl
+  eossl_bin="$(type -P eopenssl 2>/dev/null || true)"
+  [ -n "$eossl_bin" ] && candidates+=("$eossl_bin")
+  candidates+=(
+    "/usr/local/bin/eopenssl"
+    "/usr/local/bin/eopenssl35"
+    "/opt/homebrew/opt/openssl@3/bin/openssl"
+    "/usr/local/opt/openssl@3/bin/openssl"
+    "/usr/local/bin/openssl"
+  )
+
+  for cand in ${candidates[@]+"${candidates[@]}"}; do
+    if [ -z "$cand" ] || [ ! -x "$cand" ] || [ -d "$cand" ]; then
+      continue
+    fi
+
+    dup=0
+    for existing in ${seen_cands[@]+"${seen_cands[@]}"}; do
+      if [ "$existing" = "$cand" ]; then dup=1; break; fi
+    done
+    [ "$dup" -eq 1 ] && continue
+    seen_cands+=("$cand")
+
+    if [ "$mode" != "ed25519" ]; then
+      printf '%s' "$cand"
+      return 0
+    fi
+
+    ver_str=""
+    if ! ver_str="$(_run_clean_env "$cand" version 2>/dev/null)" || [ -z "$ver_str" ]; then
+      saw_exec_err=1
+      continue
+    fi
+    IFS= read -r ver_str <<< "$ver_str" || true
+    ver_str="${ver_str%$'\r'}"
+    pkey_help="$(_run_clean_env "$cand" pkeyutl -help 2>&1 || true)"
+
+    if [[ "$ver_str" =~ ^OpenSSL[[:space:]]+(1\.1\.[1-9]|1\.([2-9]|[1-9][0-9]+)\.|([2-9]|[1-9][0-9]+)\.) ]]; then
+      if [[ "$pkey_help" == *"-rawin"* ]]; then
+        printf '%s' "$cand"
+        return 0
+      fi
+      saw_legacy=1
+    elif [[ "$ver_str" == OpenSSL* ]]; then
+      saw_legacy=1
+    elif [[ "$ver_str" == LibreSSL* ]]; then
+      if [[ "$pkey_help" == *"-rawin"* ]]; then
+        [ -z "$fallback_libressl_rawin" ] && fallback_libressl_rawin="$cand"
+      else
+        saw_libressl=1
+      fi
+    else
+      saw_exec_err=1
+    fi
+  done
+
+  if [ -n "$fallback_libressl_rawin" ]; then
+    printf '%s' "$fallback_libressl_rawin"
+    return 0
+  fi
+
+  [ "$saw_libressl" -eq 1 ] && return 2
+  [ "$saw_legacy" -eq 1 ] && return 3
+  [ "$saw_exec_err" -eq 1 ] && return 4
+  return 1
+}
+fi
+
 _core_sha256() {
-  local target_file="${1:-}"
+  local target_file="${1:-}" hash_bin=""
   [ -f "$target_file" ] || return 1
 
-  if command -v sha256sum >/dev/null 2>&1; then
-    _run_clean_env sha256sum "$target_file" 2>/dev/null | _run_clean_env awk '{print $1}'
-  elif command -v openssl >/dev/null 2>&1; then
-    _run_clean_env openssl dgst -sha256 -r "$target_file" 2>/dev/null | _run_clean_env awk '{print $1}'
-  elif command -v shasum >/dev/null 2>&1; then
-    _run_clean_env shasum -a 256 "$target_file" 2>/dev/null | _run_clean_env awk '{print $1}'
+  if hash_bin="$(type -P sha256sum 2>/dev/null)" && [ -n "$hash_bin" ]; then
+    _run_clean_env "$hash_bin" "$target_file" 2>/dev/null | _run_clean_env awk '{print $1}'
+  elif hash_bin="$(_resolve_openssl_bin "any" 2>/dev/null)" && [ -n "$hash_bin" ]; then
+    _run_clean_env "$hash_bin" dgst -sha256 -r "$target_file" 2>/dev/null | _run_clean_env awk '{print $1}'
+  elif hash_bin="$(type -P shasum 2>/dev/null)" && [ -n "$hash_bin" ]; then
+    _run_clean_env "$hash_bin" -a 256 "$target_file" 2>/dev/null | _run_clean_env awk '{print $1}'
   else
     return 1
   fi
@@ -1510,19 +1593,36 @@ verify_module_integrity() {
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
 
-  # Resolve path relative to extras base directory
+  # Resolve path relative to extras base directory (fail-closed containment)
   if [ -n "$logical_rel_path" ]; then
     rel_path="$logical_rel_path"
   else
-    local canonical_extras="" canonical_target=""
-    canonical_extras="$(cd "${extras_base:-.}" >/dev/null 2>&1 && pwd -P || echo "${extras_base}")"
+    local canonical_extras="" canonical_target_dir="" canonical_target=""
+    if ! canonical_extras="$(cd -- "${extras_base}" >/dev/null 2>&1 && pwd -P)" || [ -z "$canonical_extras" ]; then
+      [ -n "$_mf_snap" ] && rm -rf -- "$_mf_snap" 2>/dev/null || true
+      log_error "SEC" "POLICY VIOLATION: Failed to canonicalize extras directory: $extras_base"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
     canonical_extras="${canonical_extras%/}"
-    canonical_target="$(cd "$(dirname "$target_file")" >/dev/null 2>&1 && pwd -P || echo "")/$(basename "$target_file")"
+    if [ -z "$canonical_extras" ]; then
+      [ -n "$_mf_snap" ] && rm -rf -- "$_mf_snap" 2>/dev/null || true
+      log_error "SEC" "POLICY VIOLATION: Extras directory must not be filesystem root"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    if ! canonical_target_dir="$(cd -- "$(dirname -- "$target_file")" >/dev/null 2>&1 && pwd -P)" || [ -z "$canonical_target_dir" ]; then
+      [ -n "$_mf_snap" ] && rm -rf -- "$_mf_snap" 2>/dev/null || true
+      log_error "SEC" "POLICY VIOLATION: Failed to canonicalize module directory: $target_file"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    canonical_target_dir="${canonical_target_dir%/}"
+    canonical_target="${canonical_target_dir}/$(basename -- "$target_file")"
 
     if [[ "$canonical_target" == "${canonical_extras}/"* ]]; then
       rel_path="${canonical_target#"${canonical_extras}/"}"
     else
-      rel_path="${target_file#"${extras_base}/"}"
+      [ -n "$_mf_snap" ] && rm -rf -- "$_mf_snap" 2>/dev/null || true
+      log_error "SEC" "POLICY VIOLATION: Vendor module escapes extras directory: $target_file"
+      return "${BASH4LLM_ERR_SEC:-17}"
     fi
   fi
 
@@ -1596,7 +1696,7 @@ _provider_env_restore() {
 # --------------------------------------------------
 # Function: _verify_manifest_signature
 # Purpose: Verify Ed25519 cryptographic signature of extras manifest
-# Returns: 0 on valid signature or missing optional sig file, BASH4LLM_ERR_SEC (17) on failure
+# Returns: 0 on valid mandatory Ed25519 signature, BASH4LLM_ERR_SEC (17) on missing/unreadable/invalid signature or key
 # --------------------------------------------------
 _verify_manifest_signature() {
   local manifest_file="${1:-}"
@@ -1634,28 +1734,46 @@ _verify_manifest_signature() {
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
 
-  if command -v openssl >/dev/null 2>&1; then
-    if _run_clean_env openssl pkeyutl -verify -pubin -inkey "$pubkey_file" -rawin -in "$manifest_file" -sigfile "$sig_file" >/dev/null 2>&1; then
+  local ver_bin="" ossl_rc=0 sshk_bin="" _sig_hdr="" _pub_hdr="" _ossl_ver=""
+  ver_bin="$(_resolve_openssl_bin "ed25519" 2>/dev/null)" || ossl_rc=$?
+  if [ "$ossl_rc" -eq 0 ] && [ -n "$ver_bin" ]; then
+    if _run_clean_env "$ver_bin" pkeyutl -verify -pubin -inkey "$pubkey_file" -rawin -in "$manifest_file" -sigfile "$sig_file" >/dev/null 2>&1; then
       rc=0
     else
-      log_error "SEC" "CRYPTOGRAPHIC SIGNATURE FAILURE: OpenSSL Ed25519 (-rawin) verification failed"
+      _ossl_ver="$(_run_clean_env "$ver_bin" version 2>/dev/null || true)"
+      IFS= read -r _ossl_ver <<< "$_ossl_ver" || true
+      _ossl_ver="${_ossl_ver%$'\r'}"
+      if [[ "$_ossl_ver" == LibreSSL* ]]; then
+        log_error "SEC" "CRYPTOGRAPHIC VERIFICATION FAILED under ${_ossl_ver} (${ver_bin}); LibreSSL may lack Ed25519 pkeyutl -rawin support. Install OpenSSL 3 (macOS: brew install openssl@3; OpenBSD: pkg_add openssl; DragonFly/FreeBSD: pkg install openssl), prepend its bin dir to PATH, or update _resolve_openssl_bin()."
+      else
+        log_error "SEC" "CRYPTOGRAPHIC SIGNATURE FAILURE: Ed25519 (-rawin) verification failed using ${ver_bin} (${_ossl_ver:-unknown})"
+      fi
       rc="${BASH4LLM_ERR_SEC:-17}"
     fi
-  elif command -v ssh-keygen >/dev/null 2>&1; then
-    local _sig_hdr="" _pub_hdr=""
+  elif sshk_bin="$(type -P ssh-keygen 2>/dev/null)" && [ -n "$sshk_bin" ]; then
     _sig_hdr="$(awk 'BEGIN{cr=sprintf("%c",13)} NR==1{sub(cr "$",""); print; exit}' "$sig_file" 2>/dev/null || true)"
     _pub_hdr="$(awk 'NR==1{print; exit}' "$pubkey_file" 2>/dev/null || true)"
     if [ "$_sig_hdr" != '-----BEGIN SSH SIGNATURE-----' ] || [[ "$_pub_hdr" == '-----BEGIN '* ]]; then
-      log_error "SEC" "POLICY VIOLATION: Incompatible signature/key format for ssh-keygen -Y verify (OpenSSL required for raw Ed25519)"
+      case "$ossl_rc" in
+        2) log_error "SEC" "POLICY VIOLATION: Only LibreSSL without Ed25519 -rawin support was found (and signature is not SSHSIG). Install OpenSSL 3 (macOS: brew install openssl@3; OpenBSD: pkg_add openssl; DragonFly/FreeBSD: pkg install openssl), prepend its bin dir to PATH, or update _resolve_openssl_bin()." ;;
+        3) log_error "SEC" "POLICY VIOLATION: Only legacy OpenSSL (< 1.1.1 / without -rawin) was found (and signature is not SSHSIG). Upgrade OpenSSL to 1.1.1+/3+, prepend its bin dir to PATH, or update _resolve_openssl_bin()." ;;
+        4) log_error "SEC" "POLICY VIOLATION: Candidate OpenSSL binary failed execution (and signature is not SSHSIG). Verify PATH or update _resolve_openssl_bin()." ;;
+        *) log_error "SEC" "POLICY VIOLATION: No Ed25519-capable OpenSSL (>= 1.1.1/3+) found in PATH or official paths, and signature/key format is incompatible with ssh-keygen -Y verify. Install OpenSSL 3 or update _resolve_openssl_bin()." ;;
+      esac
       rc="${BASH4LLM_ERR_SEC:-17}"
-    elif _run_clean_env ssh-keygen -Y verify -f "$pubkey_file" -I "bash4llm-manifest" -n "file" -s "$sig_file" < "$manifest_file" >/dev/null 2>&1; then
+    elif _run_clean_env "$sshk_bin" -Y verify -f "$pubkey_file" -I "bash4llm-manifest" -n "file" -s "$sig_file" < "$manifest_file" >/dev/null 2>&1; then
       rc=0
     else
       log_error "SEC" "CRYPTOGRAPHIC SIGNATURE FAILURE: ssh-keygen -Y verification failed"
       rc="${BASH4LLM_ERR_SEC:-17}"
     fi
   else
-    log_error "SEC" "No Ed25519 cryptographic verifier (openssl or ssh-keygen) found in PATH"
+    case "$ossl_rc" in
+      2) log_error "SEC" "Only LibreSSL without Ed25519 -rawin support was found (and ssh-keygen is unavailable). Install OpenSSL 3 (macOS: brew install openssl@3; OpenBSD: pkg_add openssl; DragonFly/FreeBSD: pkg install openssl), prepend its bin dir to PATH, or update _resolve_openssl_bin()." ;;
+      3) log_error "SEC" "Only legacy OpenSSL (< 1.1.1 / without -rawin) was found (and ssh-keygen is unavailable). Upgrade OpenSSL to 1.1.1+/3+, prepend its bin dir to PATH, or update _resolve_openssl_bin()." ;;
+      4) log_error "SEC" "Candidate OpenSSL binary failed execution (and ssh-keygen is unavailable). Verify PATH or update _resolve_openssl_bin()." ;;
+      *) log_error "SEC" "No Ed25519 cryptographic verifier (OpenSSL >= 1.1.1/3+ or ssh-keygen) found in PATH or official paths. Install OpenSSL 3 or update _resolve_openssl_bin()." ;;
+    esac
     rc="${BASH4LLM_ERR_SEC:-17}"
   fi
   return "$rc"
@@ -2412,8 +2530,9 @@ is_valid_json_string() {
 
 # Portable Base64 encoding removing the -A flag issue in LibreSSL/BSD
 b64encode() {
-  if command -v openssl >/dev/null 2>&1; then
-    _run_clean_env openssl enc -base64 2>/dev/null | tr -d '\012'
+  local openssl_bin=""
+  if openssl_bin="$(_resolve_openssl_bin "any" 2>/dev/null)" && [ -n "$openssl_bin" ]; then
+    _run_clean_env "$openssl_bin" enc -base64 2>/dev/null | tr -d '\012'
   else
     _run_clean_env base64 2>/dev/null | tr -d '\012'
   fi
@@ -2421,9 +2540,10 @@ b64encode() {
 
 # Portable Base64 decoding utilizing standard fallbacks (folding single-line inputs to avoid -A bugs on macOS/BSD)
 b64decode() {
-  if command -v openssl >/dev/null 2>&1; then
-    # Fold single-line input to 64 chars using POSIX awk, avoiding macOS/BSD LibreSSL -A truncation bugs
-    awk '{gsub(/.{64}/,"&" sprintf("%c",10))}1' | _run_clean_env openssl enc -base64 -d 2>/dev/null
+  local openssl_bin=""
+  if openssl_bin="$(_resolve_openssl_bin "any" 2>/dev/null)" && [ -n "$openssl_bin" ]; then
+    # Fold long input lines to 64 chars using POSIX awk without interval regexes, avoiding macOS/BSD LibreSSL -A truncation bugs
+    LC_ALL=C awk '{while (length($0) > 64) { print substr($0, 1, 64); $0 = substr($0, 65) } print}' | _run_clean_env "$openssl_bin" enc -base64 -d 2>/dev/null
   else
     if [ -n "${B64_DECODE_OPT:-}" ]; then
       _run_clean_env base64 "${B64_DECODE_OPT:--d}"
@@ -3284,7 +3404,7 @@ _resolve_provider_module_path() {
 
 # --------------------------------------------------
 # Function: load_provider_module
-# Purpose: Load provider module under TOCTOU staging copy isolation, domain check, and whitelist filtering
+# Purpose: Load provider module via staging copy isolation (reduces post-copy TOCTOU window; does not eliminate pre-copy kernel race without openat2), domain check, and whitelist filtering
 # --------------------------------------------------
 load_provider_module() {
   local provider_raw="${1:-}"
@@ -3350,7 +3470,7 @@ EOF
     logical_rel_path="providers/${provider}.sh"
   fi
 
-  # Anti-TOCTOU Staging Copy: Copy file without following symlinks to secure runtime temp
+  # Staging Copy (reduces post-copy TOCTOU window; does not eliminate pre-copy kernel race without openat2): Copy file without following symlinks to secure runtime temp
   staged_file="$(_tmpf file "$BASH4LLM_TMPDIR" "staged.${provider}" 2>/dev/null)"
   if [ -z "$staged_file" ]; then
     log_error "TMP" "Failed to allocate staging copy file for provider $provider"
@@ -3830,13 +3950,13 @@ anonymize_thread_id() {
   fi
 
   # B-04.1 / B-04.3: SHA-256 only, checked on-demand (MD5 fallback removed)
-  local digest=""
-  if command -v sha256sum >/dev/null 2>&1; then
-    digest="$(printf '%s' "$raw_id" | _run_clean_env sha256sum 2>/dev/null | _run_clean_env awk '{print $1}')" || digest=""
-  elif command -v openssl >/dev/null 2>&1; then
-    digest="$(printf '%s' "$raw_id" | _run_clean_env openssl dgst -sha256 -r 2>/dev/null | _run_clean_env awk '{print $1}')" || digest=""
-  elif command -v shasum >/dev/null 2>&1; then
-    digest="$(printf '%s' "$raw_id" | _run_clean_env shasum -a 256 2>/dev/null | _run_clean_env awk '{print $1}')" || digest=""
+  local digest="" hash_bin=""
+  if hash_bin="$(type -P sha256sum 2>/dev/null)" && [ -n "$hash_bin" ]; then
+    digest="$(printf '%s' "$raw_id" | _run_clean_env "$hash_bin" 2>/dev/null | _run_clean_env awk '{print $1}')" || digest=""
+  elif hash_bin="$(_resolve_openssl_bin "any" 2>/dev/null)" && [ -n "$hash_bin" ]; then
+    digest="$(printf '%s' "$raw_id" | _run_clean_env "$hash_bin" dgst -sha256 -r 2>/dev/null | _run_clean_env awk '{print $1}')" || digest=""
+  elif hash_bin="$(type -P shasum 2>/dev/null)" && [ -n "$hash_bin" ]; then
+    digest="$(printf '%s' "$raw_id" | _run_clean_env "$hash_bin" -a 256 2>/dev/null | _run_clean_env awk '{print $1}')" || digest=""
   else
     log_error "SEC" "No SHA-256 hashing utility (sha256sum/openssl/shasum) found in PATH (B-04.1/B-04.3)."
     if [ "${BASH_SOURCE[0]}" = "$0" ]; then
@@ -3896,7 +4016,7 @@ execute_isolated_hook() {
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
 
-  # 2. Anti-TOCTOU staging copy + Ed25519 manifest signature and SHA-256 check (D10 fail-closed)
+  # 2. Staging copy (reduces post-copy TOCTOU window; does not eliminate pre-copy kernel race without openat2) + Ed25519 manifest signature and SHA-256 check (D10 fail-closed)
   local staged_hook=""
   staged_hook="$(_tmpf file "$BASH4LLM_TMPDIR" "staged.hook.${module_name}" 2>/dev/null)" || return "${BASH4LLM_ERR_TMP:-15}"
   if ! cp -f -P "$hook_file" "$staged_hook" 2>/dev/null || [ -L "$staged_hook" ] || [ ! -f "$staged_hook" ]; then
@@ -3982,9 +4102,7 @@ _get_file_signature_tuple() {
 
   [ "$rc" -eq 0 ] && [ -n "$raw" ] || return 1
   case "$raw" in
-    *$'
-'*|*$'
-'*) return 1 ;;
+    *$'\n'*|*$'\r'*) return 1 ;;
   esac
 
   pipes="${raw//[^|]/}"
@@ -4742,14 +4860,15 @@ thread_append() {
   message_id="$(printf '%s' "$meta_json" | _run_clean_env jq -r '.id // empty' 2>/dev/null || true)"
   message_id="${message_id//[^A-Za-z0-9._-]/}"
   if [ -z "$message_id" ]; then
+    local hash_bin=""
     normalized="$(printf '%s' "$content" | tr -d '\015' | awk '{$1=$1; print}')"
     rand="$(printf '%04x' $((RANDOM & 0xFFFF)))"
-    if command -v sha256sum >/dev/null 2>&1; then
-      message_id="$(printf '%s|%s|%s' "$normalized" "$invocation_ts" "$rand" | _run_clean_env sha256sum | cut -c1-16)"
-    elif command -v openssl >/dev/null 2>&1; then
-      message_id="$(printf '%s|%s|%s' "$normalized" "$invocation_ts" "$rand" | _run_clean_env openssl dgst -sha256 -r | _run_clean_env awk '{print $1}' | cut -c1-16)"
-    elif command -v shasum >/dev/null 2>&1; then
-      message_id="$(printf '%s|%s|%s' "$normalized" "$invocation_ts" "$rand" | _run_clean_env shasum -a 256 | cut -c1-16)"
+    if hash_bin="$(type -P sha256sum 2>/dev/null)" && [ -n "$hash_bin" ]; then
+      message_id="$(printf '%s|%s|%s' "$normalized" "$invocation_ts" "$rand" | _run_clean_env "$hash_bin" | cut -c1-16)"
+    elif hash_bin="$(_resolve_openssl_bin "any" 2>/dev/null)" && [ -n "$hash_bin" ]; then
+      message_id="$(printf '%s|%s|%s' "$normalized" "$invocation_ts" "$rand" | _run_clean_env "$hash_bin" dgst -sha256 -r | _run_clean_env awk '{print $1}' | cut -c1-16)"
+    elif hash_bin="$(type -P shasum 2>/dev/null)" && [ -n "$hash_bin" ]; then
+      message_id="$(printf '%s|%s|%s' "$normalized" "$invocation_ts" "$rand" | _run_clean_env "$hash_bin" -a 256 | cut -c1-16)"
     else
       message_id="$rand"
     fi
@@ -5335,8 +5454,8 @@ call_api_groq() {
   fi
 
   local -a extra_w_opts=(-w "%{http_code}")
-  http_code="$(_exec_curl_secure "POST" "$provider_url" "$api_key" "$payload_dec" "$tmp_resp" "$tmp_err" 0 "${extra_w_opts[@]}")"
-  rc=$?
+  rc=0
+  http_code="$(_exec_curl_secure "POST" "$provider_url" "$api_key" "$payload_dec" "$tmp_resp" "$tmp_err" 0 "${extra_w_opts[@]}")" || rc=$?
 
   if [ "$payload_dec" != "$PAYLOAD" ]; then
     rm -f "$payload_dec" 2>/dev/null || true
@@ -5360,8 +5479,8 @@ call_api_groq() {
 
   rm -f "$tmp_resp" "$tmp_err" 2>/dev/null || true
 
-  if [ "$http_code" -lt 200 ] || [ "$http_code" -ge 300 ]; then
-    log_error "API" "HTTP Status code: $http_code"
+  if [[ ! "$http_code" =~ ^[0-9]{3}$ ]] || [ "$((10#$http_code))" -lt 200 ] || [ "$((10#$http_code))" -ge 300 ]; then
+    log_error "API" "HTTP Status code: ${http_code:-unknown}"
     return "$BASH4LLM_ERR_API"
   fi
 
@@ -6114,6 +6233,7 @@ _lock_security_guards() {
               _classify_wsl_fstype \
               _enforce_wsl_tier1_dir \
               _should_ignore_sec_for_path \
+              _resolve_openssl_bin \
               _get_file_signature_tuple \
               _get_file_signature 2>/dev/null || true
   readonly BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT 2>/dev/null || true
@@ -7521,6 +7641,7 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
                  _probe_stat_candidate _init_stat_subsystem _get_mode_octal \
                  _get_owner_uid _get_mount_info _classify_wsl_fstype \
                  _enforce_wsl_tier1_dir _should_ignore_sec_for_path \
+                 _resolve_openssl_bin \
                  _get_file_signature_tuple \
                  diagnose_tls_connection emit_json_diagnostics _cleanup_sourced_env 2>/dev/null || true
     unset BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT _B4L_PATH_ERR_REASON 2>/dev/null || true
@@ -8381,14 +8502,14 @@ if is_truthy "${INSTALL_EXTRAS:-0}"; then
     list_file="$(mktemp "${DEST_PARENT}/.extras-list.XXXXXX" 2>/dev/null)" || exit "${BASH4LLM_ERR_SEC:-17}"
     disk_file="$(mktemp "${DEST_PARENT}/.extras-disk.XXXXXX" 2>/dev/null)" || exit "${BASH4LLM_ERR_SEC:-17}"
     tab_ch="$(awk 'BEGIN{printf "%c", 9}')"
-    awk '
+    LC_ALL=C awk '
       BEGIN { cr = sprintf("%c", 13); tab = sprintf("%c", 9) }
       { sub(cr "$", "") }
       /^[[:space:]]*($|#)/ { next }
       {
         if (NF != 2) { bad=1; next }
         h = tolower($1); p = $2; sub(/^\*/, "", p)
-        if (h !~ /^[0-9a-f]{64}$/ || p == "" || p ~ /^\// || p ~ /\/\// || p ~ /(^|\/)\.\.?(\/|$)/ || p ~ /[[:cntrl:]]/) { bad=1; next }
+        if (length(h) != 64 || h !~ /^[0-9a-f]+$/ || p == "" || p ~ /^\// || p ~ /\/\// || p ~ /(^|\/)\.\.?(\/|$)/ || p ~ /[[:cntrl:]]/) { bad=1; next }
         if (p == "manifest.sha256" || p == "manifest.sha256.sig" || p == "official-ed25519.pub" || seen[p]++) { bad=1; next }
         cnt++; print h tab p
       }
