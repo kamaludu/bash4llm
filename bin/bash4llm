@@ -9,12 +9,60 @@
 # Repository: https://github.com/kamaludu/bash4llm
 # Contact: opensource@cevangel.anonaddy.me
 # ======================================
-# Requirements (no fallbacks): bash coreutils findutils util-linux awk curl jq
 # Single file, Idempotent, Transparent, Optional Extras
+# --------------------------------------
+# TARGET OS:
+# GNU/Linux (Debian, Ubuntu, Fedora & derivatives)
+# macOS (Apple Silicon/Intel): Homebrew bash >= 4.0 (/bin/bash 3.2 excluded)
+# Windows: WSL 2 (managed dirs on Tier-1 ext4/tmpfs only; Tier-2 drvfs/9p/
+#   virtiofs forbidden) | Cygwin (per-mount acl/noacl; UNC // rejected)
+# Android: Termux (app-private storage)
+# BSD (FreeBSD, OpenBSD, NetBSD, DragonFly)
+#
+# REQUIREMENTS:
+# Runtime : bash >= 4.0 | Builtin: printf | stat (gstat fallback, GNU/BSD)
+# Core (29 via type -P): bash jq curl mktemp base64 find awk sed grep tr sort
+#   head wc tee date mv chmod cp rm cat basename dirname id mkdir touch sleep
+#   uname cut tail  (probes: jq >= 1.6 --rawfile [>= 1.8.2 rec., CVE-2026-49839],
+#   head -c, sed -E, mktemp -d; xargs/rmdir removed)
+# On-demand: stty (TTY secret input), comm (external providers),
+#   sha256sum|openssl|shasum, openssl (Vault/Ed25519), ssh-keygen,
+#   readlink (macOS /var), flock (optional; BSD/macOS/Termux use lockdir)
+#
+# PER-OS PACKAGES & VARIANTS:
+#   Debian/Ubuntu (WSL 2): apt: bash coreutils findutils mawk sed grep curl jq util-linux openssl ca-certificates
+#   Fedora (WSL 2)       : dnf: bash coreutils findutils gawk sed grep curl jq util-linux openssl ca-certificates
+#   macOS (Homebrew)     : brew: bash jq curl (brew bin before /bin; coreutils optional)
+#   Cygwin               : setup: bash coreutils findutils gawk sed grep curl jq util-linux openssl ca-certificates
+#   Termux (Android)     : pkg: bash coreutils findutils gawk sed grep curl jq util-linux openssl-tool ca-certificates
+#   FreeBSD              : pkg: bash jq curl (base64 in base 14+, else pkg base64/coreutils)
+#   OpenBSD              : pkg_add: bash jq curl base64 (base64 not in base; stat %HT in base)
+#   NetBSD               : pkgin: bash jq curl (base64 in base; else pkgin base64)
+#   DragonFly BSD        : pkg: bash jq curl base64 (verify base vs pkg for base64)
+# --------------------------------------
+
 ########################################
 # SECTION: PRECORE_BOOT - BEGIN
 ########################################
 #--1<---[ SECTION: PRECORE_BOOT_SETUP_SHELL ]--->1--
+# POSIX-safe interpreter and Bash >= 4.0 gate MUST precede set -euo pipefail,
+# BASH_SOURCE[0] indexing, declare -A, and any Bash 4.0+ parameter expansion.
+if [ -z "${BASH_VERSION:-}" ]; then
+  printf 'bash4llm: FATAL ERROR: Bash 4.0 or newer is required (non-Bash shell detected).
+' >&2
+  return 15 2>/dev/null || exit 15
+fi
+
+if [ -z "${BASH_VERSINFO[0]:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+  printf 'bash4llm: FATAL ERROR: Bash 4.0 or newer is required (detected: %s).
+' "${BASH_VERSION:-unknown}" >&2
+  if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
+    exit 15
+  else
+    return 15 2>/dev/null || exit 15
+  fi
+fi
+
 # Only set strict shell options if executed directly,
 # preventing pollution of the calling interactive shell when sourced.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
@@ -58,8 +106,18 @@ if [ -n "${TERMUX_VERSION:-}" ] || [ -d "/data/data/com.termux" ] || [[ "$_uname
 # 2. macOS / Darwin
 elif [ "$_uname_s" = "Darwin" ]; then
   BASH4LLM_PLAT_MACOS=1
-# 3. Cygwin / MSYS2 / MinGW (Windows environments)
-elif [[ "$_uname_s" == *"CYGWIN"* ]] || [[ "$_uname_s" == *"MSYS"* ]] || [[ "$_uname_s" == *"MINGW"* ]]; then
+# 3. Unsupported Windows POSIX shims (MSYS2 / MinGW / Git Bash): reject explicitly
+#    instead of falling through to Linux or mapping to Cygwin.
+elif [[ "$_uname_s" == *"MSYS"* ]] || [[ "$_uname_s" == *"MINGW"* ]]; then
+  printf 'bash4llm: FATAL ERROR: MSYS2/MinGW environments are not supported (%s). Use WSL 2 or Cygwin.
+' "$_uname_s" >&2
+  if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    exit 15
+  else
+    return 15 2>/dev/null || exit 15
+  fi
+# Cygwin (supported with per-mount acl/noacl scoping)
+elif [[ "$_uname_s" == *"CYGWIN"* ]]; then
   BASH4LLM_PLAT_CYGWIN=1
 # 4. BSD (FreeBSD, OpenBSD, NetBSD, DragonFly)
 elif [[ "$_uname_s" == *"BSD"* ]] || [ "$_uname_s" = "DragonFly" ]; then
@@ -124,20 +182,210 @@ BASH4LLMERR_SEC=$BASH4LLM_ERR_SEC
 
 #--2<---[ SECTION: PRECORE_BOOT_SETUP_ENV_CMDS ]--->2--
 # --------------------------------------------------
-# Strict verification of the execution environment (POSIX Compliant)
+# Environment Verification, Functional Probes, and stat/gstat Dialect Init
 # --------------------------------------------------
-if [ -z "${BASH_VERSINFO[0]:-}" ] || [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
-  printf 'bash4llm: FATAL ERROR: Bash 4.0 or superior is required to run this script.\n' >&2
-  exit 15
+_b4l_boot_fatal() {
+  local msg="${1:-fatal bootstrap error}"
+  printf 'bash4llm: FATAL ERROR: %s\n' "$msg" >&2
+  if [ "${BASH_SOURCE[0]:-}" = "$0" ]; then
+    exit 15
+  else
+    return 15 2>/dev/null || exit 15
+  fi
+}
+
+# Atomic mktemp directory capability probe (never uses insecure `mktemp -u`).
+_probe_mktemp_dir() {
+  local base="${1:-}" pfx="" mktemp_bin=""
+  [ -n "$base" ] || return 1
+  base="${base%/}"
+  [ -n "$base" ] || base="/"
+  if [ ! -d "$base" ] || [ ! -w "$base" ]; then
+    return 1
+  fi
+  mktemp_bin="$(type -P mktemp 2>/dev/null)" || return 1
+  pfx="${base%/}/.b4l-mktemp-probe."
+  (
+    umask 077
+    _b4l_pd=""
+    trap '[ -n "${_b4l_pd:-}" ] && [ -d "$_b4l_pd" ] && [ ! -L "$_b4l_pd" ] && rm -rf -- "$_b4l_pd" 2>/dev/null || true' EXIT INT TERM
+    _b4l_pd="$("$mktemp_bin" -d "${pfx}XXXXXX" 2>/dev/null)" || exit 1
+    case "$_b4l_pd" in
+      "${pfx}"*) ;;
+      *) exit 1 ;;
+    esac
+    [ -d "$_b4l_pd" ] && [ ! -L "$_b4l_pd" ] || exit 1
+    rm -rf -- "$_b4l_pd" || exit 1
+    _b4l_pd=""
+    exit 0
+  )
+}
+
+# ======================================
+# UNIFIED STAT / GSTAT SUBSYSTEM
+# ======================================
+BASH4LLM_STAT_BIN=""
+BASH4LLM_STAT_DIALECT=""
+
+# Masks raw octal mode strictly to lower 12 permission bits (07777):
+# preserves SUID (04000), SGID (02000), and Sticky (01000).
+_normalize_octal_mode() {
+  local raw="${1:-}" masked=0
+  [[ "$raw" =~ ^[0-7]{1,7}$ ]] || return 1
+  masked=$(( (8#$raw) & 8#7777 ))
+  printf '%04o' "$masked"
+}
+
+_probe_stat_candidate() {
+  local bin="${1:-}" out="" t_out="" p_out="" u_out="" rc=0
+  local dev="" ino="" size="" ctime="" mtime="" uid="" gid="" raw_mode="" extra="" pipes=""
+
+  [ -n "$bin" ] && [ -x "$bin" ] || return 1
+
+  # Probe 1: GNU/uutils dialect (-c) with lstat semantics (no -L) on "/".
+  rc=0
+  out="$(LC_ALL=C "$bin" -c '%d|%i|%s|%Z|%Y|%u|%g|%a' -- / < /dev/null 2>/dev/null)" || rc=$?
+  if [ "$rc" -eq 0 ] && [ -n "$out" ]; then
+    case "$out" in *$'\n'*|*$'\r'*) ;; *)
+      pipes="${out//[^|]/}"
+      if [ "${#pipes}" -eq 7 ]; then
+        IFS='|' read -r dev ino size ctime mtime uid gid raw_mode extra <<< "$out"
+        if [ -z "${extra:-}" ] \
+           && [[ "$dev" =~ ^-?[0-9]+$ ]] && [[ "$ino" =~ ^[0-9]+$ ]] \
+           && [[ "$size" =~ ^[0-9]+$ ]] && [[ "$ctime" =~ ^-?[0-9]+$ ]] \
+           && [[ "$mtime" =~ ^-?[0-9]+$ ]] && [[ "$uid" =~ ^[0-9]+$ ]] \
+           && [[ "$gid" =~ ^[0-9]+$ ]] && [[ "$raw_mode" =~ ^[0-7]{1,4}$ ]]; then
+          t_out="$(LC_ALL=C "$bin" -c '%F' -- / < /dev/null 2>/dev/null)" || t_out=""
+          p_out="$(LC_ALL=C "$bin" -c '%A' -- / < /dev/null 2>/dev/null)" || p_out=""
+          u_out="$(LC_ALL=C "$bin" -c '%U' -- / < /dev/null 2>/dev/null)" || u_out=""
+          if [ -n "$t_out" ] && [ "${#p_out}" -eq 10 ] && [ -n "$u_out" ]; then
+            BASH4LLM_STAT_BIN="$bin"
+            BASH4LLM_STAT_DIALECT="gnu"
+            return 0
+          fi
+        fi
+      fi
+      ;;
+    esac
+  fi
+
+  # Probe 2: BSD dialect (-f) — macOS, FreeBSD, OpenBSD, NetBSD, DragonFly.
+  # Uses %p (never %Lp) so OpenBSD stat(1) is supported identically.
+  rc=0
+  out="$(LC_ALL=C "$bin" -f '%d|%i|%z|%c|%m|%u|%g|%p' -- / < /dev/null 2>/dev/null)" || rc=$?
+  if [ "$rc" -eq 0 ] && [ -n "$out" ]; then
+    case "$out" in *$'\n'*|*$'\r'*) ;; *)
+      pipes="${out//[^|]/}"
+      if [ "${#pipes}" -eq 7 ]; then
+        IFS='|' read -r dev ino size ctime mtime uid gid raw_mode extra <<< "$out"
+        if [ -z "${extra:-}" ] \
+           && [[ "$dev" =~ ^-?[0-9]+$ ]] && [[ "$ino" =~ ^[0-9]+$ ]] \
+           && [[ "$size" =~ ^[0-9]+$ ]] && [[ "$ctime" =~ ^-?[0-9]+$ ]] \
+           && [[ "$mtime" =~ ^-?[0-9]+$ ]] && [[ "$uid" =~ ^[0-9]+$ ]] \
+           && [[ "$gid" =~ ^[0-9]+$ ]] && [[ "$raw_mode" =~ ^[0-7]{1,7}$ ]]; then
+          t_out="$(LC_ALL=C "$bin" -f '%HT' -- / < /dev/null 2>/dev/null)" || t_out=""
+          p_out="$(LC_ALL=C "$bin" -f '%Sp' -- / < /dev/null 2>/dev/null)" || p_out=""
+          u_out="$(LC_ALL=C "$bin" -f '%Su' -- / < /dev/null 2>/dev/null)" || u_out=""
+          if [ -n "$t_out" ] && [ "${#p_out}" -eq 10 ] && [ -n "$u_out" ]; then
+            BASH4LLM_STAT_BIN="$bin"
+            BASH4LLM_STAT_DIALECT="bsd"
+            return 0
+          fi
+        fi
+      fi
+      ;;
+    esac
+  fi
+
+  return 1
+}
+
+_init_stat_subsystem() {
+  local cand="" bin=""
+  BASH4LLM_STAT_BIN=""
+  BASH4LLM_STAT_DIALECT=""
+
+  # Priority: native `stat` first; `gstat` ONLY as secondary fallback.
+  for cand in stat gstat; do
+    if bin="$(type -P "$cand" 2>/dev/null)" && [ -n "$bin" ]; then
+      if _probe_stat_candidate "$bin"; then
+        export BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT
+        return 0
+      fi
+    fi
+  done
+
+  return 1
+}
+
+# 1. Verify shell builtin `printf` separately (`command -v` is intentional).
+if ! command -v printf >/dev/null 2>&1; then
+  _b4l_boot_fatal "required shell builtin not available: printf" || return 15
 fi
 
-# Hard verification of core system utilities. If any command is missing, the script aborts.
-for cmd in bash jq curl mktemp stat base64 find awk sed grep xargs tr sort head wc tee date mv chmod cp rm printf comm cat basename dirname id mkdir rmdir touch sleep uname cut tail stty; do
-  if ! command -v "$cmd" >/dev/null 2>&1; then
-    printf 'bash4llm: FATAL ERROR: required system utility not found in PATH: %s\n' "$cmd" >&2
-    exit 15
+# 2. Verify all 29 core external executables exist as physical binaries in PATH.
+#    `type -P` rejects shell functions, aliases, and builtins so _run_clean_env
+#    (`exec "$@"`) targets real executables.
+#    Removed redundant checks: xargs, rmdir.
+#    Deferred feature-specific checks: stty (read_secure_input), comm (load_provider_module).
+#    Probed separately: stat / gstat (_init_stat_subsystem).
+for _b4l_cmd in bash jq curl mktemp base64 find awk sed grep tr sort head wc tee date mv chmod cp rm cat basename dirname id mkdir touch sleep uname cut tail; do
+  if ! type -P "$_b4l_cmd" >/dev/null 2>&1; then
+    _b4l_boot_fatal "required external utility not found in PATH: ${_b4l_cmd}" || return 15
   fi
 done
+unset _b4l_cmd
+
+# 3. Functional probe for jq --rawfile (introduced in jq 1.6; used in Mode B streaming).
+#    Uses absolute binary path from `type -P` and a closed boolean predicate.
+#    Recommended: jq >= 1.8.2 (fixes CVE-2026-49839).
+if ! _b4l_jq_bin="$(type -P jq 2>/dev/null)" || ! LC_ALL=C "$_b4l_jq_bin" -n -e --rawfile _k /dev/null '$_k == ""' >/dev/null 2>&1; then
+  unset _b4l_jq_bin
+  _b4l_boot_fatal "jq 1.6+ with functional --rawfile support is required (jq >= 1.8.2 recommended)." || return 15
+fi
+unset _b4l_jq_bin
+
+# 4. Functional probe for `head -c` (Mode B streaming byte cap).
+#    Sentinel 'X' prevents trailing-newline stripping from masking bad output.
+_b4l_head_bin="$(type -P head 2>/dev/null)" || { _b4l_boot_fatal "required external utility not found in PATH: head" || return 15; }
+_b4l_probe_head=""
+if ! _b4l_probe_head="$(printf 'abcdef' | LC_ALL=C "$_b4l_head_bin" -c 3 2>/dev/null && printf 'X')" || [ "$_b4l_probe_head" != "abcX" ]; then
+  unset _b4l_head_bin _b4l_probe_head
+  _b4l_boot_fatal "head utility does not support '-c <bytes>' cleanly." || return 15
+fi
+unset _b4l_head_bin _b4l_probe_head
+
+# 5. Functional probe for `sed -E` (extended regular expressions).
+#    Sentinel 'X' enforces exact output and exit-code check without `|| true`.
+_b4l_sed_bin="$(type -P sed 2>/dev/null)" || { _b4l_boot_fatal "required external utility not found in PATH: sed" || return 15; }
+_b4l_probe_sed=""
+if ! _b4l_probe_sed="$(printf 'abc123\n' | LC_ALL=C "$_b4l_sed_bin" -E 's/^([a-z]+)([0-9]+)$/\2:\1/' 2>/dev/null && printf 'X')" || [ "$_b4l_probe_sed" != $'123:abc\nX' ]; then
+  unset _b4l_sed_bin _b4l_probe_sed
+  _b4l_boot_fatal "sed utility does not support extended regex ('-E') cleanly." || return 15
+fi
+unset _b4l_sed_bin _b4l_probe_sed
+
+# 6. Atomic mktemp directory probe using platform-appropriate temp root.
+_b4l_mktemp_base=""
+if [ -n "${TMPDIR:-}" ]; then
+  _b4l_mktemp_base="$TMPDIR"
+elif [ "${BASH4LLM_PLAT_ANDROID:-0}" -eq 1 ] && [ -n "${PREFIX:-}" ] && [ -d "${PREFIX%/}/tmp" ]; then
+  _b4l_mktemp_base="${PREFIX%/}/tmp"
+elif [ "${BASH4LLM_PLAT_ANDROID:-0}" -eq 1 ] && [ -d "/data/data/com.termux/files/usr/tmp" ]; then
+  _b4l_mktemp_base="/data/data/com.termux/files/usr/tmp"
+elif [ -d "/tmp" ]; then
+  _b4l_mktemp_base="/tmp"
+fi
+if [ -z "$_b4l_mktemp_base" ] || ! _probe_mktemp_dir "$_b4l_mktemp_base"; then
+  unset _b4l_mktemp_base
+  _b4l_boot_fatal "mktemp atomic directory probe ('mktemp -d') failed." || return 15
+fi
+unset _b4l_mktemp_base
+
+# 7. Initialize unified stat/gstat subsystem (native stat first, gstat fallback).
+if ! _init_stat_subsystem; then
+  _b4l_boot_fatal "no compatible stat/gstat utility found (GNU or BSD dialect required)." || return 15
+fi
 #--2<---[ /SECTION: PRECORE_BOOT_SETUP_ENV_CMDS ]--->2--
 #--3<---[ SECTION: PRECORE_BOOT_EARLY_UTILITIES ]--->3--
 # Early Helpers 
@@ -554,10 +802,19 @@ read_secure_input() {
     _is_tty=1
   fi
 
+  # Feature-specific check: refuse hidden TTY input if external `stty` is missing.
+  local _stty_bin=""
+  if [ "$_is_tty" -eq 1 ]; then
+    if ! _stty_bin="$(type -P stty 2>/dev/null)"; then
+      log_error "TMP" "Required utility 'stty' not found in PATH for hidden TTY input"
+      return "${BASH4LLM_ERR_TMP:-15}"
+    fi
+  fi
+
   # Save original stty state strictly from /dev/tty
   local _stty_orig=""
   if [ "$_is_tty" -eq 1 ]; then
-    _stty_orig="$(stty -g < /dev/tty 2>/dev/null || stty -g 2>/dev/null || true)"
+    _stty_orig="$("$_stty_bin" -g < /dev/tty 2>/dev/null || "$_stty_bin" -g 2>/dev/null || true)"
   fi
 
   local _parent_trap_int="" _parent_trap_term=""
@@ -567,9 +824,9 @@ read_secure_input() {
   _rsi_cleanup() {
     if [ "$_is_tty" -eq 1 ]; then
       if [ -n "$_stty_orig" ]; then
-        stty "$_stty_orig" < /dev/tty 2>/dev/null || stty echo < /dev/tty 2>/dev/null || true
+        "$_stty_bin" "$_stty_orig" < /dev/tty 2>/dev/null || "$_stty_bin" echo < /dev/tty 2>/dev/null || true
       else
-        stty echo < /dev/tty 2>/dev/null || true
+        "$_stty_bin" echo < /dev/tty 2>/dev/null || true
       fi
       _B4L_ECHO_DISABLED=0
       _B4L_STTY_ORIG=""
@@ -585,7 +842,11 @@ read_secure_input() {
   if [ "$_is_tty" -eq 1 ]; then
     _B4L_STTY_ORIG="$_stty_orig"
     _B4L_ECHO_DISABLED=1
-    stty -echo < /dev/tty 2>/dev/null || true
+    if ! "$_stty_bin" -echo < /dev/tty 2>/dev/null; then
+      _rsi_cleanup
+      log_error "TMP" "Failed to disable TTY echo via stty; aborting secret input"
+      return "${BASH4LLM_ERR_TMP:-15}"
+    fi
     printf -- '%s %s[input hidden]%s: ' "$_prompt_msg" "${C_MAGENTA:-}" "${C_RST:-}" >&2
   fi
 
@@ -632,7 +893,9 @@ validate_file_input() {
     return 2
   fi
 
-  size="$(file_size "$f" 2>/dev/null || echo 0)"
+  if ! size="$(file_size "$f" 2>/dev/null)"; then
+    return 2
+  fi
   if [ "$size" -eq 0 ]; then
     return 3
   fi
@@ -689,107 +952,292 @@ validate_file_input() {
 }
 
 # --------------------------------------------------
-# File System Security & Attribute Retrieval Helpers
+# File System Security & Attribute Retrieval Helpers (lstat semantics)
 # --------------------------------------------------
+# Returns normalized 4-digit octal mode (0000..7777) via lstat.
+# Error contract: empty stdout, rc=1.
+_get_mode_octal() {
+  local path="${1:-}" raw="" rc=0
+  [ -n "$path" ] && [ -n "${BASH4LLM_STAT_BIN:-}" ] && [ -n "${BASH4LLM_STAT_DIALECT:-}" ] || return 1
+  if [ "$BASH4LLM_STAT_DIALECT" = "gnu" ]; then
+    raw="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -c '%a' -- "$path" 2>/dev/null)" || rc=$?
+  elif [ "$BASH4LLM_STAT_DIALECT" = "bsd" ]; then
+    raw="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -f '%p' -- "$path" 2>/dev/null)" || rc=$?
+  else
+    return 1
+  fi
+  [ "$rc" -eq 0 ] || return 1
+  _normalize_octal_mode "$raw"
+}
+
+# Returns 10-character symbolic permission string via lstat (no dereference).
+# Error contract: empty stdout, rc=1.
 _get_perm_string() {
-  local path="${1:-}"
-  [ -e "$path" ] || return 1
-  
-  if [ "${BASH4LLM_PLAT_MACOS:-0}" -eq 1 ] || [ "${BASH4LLM_PLAT_BSD:-0}" -eq 1 ]; then
-    stat -f %Sp "$path" 2>/dev/null || printf ''
+  local path="${1:-}" out="" rc=0
+  [ -n "$path" ] && [ -n "${BASH4LLM_STAT_BIN:-}" ] && [ -n "${BASH4LLM_STAT_DIALECT:-}" ] || return 1
+  if [ "$BASH4LLM_STAT_DIALECT" = "gnu" ]; then
+    out="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -c '%A' -- "$path" 2>/dev/null)" || rc=$?
+  elif [ "$BASH4LLM_STAT_DIALECT" = "bsd" ]; then
+    out="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -f '%Sp' -- "$path" 2>/dev/null)" || rc=$?
   else
-    stat -c %A "$path" 2>/dev/null || printf ''
+    return 1
   fi
+  if [ "$rc" -ne 0 ] || [ "${#out}" -ne 10 ]; then
+    return 1
+  fi
+  if [[ ! "$out" =~ ^[-dlbcpsw][r-][w-][xsS-][r-][w-][xsS-][r-][w-][xtT-]$ ]]; then
+    return 1
+  fi
+  printf '%s' "$out"
+  return 0
 }
 
+# Returns owner username via lstat.
+# Error contract: empty stdout, rc=1.
 _get_owner() {
-  local path="${1:-}"
-  [ -e "$path" ] || return 1
-
-  if [ "${BASH4LLM_PLAT_MACOS:-0}" -eq 1 ] || [ "${BASH4LLM_PLAT_BSD:-0}" -eq 1 ]; then
-    stat -f %Su "$path" 2>/dev/null || printf ''
+  local path="${1:-}" out="" rc=0
+  [ -n "$path" ] && [ -n "${BASH4LLM_STAT_BIN:-}" ] && [ -n "${BASH4LLM_STAT_DIALECT:-}" ] || return 1
+  if [ "$BASH4LLM_STAT_DIALECT" = "gnu" ]; then
+    out="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -c '%U' -- "$path" 2>/dev/null)" || rc=$?
+  elif [ "$BASH4LLM_STAT_DIALECT" = "bsd" ]; then
+    out="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -f '%Su' -- "$path" 2>/dev/null)" || rc=$?
   else
-    stat -c %U "$path" 2>/dev/null || printf ''
+    return 1
   fi
+  if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
+    return 1
+  fi
+  case "$out" in
+    *$'
+'*|*$'
+'*) return 1 ;;
+  esac
+  printf '%s' "$out"
+  return 0
 }
 
+# Returns numeric owner UID via lstat.
+# Error contract: empty stdout, rc=1.
+_get_owner_uid() {
+  local path="${1:-}" out="" rc=0
+  [ -n "$path" ] && [ -n "${BASH4LLM_STAT_BIN:-}" ] && [ -n "${BASH4LLM_STAT_DIALECT:-}" ] || return 1
+  if [ "$BASH4LLM_STAT_DIALECT" = "gnu" ]; then
+    out="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -c '%u' -- "$path" 2>/dev/null)" || rc=$?
+  elif [ "$BASH4LLM_STAT_DIALECT" = "bsd" ]; then
+    out="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -f '%u' -- "$path" 2>/dev/null)" || rc=$?
+  else
+    return 1
+  fi
+  if [ "$rc" -ne 0 ] || [[ ! "$out" =~ ^[0-9]+$ ]]; then
+    return 1
+  fi
+  printf '%s' "$out"
+  return 0
+}
+
+# Hardened macOS system symlink exception for /var -> private/var.
+# Verifies all 5 conditions via lstat with zero `|| true` masking.
 if ! _is_readonly_func _is_allowed_system_symlink; then
 _is_allowed_system_symlink() {
-  local comp="${1:-}" target="" link_uid="" tgt_info=""
-  if [ "${BASH4LLM_PLAT_MACOS:-0}" -eq 1 ] && [ "$comp" = "/var" ]; then
-    command -v readlink >/dev/null 2>&1 || return 1
-    target="$(readlink "$comp" 2>/dev/null || true)"
-    case "$target" in
-      private/var|/private/var) ;;
-      *) return 1 ;;
-    esac
-    link_uid="$(LC_ALL=C stat -f '%u' "$comp" 2>/dev/null || true)"
-    [ "$link_uid" = "0" ] || return 1
-    [ ! -L "/private/var" ] || return 1
-    tgt_info="$(LC_ALL=C stat -f '%u|%HT' "/private/var" 2>/dev/null || true)"
-    [ "$tgt_info" = "0|Directory" ] || return 1
-    return 0
+  local comp="${1:-}" rl_bin="" target="" link_uid="" tgt_type="" tgt_uid=""
+  [ "${BASH4LLM_PLAT_MACOS:-0}" -eq 1 ] || return 1
+  [ "$comp" = "/var" ] || return 1
+
+  rl_bin="$(type -P readlink 2>/dev/null)" || return 1
+  [ -n "${BASH4LLM_STAT_BIN:-}" ] && [ -n "${BASH4LLM_STAT_DIALECT:-}" ] || return 1
+
+  # Condition 1: exact symlink target ('private/var' or '/private/var').
+  # Sentinel 'X' preserves any injected trailing newline.
+  if ! target="$(LC_ALL=C "$rl_bin" "$comp" 2>/dev/null && printf 'X')"; then
+    return 1
   fi
-  return 1
+  target="${target%X}"
+  case "$target" in
+    $'private/var
+'|$'/private/var
+') ;;
+    *) return 1 ;;
+  esac
+
+  # Condition 2: symlink itself (lstat) must be owned by UID 0.
+  if ! link_uid="$(_get_owner_uid "$comp" 2>/dev/null)"; then
+    return 1
+  fi
+  [ "$link_uid" = "0" ] || return 1
+
+  # Conditions 3 & 4: /private/var (lstat, no dereference) is not a symlink and is a directory.
+  if [ "$BASH4LLM_STAT_DIALECT" = "bsd" ]; then
+    if ! tgt_type="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -f '%HT' -- "/private/var" 2>/dev/null)"; then
+      return 1
+    fi
+  elif [ "$BASH4LLM_STAT_DIALECT" = "gnu" ]; then
+    if ! tgt_type="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -c '%F' -- "/private/var" 2>/dev/null)"; then
+      return 1
+    fi
+  else
+    return 1
+  fi
+  case "$tgt_type" in
+    "Directory"|"directory") ;;
+    *) return 1 ;;
+  esac
+
+  # Condition 5: /private/var (lstat) must be owned by UID 0.
+  if ! tgt_uid="$(_get_owner_uid "/private/var" 2>/dev/null)"; then
+    return 1
+  fi
+  [ "$tgt_uid" = "0" ] || return 1
+
+  return 0
 }
 fi
 
+# Segment-by-segment finite-state symlink validator using unified lstat subsystem.
+# Return codes (preserving existing caller contract):
+#   0 = path verified free of disallowed symlinks
+#   2 = pure ENOENT when allow_nonexistent=0
+#   1 = disallowed symlink (valid or dangling), EACCES, EIO, ENOTDIR, ELOOP,
+#       traversal after missing component, Cygwin UNC path, or unverifiable error
+# Detail stored in _B4L_PATH_ERR_REASON.
+# Limitations: shell-level TOCTOU races ([NOT_VERIFIABLE] without openat2) and
+# dehydrated cloud-only NTFS placeholders appearing as S_IFREG ([UNKNOWN]/[NOT_VERIFIABLE]).
 if ! _is_readonly_func _verify_path_no_symlinks; then
 _verify_path_no_symlinks() {
   local raw="${1:-}" allow_nonexistent="${2:-0}" p="" cur="" seg="" parent=""
-  local st_out="" st_rc=0 missing_seen=0
+  local st_out="" st_line="" st_err="" st_rc=0
+  local missing_seen=0 non_dir_seen=0 had_trailing_slash=0
   local -a segs=()
+
+  _B4L_PATH_ERR_REASON="UNVERIFIABLE"
+
   [ -n "$raw" ] || return 1
-  case "$raw" in *[[:cntrl:]]*) return 1 ;; esac
+  case "$raw" in *[[:cntrl:]]*) _B4L_PATH_ERR_REASON="CONTROL_CHAR"; return 1 ;; esac
+  [ -n "${BASH4LLM_STAT_BIN:-}" ] && [ -n "${BASH4LLM_STAT_DIALECT:-}" ] || return 1
+
+  # Reject Cygwin UNC paths (//server/share) before slash collapsing.
+  if [ "${BASH4LLM_PLAT_CYGWIN:-0}" -eq 1 ] && [[ "$raw" =~ ^//[^/] ]]; then
+    _B4L_PATH_ERR_REASON="UNC_DISALLOWED"
+    return 1
+  fi
+
+  case "$raw" in
+    */) [ "$raw" != "/" ] && had_trailing_slash=1 ;;
+  esac
+
   p="$raw"
   case "$p" in
     /*) ;;
-    *) p="${PWD%/}/${p}" ;;
+    *)
+      [ -n "${PWD:-}" ] || return 1
+      p="${PWD%/}/${p}"
+      ;;
   esac
   while [[ "$p" == *"//"* ]]; do p="${p//\/\//\/}"; done
-  while [[ "$p" == *"/./"* ]]; do p="${p//\/.\//\/}"; done
-  [ "$p" != "/" ] && p="${p%/.}"
   [ "$p" != "/" ] && p="${p%/}"
   [ -z "$p" ] && p="/"
+
   IFS='/' read -r -a segs <<< "${p#/}"
   for seg in ${segs[@]+"${segs[@]}"}; do
-    if [ -z "$seg" ] || [ "$seg" = "." ]; then continue; fi
+    [ -z "$seg" ] && continue
+
+    if [ "$non_dir_seen" -eq 1 ]; then
+      _B4L_PATH_ERR_REASON="ENOTDIR"
+      return 1
+    fi
+
+    if [ "$seg" = "." ]; then
+      continue
+    fi
+
     if [ "$seg" = ".." ]; then
-      [ "$missing_seen" -eq 0 ] || return 1
+      if [ "$missing_seen" -eq 1 ]; then
+        _B4L_PATH_ERR_REASON="TRAVERSAL_AFTER_MISSING"
+        return 1
+      fi
       [ -z "$cur" ] && continue
-      [ -d "$cur" ] || return 1
-      parent="$(cd "$cur/.." >/dev/null 2>&1 && pwd -P)" || return 1
+      [ -d "$cur" ] || { _B4L_PATH_ERR_REASON="ENOTDIR"; return 1; }
+      parent="$(cd -- "$cur/.." >/dev/null 2>&1 && pwd -P)" || { _B4L_PATH_ERR_REASON="UNVERIFIABLE"; return 1; }
       cur="${parent%/}"
       continue
     fi
+
     cur="${cur}/${seg}"
-    if [ -L "$cur" ]; then
-      [ "$missing_seen" -eq 0 ] || return 1
-      _is_allowed_system_symlink "$cur" || return 1
-      continue
-    fi
-    if [ -e "$cur" ]; then
-      [ "$missing_seen" -eq 0 ] || return 1
-      continue
-    fi
+
     st_out=""; st_rc=0
-    if [ "${BASH4LLM_PLAT_MACOS:-0}" -eq 1 ] || [ "${BASH4LLM_PLAT_BSD:-0}" -eq 1 ]; then
-      st_out="$(LC_ALL=C stat -f '%HT' "$cur" 2>&1)" || st_rc=$?
+    if [ "$BASH4LLM_STAT_DIALECT" = "bsd" ]; then
+      st_out="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -f '%HT' -- "$cur" 2>&1)" || st_rc=$?
+    elif [ "$BASH4LLM_STAT_DIALECT" = "gnu" ]; then
+      st_out="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -c '%F' -- "$cur" 2>&1)" || st_rc=$?
     else
-      st_out="$(LC_ALL=C stat -c '%F' "$cur" 2>&1)" || st_rc=$?
+      return 1
     fi
-    if [ "$st_rc" -ne 0 ]; then
+
+    if [ "$st_rc" -eq 0 ]; then
+      if [ "$missing_seen" -eq 1 ]; then
+        _B4L_PATH_ERR_REASON="TOCTOU_STATE_CHANGE"
+        return 1
+      fi
       case "$st_out" in
-        *"No such file or directory"*) [ "$allow_nonexistent" -eq 1 ] || return 2; missing_seen=1 ;;
-        *) return 1 ;;
+        "symbolic link"|"Symbolic Link")
+          if _is_allowed_system_symlink "$cur"; then
+            continue
+          fi
+          if [ -e "$cur" ]; then
+            _B4L_PATH_ERR_REASON="SYMLINK_VALID"
+          else
+            _B4L_PATH_ERR_REASON="SYMLINK_DANGLING"
+          fi
+          return 1
+          ;;
+        "directory"|"Directory")
+          ;;
+        *)
+          non_dir_seen=1
+          ;;
       esac
     else
-      case "$st_out" in
-        "symbolic link"|"Symbolic Link") [ "$missing_seen" -eq 0 ] || return 1; _is_allowed_system_symlink "$cur" || return 1 ;;
-        *) [ "$missing_seen" -eq 0 ] || return 1 ;;
+      # Match suffix after last ": " so filenames containing error text cannot spoof ENOENT.
+      st_line="${st_out%%$'\n'*}"
+      st_err="${st_line##*: }"
+      case "$st_err" in
+        "No such file or directory")
+          if [ "$allow_nonexistent" -eq 1 ]; then
+            missing_seen=1
+          else
+            _B4L_PATH_ERR_REASON="ENOENT"
+            return 2
+          fi
+          ;;
+        "Permission denied")
+          _B4L_PATH_ERR_REASON="EACCES"
+          return 1
+          ;;
+        "Input/output error")
+          _B4L_PATH_ERR_REASON="EIO"
+          return 1
+          ;;
+        "Not a directory")
+          _B4L_PATH_ERR_REASON="ENOTDIR"
+          return 1
+          ;;
+        "Too many levels of symbolic links")
+          _B4L_PATH_ERR_REASON="ELOOP"
+          return 1
+          ;;
+        *)
+          _B4L_PATH_ERR_REASON="UNVERIFIABLE"
+          return 1
+          ;;
       esac
     fi
   done
+
+  if [ "$had_trailing_slash" -eq 1 ] && [ "$non_dir_seen" -eq 1 ]; then
+    _B4L_PATH_ERR_REASON="ENOTDIR"
+    return 1
+  fi
+
+  _B4L_PATH_ERR_REASON="OK"
   return 0
 }
 fi
@@ -807,7 +1255,8 @@ validate_path_security() {
     log_error "SEC" "Symbolic link or unverifiable component detected on path: $target_file"
     return 1
   fi
-  local parent_dir pnorm ignore_sec=0 current_user item label owner perms gw ow
+
+  local parent_dir pnorm current_uid item label owner_uid mode_oct mode_val item_ignore
   parent_dir="$(dirname "$target_file")"
   pnorm="$parent_dir"
   while [[ "$pnorm" == *"//"* ]]; do pnorm="${pnorm//\/\//\/}"; done
@@ -815,31 +1264,83 @@ validate_path_security() {
   [ "$pnorm" != "/" ] && pnorm="${pnorm%/.}"
   [ "$pnorm" != "/" ] && pnorm="${pnorm%/}"
   [ -z "$pnorm" ] && pnorm="/"
+
   if [ -L "$pnorm" ] && ! _is_allowed_system_symlink "$pnorm"; then
     log_error "SEC" "Symbolic link detected on parent directory: $pnorm"
     return 1
   fi
   [ -d "$pnorm" ] || { log_error "SEC" "Parent directory missing: $pnorm"; return 1; }
-  if [ "${BASH4LLM_PLAT_WSL:-0}" -eq 1 ] || [ "${BASH4LLM_PLAT_CYGWIN:-0}" -eq 1 ] || is_truthy "${BASH4LLM_IGNORE_SEC_CHECKS:-0}"; then
-    ignore_sec=1
+
+  # Numeric UID check avoids passwd/NIS name-mapping ambiguity.
+  if ! current_uid="$(id -u 2>/dev/null)" || [[ ! "$current_uid" =~ ^[0-9]+$ ]]; then
+    log_error "SEC" "Unable to determine current numeric UID"
+    return 1
   fi
-  current_user="$(id -un 2>/dev/null || true)"
-  if [ -z "$current_user" ]; then
-    if [ "$ignore_sec" -eq 1 ]; then log_warn "SEC" "Unable to determine current user (ignored)"; else log_error "SEC" "Unable to determine current user"; return 1; fi
-  fi
+
+  # Note: BASH4LLM_IGNORE_SEC_CHECKS is intentionally NOT honored as a global
+  # bypass here pending explicit policy decision.
   for label in file parent; do
     if [ "$label" = "file" ]; then item="$target_file"; else item="$pnorm"; fi
-    owner="$(_get_owner "$item" || true)"
-    if [ -z "$owner" ] || { [ -n "$current_user" ] && [ "$owner" != "$current_user" ]; }; then
-      if [ "$ignore_sec" -eq 1 ]; then log_warn "SEC" "Owner check failed for ${label}: ${owner:-<empty>} (ignored)"; else log_error "SEC" "Owner check failed for ${label}: ${owner:-<empty>}"; return 1; fi
+    item_ignore=0
+    if _should_ignore_sec_for_path "$item"; then
+      item_ignore=1
     fi
-    perms="$(_get_perm_string "$item" || true)"
-    if [ -z "$perms" ] || [ "${#perms}" -lt 10 ]; then
-      if [ "$ignore_sec" -eq 1 ]; then log_warn "SEC" "Perm check failed for ${label}: ${perms:-<empty>} (ignored)"; else log_error "SEC" "Perm check failed for ${label}: ${perms:-<empty>}"; return 1; fi
+
+    # 1. Mode retrieval via lstat (4-digit masked octal 0000..7777).
+    if ! mode_oct="$(_get_mode_octal "$item" 2>/dev/null)"; then
+      if [ "$item_ignore" -eq 1 ]; then
+        log_warn "SEC" "Mode check failed for ${label}: ${item} (de-escalated on non-POSIX mount)"
+      else
+        log_error "SEC" "Mode check failed for ${label}: ${item}"
+        return 1
+      fi
     else
-      gw="${perms:5:1}"; ow="${perms:8:1}"
-      if [ "$gw" = "w" ] || [ "$ow" = "w" ]; then
-        if [ "$ignore_sec" -eq 1 ]; then log_warn "SEC" "${label} writable by group/world: $perms (ignored)"; else log_error "SEC" "${label} writable by group/world: $perms"; return 1; fi
+      mode_val=$((8#$mode_oct))
+      # SUID/SGID/Sticky on regular files and SUID on parent dirs are always blocking.
+      if [ "$label" = "file" ] && [ $((mode_val & 06000)) -ne 0 ]; then
+        log_error "SEC" "Forbidden SUID/SGID bit set on ${label} (${mode_oct}): ${item}"
+        return 1
+      fi
+      if [ "$label" = "parent" ] && [ $((mode_val & 04000)) -ne 0 ]; then
+        log_error "SEC" "Forbidden SUID bit set on ${label} (${mode_oct}): ${item}"
+        return 1
+      fi
+      if [ "$label" = "file" ] && [ $((mode_val & 01000)) -ne 0 ]; then
+        log_error "SEC" "Unexpected sticky bit set on regular file (${mode_oct}): ${item}"
+        return 1
+      fi
+      if [ "$label" = "parent" ] && [ $((mode_val & 02000)) -ne 0 ]; then
+        if [ $((mode_val & 00020)) -ne 0 ]; then
+          log_error "SEC" "Group-writable SGID parent directory (${mode_oct}): ${item}"
+          return 1
+        fi
+        log_warn "SEC" "SGID bit present on parent directory (${mode_oct}): ${item}"
+      fi
+      # Sticky bit (01000) on parent directory never waives group/world write check.
+      if [ $((mode_val & 00022)) -ne 0 ]; then
+        if [ "$item_ignore" -eq 1 ]; then
+          log_warn "SEC" "${label} writable by group/world (${mode_oct}): ${item} (de-escalated on non-POSIX mount)"
+        else
+          log_error "SEC" "${label} writable by group/world (${mode_oct}): ${item}"
+          return 1
+        fi
+      fi
+    fi
+
+    # 2. Owner UID check via lstat.
+    if ! owner_uid="$(_get_owner_uid "$item" 2>/dev/null)"; then
+      if [ "$item_ignore" -eq 1 ]; then
+        log_warn "SEC" "Owner UID check failed for ${label}: ${item} (de-escalated on non-POSIX mount)"
+      else
+        log_error "SEC" "Owner UID check failed for ${label}: ${item}"
+        return 1
+      fi
+    elif [ "$owner_uid" != "$current_uid" ]; then
+      if [ "$item_ignore" -eq 1 ]; then
+        log_warn "SEC" "Owner UID mismatch for ${label}: ${owner_uid} != ${current_uid} (de-escalated on non-POSIX mount)"
+      else
+        log_error "SEC" "Owner UID mismatch for ${label}: ${owner_uid} != ${current_uid}"
+        return 1
       fi
     fi
   done
@@ -1384,6 +1885,204 @@ _resolve_path_no_dotdot() {
   if [ -z "${anc}${tail}" ]; then printf '%s' "/"; else printf '%s' "${anc}${tail}"; fi
 }
 
+# ======================================
+# MOUNT CLASSIFICATION (WSL 2 & CYGWIN)
+# ======================================
+# Resolves mountpoint via single-pass /proc/mounts Longest Prefix Match with
+# deterministic octal unescaping (\040, \011, \012, \134); never uses printf '%b'.
+# Reconstructs options across fields 4..(NF-2) when the last two fields are
+# numeric to handle WSL 2 unescaped spaces inside aname=drvfs;path=... (NF > 6).
+# Output (rc=0): "<fstype>|<has_metadata>|<has_acl>|<has_noacl>".
+# Error contract (rc=1): empty stdout (fail-closed).
+_get_mount_info() {
+  local raw_path="${1:-}" canon="" mounts_file="/proc/mounts" out=""
+  [ -n "$raw_path" ] || return 1
+
+  # On Linux/WSL /proc/mounts is a kernel symlink to self/mounts; do not reject -L on this fixed path.
+  [ -r "$mounts_file" ] && [ -f "$mounts_file" ] || return 1
+
+  # Strict canonicalization: permissive fallback (canonical || original) is forbidden.
+  if ! canon="$(_resolve_path_no_dotdot "$raw_path")"; then
+    return 1
+  fi
+  [ -n "$canon" ] && [[ "$canon" == /* ]] || return 1
+
+  case "$canon" in
+    *[[:cntrl:]]*) return 1 ;;
+  esac
+
+  out="$(B4L_TARGET="$canon" LC_ALL=C awk '
+    function unescape_mount_field(s,    res, i, n, ch, seq) {
+      res = ""
+      n = length(s)
+      i = 1
+      while (i <= n) {
+        ch = substr(s, i, 1)
+        if (ch == "\\" && i + 3 <= n) {
+          seq = substr(s, i + 1, 3)
+          if (seq == "040") { res = res " "; i += 4; continue }
+          if (seq == "011") { res = res sprintf("%c", 9); i += 4; continue }
+          if (seq == "012") { res = res sprintf("%c", 10); i += 4; continue }
+          if (seq == "134") { res = res "\\"; i += 4; continue }
+        }
+        res = res ch
+        i++
+      }
+      return res
+    }
+    BEGIN {
+      target = ENVIRON["B4L_TARGET"]
+      while (length(target) > 1 && substr(target, length(target), 1) == "/") {
+        target = substr(target, 1, length(target) - 1)
+      }
+      best_len = -1
+      best_fs = ""
+      best_opts = ""
+    }
+    /^[[:space:]]*($|#)/ { next }
+    {
+      if (NF < 6) next
+      if ($(NF - 1) !~ /^[0-9]+$/ || $NF !~ /^[0-9]+$/) next
+      mp = unescape_mount_field($2)
+      if (substr(mp, 1, 1) != "/") next
+      while (length(mp) > 1 && substr(mp, length(mp), 1) == "/") {
+        mp = substr(mp, 1, length(mp) - 1)
+      }
+      mlen = length(mp)
+      matched = 0
+      if (mp == "/") {
+        matched = 1
+      } else if (target == mp) {
+        matched = 1
+      } else if (length(target) > mlen && substr(target, 1, mlen + 1) == mp "/") {
+        matched = 1
+      }
+      # >= ensures stacked/overmounted entries resolve to the active (last) mount.
+      if (matched && mlen >= best_len) {
+        best_len = mlen
+        best_fs = $3
+        opts = $4
+        for (j = 5; j <= NF - 2; j++) {
+          opts = opts " " $j
+        }
+        best_opts = opts
+      }
+    }
+    END {
+      if (best_len < 1 || best_fs !~ /^[A-Za-z0-9._-]+$/) exit 1
+      has_meta = 0
+      has_acl = 0
+      has_noacl = 0
+      in_aname = 0
+      nopt = split(best_opts, oarr, ",")
+      for (k = 1; k <= nopt; k++) {
+        tok = oarr[k]
+        if (tok == "acl") {
+          has_acl = 1
+          has_noacl = 0
+          continue
+        }
+        if (tok == "noacl") {
+          has_noacl = 1
+          has_acl = 0
+          continue
+        }
+        if (tok == "metadata") {
+          has_meta = 1
+          continue
+        }
+        if (substr(tok, 1, 6) == "aname=") {
+          # WSL 2 9p DrvFs encodes metadata inside semicolon-delimited aname=.
+          # Keep in_aname sticky so a comma in a Windows path cannot hide `;metadata`.
+          in_aname = 1
+          an = substr(tok, 7)
+          ns = split(an, sarr, ";")
+          for (m = 1; m <= ns; m++) {
+            if (sarr[m] == "metadata") has_meta = 1
+          }
+        } else if (in_aname) {
+          ns = split(tok, sarr, ";")
+          for (m = 1; m <= ns; m++) {
+            if (sarr[m] == "metadata") has_meta = 1
+          }
+        }
+      }
+      printf "%s|%d|%d|%d\n", best_fs, has_meta, has_acl, has_noacl
+    }
+  ' "$mounts_file" 2>/dev/null)" || return 1
+
+  [ -n "$out" ] || return 1
+  printf '%s' "$out"
+  return 0
+}
+
+# Classifies a WSL 2 filesystem strictly as "tier1", "tier2", or "unknown".
+_classify_wsl_fstype() {
+  local fs="${1,,}"
+  case "$fs" in
+    ext4|tmpfs)        printf '%s' "tier1" ;;
+    drvfs|9p|virtiofs) printf '%s' "tier2" ;;
+    *)                 printf '%s' "unknown" ;;
+  esac
+}
+
+# Fail-closed enforcement for managed directories on WSL 2: forbids Tier-2 and unknown.
+_enforce_wsl_tier1_dir() {
+  local label="${1:-dir}" dir="${2:-}" info="" fstype="" has_meta="" has_acl="" has_noacl="" tier=""
+  [ "${BASH4LLM_PLAT_WSL:-0}" -eq 1 ] || return 0
+  [ -n "$dir" ] || return 0
+
+  if ! _verify_path_no_symlinks "$dir" 1; then
+    log_error "SEC" "WSL 2 storage policy: ${label} contains symlink or is unverifiable: ${dir}"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if ! info="$(_get_mount_info "$dir")"; then
+    log_error "SEC" "WSL 2 storage policy: cannot classify mount for ${label}: ${dir} (fail-closed)"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  IFS='|' read -r fstype has_meta has_acl has_noacl <<< "$info"
+  tier="$(_classify_wsl_fstype "$fstype")"
+  if [ "$tier" != "tier1" ]; then
+    log_error "SEC" "WSL 2 storage policy: ${label} (${dir}) resides on disallowed '${fstype}' (${tier}). Move it to native ext4 (Tier-1, e.g., ~)."
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  return 0
+}
+
+# Returns 0 ONLY when owner/write-bit de-escalation to WARN is authorized
+# for the given path; returns 1 (enforce blocking checks) in all other cases.
+_should_ignore_sec_for_path() {
+  local path="${1:-}" info="" fstype="" has_meta="" has_acl="" has_noacl="" fs_lc="" tier=""
+
+  if [ "${BASH4LLM_PLAT_WSL:-0}" -eq 1 ]; then
+    info="$(_get_mount_info "$path")" || return 1
+    IFS='|' read -r fstype has_meta has_acl has_noacl <<< "$info"
+    tier="$(_classify_wsl_fstype "$fstype")"
+    if [ "$tier" = "tier2" ] && [ "${has_meta:-0}" -eq 0 ]; then
+      return 0
+    fi
+    return 1
+  fi
+
+  if [ "${BASH4LLM_PLAT_CYGWIN:-0}" -eq 1 ]; then
+    info="$(_get_mount_info "$path")" || return 1
+    IFS='|' read -r fstype has_meta has_acl has_noacl <<< "$info"
+    fs_lc="${fstype,,}"
+    if [ "${has_acl:-0}" -eq 1 ]; then
+      return 1
+    fi
+    if [ "${has_noacl:-0}" -eq 1 ]; then
+      return 0
+    fi
+    case "$fs_lc" in
+      fat|fat16|fat32|vfat|exfat|msdos) return 0 ;;
+    esac
+    return 1
+  fi
+
+  return 1
+}
+
 if [ -z "${BASH4LLM_DIR:-}" ]; then
   log_error "TMP" "BASH4LLM_DIR is empty; cannot derive directories"
   if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_TMP:-15}"; else return "${BASH4LLM_ERR_TMP:-15}"; fi
@@ -1425,6 +2124,31 @@ BASH4LLM_DIR="$_b4l_dir_canon"
 BASH4LLM_TMPDIR="$_b4l_tmp_canon"
 unset _b4l_dir_canon _b4l_tmp_canon 2>/dev/null || true
 
+# Enforce WSL 2 Tier-1 (ext4/tmpfs) policy on all managed directories.
+if [ "${BASH4LLM_PLAT_WSL:-0}" -eq 1 ]; then
+  for _b4l_pair in \
+    "BASH4LLM_DIR:${BASH4LLM_DIR}" \
+    "BASH4LLM_TMPDIR:${BASH4LLM_TMPDIR}" \
+    "BASH4LLM_CONFIG_DIR:${BASH4LLM_CONFIG_DIR}" \
+    "BASH4LLM_MODELS_DIR:${BASH4LLM_MODELS_DIR}" \
+    "BASH4LLM_TEMPLATES_DIR:${BASH4LLM_TEMPLATES_DIR}" \
+    "BASH4LLM_HISTORY_DIR:${BASH4LLM_HISTORY_DIR}" \
+    "BASH4LLM_RUN_DIR:${BASH4LLM_RUN_DIR}" \
+    "BASH4LLM_LOCKS_DIR:${BASH4LLM_LOCKS_DIR}" \
+    "BASH4LLM_EXTRAS_DIR:${BASH4LLM_EXTRAS_DIR}" \
+    "PROVIDERS_DIR:${PROVIDERS_DIR}" \
+    "BASH4LLM_LOCAL_EXTRAS_DIR:${BASH4LLM_LOCAL_EXTRAS_DIR}" \
+    "LOCAL_PROVIDERS_DIR:${LOCAL_PROVIDERS_DIR}"; do
+    _b4l_lbl="${_b4l_pair%%:*}"
+    _b4l_val="${_b4l_pair#*:}"
+    if [ -n "$_b4l_val" ] && ! _enforce_wsl_tier1_dir "$_b4l_lbl" "$_b4l_val"; then
+      unset _b4l_pair _b4l_lbl _b4l_val
+      if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_SEC:-17}"; else return "${BASH4LLM_ERR_SEC:-17}"; fi
+    fi
+  done
+  unset _b4l_pair _b4l_lbl _b4l_val
+fi
+
 if [ "${BASH4LLM_SOURCE_ONLY:-0}" -ne 1 ] && [ "${BASH_SOURCE[0]}" = "$0" ] && ! is_truthy "${DRY_RUN:-0}"; then
   safe_mkdir "$BASH4LLM_DIR" 700
   safe_mkdir "$BASH4LLM_CONFIG_DIR" 700
@@ -1459,6 +2183,17 @@ if [ "${BASH4LLM_SOURCE_ONLY:-0}" -ne 1 ] && [ "${BASH_SOURCE[0]}" = "$0" ] && !
   safe_mkdir "${BASH4LLM_TMPDIR:-}" 700
   if [ -n "${BASH4LLM_RATES_DIR:-}" ]; then
     safe_mkdir "${BASH4LLM_RATES_DIR}" 700
+  fi
+fi
+if [ "${BASH4LLM_PLAT_WSL:-0}" -eq 1 ] && [ -n "${BASH4LLM_RATES_DIR:-}" ]; then
+  if ! _enforce_wsl_tier1_dir "BASH4LLM_RATES_DIR" "${BASH4LLM_RATES_DIR}"; then
+    if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_SEC:-17}"; else return "${BASH4LLM_ERR_SEC:-17}"; fi
+  fi
+fi
+if [ "${BASH4LLM_SOURCE_ONLY:-0}" -ne 1 ] && [ "${BASH_SOURCE[0]}" = "$0" ] && ! is_truthy "${DRY_RUN:-0}"; then
+  if ! _probe_mktemp_dir "${BASH4LLM_TMPDIR:-}"; then
+    log_error "TMP" "mktemp atomic directory probe failed on BASH4LLM_TMPDIR: ${BASH4LLM_TMPDIR:-}"
+    exit "${BASH4LLM_ERR_TMP:-15}"
   fi
 fi
 
@@ -1698,17 +2433,30 @@ b64decode() {
   fi
 }
 
+# Returns byte size via lstat (does NOT dereference symlinks).
+# Contract:
+#   - Legitimate 0-byte file: stdout "0", rc=0
+#   - Error / missing / empty arg: stdout "0", rc=1
 file_size() {
-  local f="${1:-}"
-  if [ -z "$f" ] || [ ! -f "$f" ]; then
+  local f="${1:-}" out="" rc=0
+  if [ -z "$f" ] || [ -z "${BASH4LLM_STAT_BIN:-}" ] || [ -z "${BASH4LLM_STAT_DIALECT:-}" ]; then
     printf '0'
-    return 0
+    return 1
   fi
-  if [ "${BASH4LLM_PLAT_MACOS:-0}" -eq 1 ] || [ "${BASH4LLM_PLAT_BSD:-0}" -eq 1 ]; then
-    stat -f %z "$f" 2>/dev/null || printf '0'
+  if [ "$BASH4LLM_STAT_DIALECT" = "gnu" ]; then
+    out="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -c '%s' -- "$f" 2>/dev/null)" || rc=$?
+  elif [ "$BASH4LLM_STAT_DIALECT" = "bsd" ]; then
+    out="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -f '%z' -- "$f" 2>/dev/null)" || rc=$?
   else
-    stat -c %s "$f" 2>/dev/null || printf '0'
+    printf '0'
+    return 1
   fi
+  if [ "$rc" -ne 0 ] || [[ ! "$out" =~ ^[0-9]+$ ]]; then
+    printf '0'
+    return 1
+  fi
+  printf '%s' "$out"
+  return 0
 }
 
 is_valid_json_file() {
@@ -1755,7 +2503,10 @@ stage_b64() {
     tmp_local_is_temp=1
   fi
 
-  size="$(file_size "$tmp_local" 2>/dev/null || echo 0)"
+  if ! size="$(file_size "$tmp_local" 2>/dev/null)"; then
+    [ "$tmp_local_is_temp" -eq 1 ] && rm -f -- "$tmp_local" 2>/dev/null || true
+    return 1
+  fi
   if [ "$size" -gt "$max_bytes" ]; then
     log_error "STAGE" "staged payload exceeds max allowed size ($size > $max_bytes)"
     [ "$tmp_local_is_temp" -eq 1 ] && rm -f -- "$tmp_local" 2>/dev/null || true
@@ -1819,7 +2570,7 @@ _lockdir_try_recover_stale() {
       lock_ts="${lock_ts//[[:space:]]/}"
     fi
     if ! [[ "$lock_ts" =~ ^[1-9][0-9]*$ ]]; then
-      lock_ts="$(_file_mtime "$lockdir")"
+      lock_ts="$(_file_mtime "$lockdir" 2>/dev/null)" || lock_ts=""
     fi
     if [[ "$now" =~ ^[1-9][0-9]*$ ]] && [[ "$lock_ts" =~ ^[1-9][0-9]*$ ]] && [ $((now - lock_ts)) -gt "$stale_secs" ]; then
       is_orphan=1
@@ -1962,7 +2713,7 @@ show_payload_head() {
 
   if [ "${DEBUG:-0}" -eq 1 ]; then
     local sz="" summary=""
-    sz="$(file_size "$path" 2>/dev/null || echo 0)"
+    sz="$(file_size "$path" 2>/dev/null)" || sz=0
     if [[ "$path" == *.b64 ]]; then
       summary="$(b64decode < "$path" 2>/dev/null | _redact_payload_summary)"
     else
@@ -2624,6 +3375,13 @@ EOF
   fi
 
   if bash -n "$staged_file" 2>/dev/null; then
+    local _comm_bin=""
+    if ! _comm_bin="$(type -P comm 2>/dev/null)"; then
+      rm -f "$staged_file" 2>/dev/null || true
+      log_error "TMP" "Required utility 'comm' not found in PATH for provider module loading"
+      _provider_env_restore
+      return "${BASH4LLM_ERR_TMP:-15}"
+    fi
     dump_file="$(_mktemp_in_dir "$BASH4LLM_TMPDIR" "provdump.${provider}.XXXXXX" 2>/dev/null)"
     [ -z "$dump_file" ] && { rm -f "$staged_file" 2>/dev/null || true; log_error "SEC" "Cannot create provider dump file"; _provider_env_restore; return "${BASH4LLM_ERR_SEC:-17}"; }
 
@@ -2654,7 +3412,7 @@ EOF
       declare -F | awk '{print $3}' | sort > "$dump_file.before.$$" 2>/dev/null || true
       . "$staged_file"
       declare -F | awk '{print $3}' | sort > "$dump_file.after.$$" 2>/dev/null || true
-      comm -13 "$dump_file.before.$$" "$dump_file.after.$$" > "$dump_file.funcs.$$" 2>/dev/null || true
+      "$_comm_bin" -13 "$dump_file.before.$$" "$dump_file.after.$$" > "$dump_file.funcs.$$" 2>/dev/null
 
       req1="buildpayload_${provider}"
       req2="call_api_${provider}"
@@ -2770,14 +3528,23 @@ _detect_base64_opts() {
 }
 _detect_base64_opts
 
+# Returns modification time (epoch seconds) via lstat (does NOT dereference symlinks).
+# Error contract: empty stdout, rc=1.
 _file_mtime() {
-  local f="${1:-}"
-  if [ ! -e "$f" ]; then printf '0'; return 0; fi
-  if [ "${BASH4LLM_PLAT_MACOS:-0}" -eq 1 ] || [ "${BASH4LLM_PLAT_BSD:-0}" -eq 1 ]; then
-    stat -f %m "$f" 2>/dev/null || printf '0'
+  local f="${1:-}" out="" rc=0
+  [ -n "$f" ] && [ -n "${BASH4LLM_STAT_BIN:-}" ] && [ -n "${BASH4LLM_STAT_DIALECT:-}" ] || return 1
+  if [ "$BASH4LLM_STAT_DIALECT" = "gnu" ]; then
+    out="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -c '%Y' -- "$f" 2>/dev/null)" || rc=$?
+  elif [ "$BASH4LLM_STAT_DIALECT" = "bsd" ]; then
+    out="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -f '%m' -- "$f" 2>/dev/null)" || rc=$?
   else
-    stat -c %Y "$f" 2>/dev/null || printf '0'
+    return 1
   fi
+  if [ "$rc" -ne 0 ] || [[ ! "$out" =~ ^-?[0-9]+$ ]]; then
+    return 1
+  fi
+  printf '%s' "$out"
+  return 0
 }
 
 jq_safe() {
@@ -2821,7 +3588,7 @@ rotate_history() {
   
   # 1. Day-based cleaning of stale thread entries
   while IFS= read -r -d '' f; do
-    f_mtime=$(_file_mtime "$f")
+    f_mtime="$(_file_mtime "$f" 2>/dev/null)" || continue
     if [ "$f_mtime" -gt 0 ] && [ "$f_mtime" -lt "$cutoff" ]; then
       lock_exec "$HISTORY_LOCK" "$timeout" -- rm -f -- "$f" || true
     fi
@@ -2830,7 +3597,7 @@ rotate_history() {
   # 2. Memory-based array mapping of current files with their sizes and mtimes
   local total=0
   local -a entries=()
-  local oldest_mtime="" oldest_size="" oldest_path=""
+  local oldest_mtime="" oldest_size="" oldest_path="" _rf_mt="" _rf_sz=""
 
   while IFS='|' read -r oldest_mtime oldest_size oldest_path; do
     [ -z "$oldest_path" ] && continue
@@ -2838,7 +3605,9 @@ rotate_history() {
     entries+=( "$oldest_size|$oldest_path" )
   done < <(
     find "$dir" -type f -print0 2>/dev/null | while IFS= read -r -d '' f; do
-      printf '%s|%s|%s\n' "$(_file_mtime "$f")" "$(file_size "$f")" "$f"
+      _rf_mt="$(_file_mtime "$f" 2>/dev/null)" || continue
+      _rf_sz="$(file_size "$f" 2>/dev/null)" || continue
+      printf '%s|%s|%s\n' "$_rf_mt" "$_rf_sz" "$f"
     done | sort -t'|' -k1,1n
   )
 
@@ -2906,7 +3675,7 @@ save_to_history() {
 
   if [ -f "$dest" ]; then
     local size_bytes ts base history_json
-    size_bytes="$(file_size "$dest" 2>/dev/null || echo 0)"
+    size_bytes="$(file_size "$dest" 2>/dev/null)" || size_bytes=0
     ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     base="$(basename "$dest")"
 
@@ -3191,44 +3960,87 @@ execute_isolated_hook() {
 }
 fi
 
-# Unified secure file signature extraction
+# Monolithic lstat metadata tuple extracted from a SINGLE stat/gstat invocation.
+# Output contract (rc=0): "dev|ino|size|ctime|mtime|uid|gid|oct_perm" (oct_perm masked & 07777, %04o).
+# Error contract (rc=1): empty stdout.
+# Epistemic boundary: local same-host heuristic mutation indicator ONLY;
+# cross-host and cryptographic integrity rely exclusively on SHA-256 content hash.
+if ! _is_readonly_func _get_file_signature_tuple; then
+_get_file_signature_tuple() {
+  local path="${1:-}" raw="" rc=0 pipes="" oct_perm=""
+  local dev="" ino="" size="" ctime="" mtime="" uid="" gid="" raw_mode="" extra=""
+
+  [ -n "$path" ] && [ -n "${BASH4LLM_STAT_BIN:-}" ] && [ -n "${BASH4LLM_STAT_DIALECT:-}" ] || return 1
+
+  if [ "$BASH4LLM_STAT_DIALECT" = "gnu" ]; then
+    raw="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -c '%d|%i|%s|%Z|%Y|%u|%g|%a' -- "$path" 2>/dev/null)" || rc=$?
+  elif [ "$BASH4LLM_STAT_DIALECT" = "bsd" ]; then
+    raw="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -f '%d|%i|%z|%c|%m|%u|%g|%p' -- "$path" 2>/dev/null)" || rc=$?
+  else
+    return 1
+  fi
+
+  [ "$rc" -eq 0 ] && [ -n "$raw" ] || return 1
+  case "$raw" in
+    *$'
+'*|*$'
+'*) return 1 ;;
+  esac
+
+  pipes="${raw//[^|]/}"
+  [ "${#pipes}" -eq 7 ] || return 1
+
+  IFS='|' read -r dev ino size ctime mtime uid gid raw_mode extra <<< "$raw"
+  [ -z "${extra:-}" ] || return 1
+
+  [[ "$dev" =~ ^-?[0-9]+$ ]] && [[ "$ino" =~ ^[0-9]+$ ]] \
+    && [[ "$size" =~ ^[0-9]+$ ]] && [[ "$ctime" =~ ^-?[0-9]+$ ]] \
+    && [[ "$mtime" =~ ^-?[0-9]+$ ]] && [[ "$uid" =~ ^[0-9]+$ ]] \
+    && [[ "$gid" =~ ^[0-9]+$ ]] || return 1
+
+  if [ "$BASH4LLM_STAT_DIALECT" = "gnu" ]; then
+    [[ "$raw_mode" =~ ^[0-7]{1,4}$ ]] || return 1
+  else
+    [[ "$raw_mode" =~ ^[0-7]{1,7}$ ]] || return 1
+  fi
+
+  if ! oct_perm="$(_normalize_octal_mode "$raw_mode")"; then
+    return 1
+  fi
+
+  printf '%s|%s|%s|%s|%s|%s|%s|%s' \
+    "$dev" "$ino" "$size" "$ctime" "$mtime" "$uid" "$gid" "$oct_perm"
+  return 0
+}
+fi
+
+# Unified file signature: "<sha256_or_empty>|<dev>|<ino>|<size>|<ctime>|<mtime>|<uid>|<gid>|<oct_perm>".
+# Error contract: empty stdout and rc=1 if metadata tuple or requested SHA-256 fails.
 _get_file_signature() {
-  local path="${1:-}"
-  local hash="" stat_out="" dev="" inode="" size="" ctime="" mtime="" uid="" gid="" mode="" use_hash
-  [ -f "$path" ] || { printf ''; return 0; }
+  local path="${1:-}" hash="" meta_tuple="" use_hash=""
+  [ -n "$path" ] || return 1
+
+  if ! meta_tuple="$(_get_file_signature_tuple "$path")"; then
+    return 1
+  fi
 
   use_hash="${BASH4LLM_SIG_HASH:-1}"
-
-  if [ "${use_hash}" != "0" ]; then
+  if [ "$use_hash" != "0" ]; then
+    # Refuse to dereference symlinks when computing content SHA-256.
+    if [ -L "$path" ] || [ ! -f "$path" ]; then
+      return 1
+    fi
     if [ "${BASH4LLM_OPENSSL_ACTIVE:-0}" -eq 1 ]; then
-      hash="$(_secure_hash_sha256 "$path" 2>/dev/null)"
-    elif command -v sha256sum >/dev/null 2>&1; then
-      hash="$(sha256sum "$path" 2>/dev/null | awk '{print $1}' || true)"
+      hash="$(_secure_hash_sha256 "$path" 2>/dev/null)" || return 1
+    else
+      hash="$(_core_sha256 "$path" 2>/dev/null)" || return 1
     fi
-  else
-    hash=""
+    hash="${hash,,}"
+    [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || return 1
   fi
 
-  # Branch format execution based on macOS/BSD formatting vs generic Linux
-  if [ "${BASH4LLM_PLAT_MACOS:-0}" -eq 1 ] || [ "${BASH4LLM_PLAT_BSD:-0}" -eq 1 ]; then
-    stat_out="$(stat -f '%d %i %z %c %m %u %g %p' "$path" 2>/dev/null || true)"
-  else
-    stat_out="$(stat -c '%d %i %s %Z %Y %u %g %a' "$path" 2>/dev/null || true)"
-  fi
-
-  if [ -z "${stat_out:-}" ]; then
-    dev=""; inode=""; size=""; ctime=""; mtime=""; uid=""; gid=""; mode=""
-  else
-    read -r dev inode size ctime mtime uid gid mode <<EOF
-$stat_out
-EOF
-    if [ -z "${dev:-}" ] && [ -z "${inode:-}" ] && [ -z "${size:-}" ]; then
-      dev=""; inode=""; size=""; ctime=""; mtime=""; uid=""; gid=""; mode=""
-    fi
-  fi
-
-  printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \
-    "${hash:-}" "${dev:-}" "${inode:-}" "${size:-}" "${ctime:-}" "${mtime:-}" "${uid:-}" "${gid:-}" "${mode:-}"
+  printf '%s|%s' "$hash" "$meta_tuple"
+  return 0
 }
 
 getfile_signature() { _get_file_signature "$1"; }
@@ -3236,7 +4048,9 @@ getfile_signature() { _get_file_signature "$1"; }
 _is_world_writable() {
   local d="${1:-}" perms others_write
   [ -d "$d" ] || return "$BASH4LLM_ERR_TMP"
-  perms="$(_get_perm_string "$d")"
+  if ! perms="$(_get_perm_string "$d" 2>/dev/null)"; then
+    return "$BASH4LLM_ERR_TMP"
+  fi
   [ -z "$perms" ] && return "$BASH4LLM_ERR_TMP"
   others_write="$(printf '%s' "$perms" | awk '{print substr($0,9,1)}')"
   [ "$others_write" = "w" ]
@@ -3314,7 +4128,7 @@ _check_local_rate_limit_locked() {
   cutoff=$((now - 30))
   for f in "$rate_dir"/*; do
     [ -e "$f" ] || continue
-    mtime="$(_file_mtime "$f")"
+    mtime="$(_file_mtime "$f" 2>/dev/null)" || continue
     if [[ "$mtime" =~ ^[0-9]+$ ]] && [ "$mtime" -gt 0 ] && [ "$mtime" -lt "$cutoff" ]; then
       rm -f -- "$f" 2>/dev/null || true
     fi
@@ -4670,7 +5484,10 @@ call_api_streaming_groq() {
     rc_san="${pipe_rc[3]:-0}"
     rc_head="${pipe_rc[4]:-0}"
     rm -f "$decoded_payload" 2>/dev/null || true
-    buf_size="$(file_size "$stream_buf" 2>/dev/null || echo 0)"
+    if ! buf_size="$(file_size "$stream_buf" 2>/dev/null)"; then
+      rm -f "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
+      return "${BASH4LLM_ERR_TMP:-15}"
+    fi
     if [ "$rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
       rm -f "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
       return "${BASH4LLM_ERR_SEC:-17}"
@@ -5281,7 +6098,25 @@ _lock_security_guards() {
               _run_clean_env \
               _check_config_file_safe \
               _restore_trap_no_eval \
-              _lockdir_try_recover_stale 2>/dev/null || true
+              _lockdir_try_recover_stale \
+              _b4l_boot_fatal \
+              _probe_mktemp_dir \
+              _normalize_octal_mode \
+              _probe_stat_candidate \
+              _init_stat_subsystem \
+              _get_mode_octal \
+              _get_perm_string \
+              _get_owner \
+              _get_owner_uid \
+              file_size \
+              _file_mtime \
+              _get_mount_info \
+              _classify_wsl_fstype \
+              _enforce_wsl_tier1_dir \
+              _should_ignore_sec_for_path \
+              _get_file_signature_tuple \
+              _get_file_signature 2>/dev/null || true
+  readonly BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT 2>/dev/null || true
 }
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   _lock_security_guards
@@ -6061,13 +6896,18 @@ finalize_and_output() {
 _validate_sml_file() {
   local file="${1:-}" orig_sz=0 san_sz=0 san_cmp=""
   [ -f "$file" ] && [ -s "$file" ] || return 1
-  orig_sz="$(file_size "$file" 2>/dev/null || echo 0)"
+  if ! orig_sz="$(file_size "$file" 2>/dev/null)"; then
+    return 1
+  fi
   san_cmp="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" sml.san 2>/dev/null)" || return 1
   if ! _sanitize_ecma48_utf8 < "$file" > "$san_cmp"; then
     rm -f "$san_cmp" 2>/dev/null || true
     return 1
   fi
-  san_sz="$(file_size "$san_cmp" 2>/dev/null || echo 0)"
+  if ! san_sz="$(file_size "$san_cmp" 2>/dev/null)"; then
+    rm -f "$san_cmp" 2>/dev/null || true
+    return 1
+  fi
   rm -f "$san_cmp" 2>/dev/null || true
   if [ "${san_sz:-0}" -ne "${orig_sz:-0}" ]; then
     return 1
@@ -6677,7 +7517,13 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
                  _thread_meta_and_index_locked _thread_append_line_locked \
                  _restore_trap_no_eval _lock_security_guards _rsi_cleanup _validate_runtime_params \
                  _is_allowed_system_symlink _verify_path_no_symlinks \
+                 _b4l_boot_fatal _probe_mktemp_dir _normalize_octal_mode \
+                 _probe_stat_candidate _init_stat_subsystem _get_mode_octal \
+                 _get_owner_uid _get_mount_info _classify_wsl_fstype \
+                 _enforce_wsl_tier1_dir _should_ignore_sec_for_path \
+                 _get_file_signature_tuple \
                  diagnose_tls_connection emit_json_diagnostics _cleanup_sourced_env 2>/dev/null || true
+    unset BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT _B4L_PATH_ERR_REASON 2>/dev/null || true
   }
 
   if [ "${BASH4LLM_OPENSSL_ACTIVE:-0}" -eq 1 ] && vault_exists && [ -t 0 ]; then
