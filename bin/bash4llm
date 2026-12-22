@@ -158,6 +158,16 @@ safe_mkdir() {
   if [ -z "$dir" ]; then
     return 1
   fi
+  if type _verify_path_no_symlinks >/dev/null 2>&1; then
+    if ! _verify_path_no_symlinks "$dir" 1; then
+      log_error "SEC" "Directory path contains symlink or is unverifiable: $dir"
+      if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+        exit "${BASH4LLM_ERR_SEC:-17}"
+      else
+        return "${BASH4LLM_ERR_SEC:-17}"
+      fi
+    fi
+  fi
   if [ -L "$dir" ]; then
     log_error "TMP" "Directory is a symlink: $dir"
     if [ "${BASH_SOURCE[0]}" = "$0" ]; then
@@ -633,7 +643,45 @@ validate_file_input() {
   if [ "${count:-0}" -gt 0 ]; then
     return 4
   fi
-  if ! LC_ALL=C awk 'BEGIN{for(i=128;i<=159;i++)c[i]=sprintf("%c%c",194,i)}{for(i=128;i<=159;i++)if(index($0,c[i])>0)exit 4}' "$f" 2>/dev/null; then
+  if ! LC_ALL=C awk '
+    BEGIN {
+      for (i = 1; i <= 255; i++) o[sprintf("%c", i)] = i
+      ascii_re = "^[" sprintf("%c%c", 9, 13) " -~]*$"
+      need = 0; len = 0; b0 = 0
+    }
+    {
+      if ($0 ~ ascii_re) { if (need > 0) exit 4; next }
+      n = length($0)
+      for (i = 1; i <= n; i++) {
+        ch = substr($0, i, 1)
+        if (!(ch in o)) exit 4
+        b = o[ch]
+        if (need > 0) {
+          if (b < 128 || b > 191) exit 4
+          if (len == 2 && b0 == 194 && b <= 159) exit 4
+          if (len == 3 && need == 2) {
+            if (b0 == 224 && b < 160) exit 4
+            if (b0 == 237 && b > 159) exit 4
+          } else if (len == 4 && need == 3) {
+            if (b0 == 240 && b < 144) exit 4
+            if (b0 == 244 && b > 143) exit 4
+          }
+          need--; continue
+        }
+        if (b < 128) {
+          if (b != 9 && b != 13 && (b < 32 || b > 126)) exit 4
+        } else if (b >= 194 && b <= 223) {
+          len = 2; need = 1; b0 = b
+        } else if (b >= 224 && b <= 239) {
+          len = 3; need = 2; b0 = b
+        } else if (b >= 240 && b <= 244) {
+          len = 4; need = 3; b0 = b
+        } else { exit 4 }
+      }
+      if (need > 0) exit 4
+    }
+    END { if (need > 0) exit 4 }
+  ' < "$f" 2>/dev/null; then
     return 4
   fi
 
@@ -665,6 +713,87 @@ _get_owner() {
   fi
 }
 
+if ! _is_readonly_func _is_allowed_system_symlink; then
+_is_allowed_system_symlink() {
+  local comp="${1:-}" target="" link_uid="" tgt_info=""
+  if [ "${BASH4LLM_PLAT_MACOS:-0}" -eq 1 ] && [ "$comp" = "/var" ]; then
+    command -v readlink >/dev/null 2>&1 || return 1
+    target="$(readlink "$comp" 2>/dev/null || true)"
+    case "$target" in
+      private/var|/private/var) ;;
+      *) return 1 ;;
+    esac
+    link_uid="$(LC_ALL=C stat -f '%u' "$comp" 2>/dev/null || true)"
+    [ "$link_uid" = "0" ] || return 1
+    [ ! -L "/private/var" ] || return 1
+    tgt_info="$(LC_ALL=C stat -f '%u|%HT' "/private/var" 2>/dev/null || true)"
+    [ "$tgt_info" = "0|Directory" ] || return 1
+    return 0
+  fi
+  return 1
+}
+fi
+
+if ! _is_readonly_func _verify_path_no_symlinks; then
+_verify_path_no_symlinks() {
+  local raw="${1:-}" allow_nonexistent="${2:-0}" p="" cur="" seg="" parent=""
+  local st_out="" st_rc=0 missing_seen=0
+  local -a segs=()
+  [ -n "$raw" ] || return 1
+  case "$raw" in *[[:cntrl:]]*) return 1 ;; esac
+  p="$raw"
+  case "$p" in
+    /*) ;;
+    *) p="${PWD%/}/${p}" ;;
+  esac
+  while [[ "$p" == *"//"* ]]; do p="${p//\/\//\/}"; done
+  while [[ "$p" == *"/./"* ]]; do p="${p//\/.\//\/}"; done
+  [ "$p" != "/" ] && p="${p%/.}"
+  [ "$p" != "/" ] && p="${p%/}"
+  [ -z "$p" ] && p="/"
+  IFS='/' read -r -a segs <<< "${p#/}"
+  for seg in ${segs[@]+"${segs[@]}"}; do
+    if [ -z "$seg" ] || [ "$seg" = "." ]; then continue; fi
+    if [ "$seg" = ".." ]; then
+      [ "$missing_seen" -eq 0 ] || return 1
+      [ -z "$cur" ] && continue
+      [ -d "$cur" ] || return 1
+      parent="$(cd "$cur/.." >/dev/null 2>&1 && pwd -P)" || return 1
+      cur="${parent%/}"
+      continue
+    fi
+    cur="${cur}/${seg}"
+    if [ -L "$cur" ]; then
+      [ "$missing_seen" -eq 0 ] || return 1
+      _is_allowed_system_symlink "$cur" || return 1
+      continue
+    fi
+    if [ -e "$cur" ]; then
+      [ "$missing_seen" -eq 0 ] || return 1
+      continue
+    fi
+    st_out=""; st_rc=0
+    if [ "${BASH4LLM_PLAT_MACOS:-0}" -eq 1 ] || [ "${BASH4LLM_PLAT_BSD:-0}" -eq 1 ]; then
+      st_out="$(LC_ALL=C stat -f '%HT' "$cur" 2>&1)" || st_rc=$?
+    else
+      st_out="$(LC_ALL=C stat -c '%F' "$cur" 2>&1)" || st_rc=$?
+    fi
+    if [ "$st_rc" -ne 0 ]; then
+      case "$st_out" in
+        *"No such file or directory"*) [ "$allow_nonexistent" -eq 1 ] || return 2; missing_seen=1 ;;
+        *) return 1 ;;
+      esac
+    else
+      case "$st_out" in
+        "symbolic link"|"Symbolic Link") [ "$missing_seen" -eq 0 ] || return 1; _is_allowed_system_symlink "$cur" || return 1 ;;
+        *) [ "$missing_seen" -eq 0 ] || return 1 ;;
+      esac
+    fi
+  done
+  return 0
+}
+fi
+
 if ! _is_readonly_func validate_path_security; then
 validate_path_security() {
   local target_file="${1:-}"
@@ -674,10 +803,19 @@ validate_path_security() {
     return 1
   fi
   [ -f "$target_file" ] && [ -r "$target_file" ] || return 1
+  if ! _verify_path_no_symlinks "$target_file" 0; then
+    log_error "SEC" "Symbolic link or unverifiable component detected on path: $target_file"
+    return 1
+  fi
   local parent_dir pnorm ignore_sec=0 current_user item label owner perms gw ow
   parent_dir="$(dirname "$target_file")"
-  pnorm="${parent_dir%/}"; [ -z "$pnorm" ] && pnorm="/"
-  if [ -L "$pnorm" ]; then
+  pnorm="$parent_dir"
+  while [[ "$pnorm" == *"//"* ]]; do pnorm="${pnorm//\/\//\/}"; done
+  while [[ "$pnorm" == *"/./"* ]]; do pnorm="${pnorm//\/.\//\/}"; done
+  [ "$pnorm" != "/" ] && pnorm="${pnorm%/.}"
+  [ "$pnorm" != "/" ] && pnorm="${pnorm%/}"
+  [ -z "$pnorm" ] && pnorm="/"
+  if [ -L "$pnorm" ] && ! _is_allowed_system_symlink "$pnorm"; then
     log_error "SEC" "Symbolic link detected on parent directory: $pnorm"
     return 1
   fi
@@ -1250,8 +1388,8 @@ if [ -z "${BASH4LLM_DIR:-}" ]; then
   log_error "TMP" "BASH4LLM_DIR is empty; cannot derive directories"
   if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_TMP:-15}"; else return "${BASH4LLM_ERR_TMP:-15}"; fi
 fi
-if [ -L "${BASH4LLM_DIR%/}" ]; then
-  log_error "SEC" "BASH4LLM_DIR must not be a symbolic link: ${BASH4LLM_DIR}"
+if [ -L "${BASH4LLM_DIR%/}" ] || ! _verify_path_no_symlinks "${BASH4LLM_DIR}" 1; then
+  log_error "SEC" "BASH4LLM_DIR must not be or traverse a symbolic link: ${BASH4LLM_DIR}"
   if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_SEC:-17}"; else return "${BASH4LLM_ERR_SEC:-17}"; fi
 fi
 _b4l_dir_canon="$(_resolve_path_no_dotdot "${BASH4LLM_DIR}" || true)"
@@ -1263,8 +1401,8 @@ if _is_forbidden_tmp_root "$_b4l_dir_canon"; then
   log_error "TMP" "BASH4LLM_DIR must not reside in a forbidden temp directory: ${_b4l_dir_canon}"
   if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_TMP:-15}"; else return "${BASH4LLM_ERR_TMP:-15}"; fi
 fi
-if [ -L "${BASH4LLM_TMPDIR%/}" ]; then
-  log_error "SEC" "BASH4LLM_TMPDIR must not be a symbolic link: ${BASH4LLM_TMPDIR}"
+if [ -L "${BASH4LLM_TMPDIR%/}" ] || ! _verify_path_no_symlinks "${BASH4LLM_TMPDIR}" 1; then
+  log_error "SEC" "BASH4LLM_TMPDIR must not be or traverse a symbolic link: ${BASH4LLM_TMPDIR}"
   if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_SEC:-17}"; else return "${BASH4LLM_ERR_SEC:-17}"; fi
 fi
 _b4l_tmp_canon="$(_resolve_path_no_dotdot "${BASH4LLM_TMPDIR:-}" || true)"
@@ -4161,7 +4299,7 @@ if [ -n "${PROVIDER_API_ENV_groq:-}" ] && declare -p "${PROVIDER_API_ENV_groq}" 
 fi
 
 buildpayload_groq() {
-  local tmp_payload="" stream_json="" VALID_MESSAGES_JSON="" http_code="" edgecase=0 now_ts="" model_from_file="" payload_size=0 staged_b64="" tmp_b64="" content_val="" msgs="" msgs_from_file=""
+  local tmp_payload="" stream_json="" VALID_MESSAGES_JSON="" http_code="" edgecase=0 now_ts="" model_from_file="" payload_size=0 staged_b64="" tmp_b64="" msgs="" msgs_from_file=""
 
   tmp_payload="$(_mktemp_in_dir "$RUN_TMPDIR" payload.XXXXXX.json 2>/dev/null || _tmpf file "$RUN_TMPDIR" payload.json)"
 
@@ -4204,29 +4342,56 @@ buildpayload_groq() {
       return "${BASH4LLM_ERR_SEC:-17}"
     fi
     if printf '%s' "$JSON_INPUT" | _run_clean_env jq -e 'has("messages")' >/dev/null 2>&1; then
-      msgs="$(printf '%s' "$JSON_INPUT" | _run_clean_env jq -c '.messages | select(type=="array" and length>0)' 2>/dev/null || true)"
+      msgs="$(printf '%s' "$JSON_INPUT" | _run_clean_env jq -c '
+        .messages | select(
+          type == "array" and length > 0 and all(
+            type == "object" and
+            ((keys - ["role", "content", "name"]) | length == 0) and
+            (.role | type == "string" and (. == "user" or . == "assistant" or . == "system")) and
+            (.content | type == "string" and length > 0) and
+            ((has("name") | not) or (.name | type == "string" and length > 0))
+          )
+        )
+      ' 2>/dev/null || true)"
       if [ -z "$msgs" ]; then
         rm -f -- "$tmp_payload" 2>/dev/null || true
-        log_error "PARSE" "JSON_INPUT messages field must be a non-empty array"
+        log_error "PARSE" "JSON_INPUT messages must be a non-empty array of valid message objects"
         return "${BASH4LLM_ERR_PARSE:-13}"
       fi
       VALID_MESSAGES_JSON="$msgs"
     else
-      content_val="$(printf '%s' "$JSON_INPUT" | _run_clean_env jq -r '.content // .prompt // empty' 2>/dev/null || true)"
-      if [ -n "$content_val" ]; then
-        VALID_MESSAGES_JSON="$(_run_clean_env jq -c -n --arg content "$content_val" '[{role:"user",content:$content}]')"
-      else
+      msgs="$(printf '%s' "$JSON_INPUT" | _run_clean_env jq -c '
+        if has("content") then
+          .content | select(type == "string" and length > 0) | [{role:"user", content:.}]
+        elif has("prompt") then
+          .prompt | select(type == "string" and length > 0) | [{role:"user", content:.}]
+        else
+          empty
+        end
+      ' 2>/dev/null || true)"
+      if [ -z "$msgs" ]; then
         rm -f -- "$tmp_payload" 2>/dev/null || true
-        log_error "PARSE" "JSON_INPUT requires a non-empty messages array or content/prompt"
+        log_error "PARSE" "JSON_INPUT requires a non-empty messages array or non-empty string content/prompt"
         return "${BASH4LLM_ERR_PARSE:-13}"
       fi
+      VALID_MESSAGES_JSON="$msgs"
     fi
   fi
 
   if [ -z "$VALID_MESSAGES_JSON" ] && [ -n "${MESSAGES_JSON:-}" ]; then
-    if ! printf '%s' "$MESSAGES_JSON" | _run_clean_env jq -s -e 'length == 1 and (.[0] | type == "array" and length > 0)' >/dev/null 2>&1; then
+    if ! printf '%s' "$MESSAGES_JSON" | _run_clean_env jq -s -e '
+      length == 1 and (.[0] | (
+        type == "array" and length > 0 and all(
+          type == "object" and
+          ((keys - ["role", "content", "name"]) | length == 0) and
+          (.role | type == "string" and (. == "user" or . == "assistant" or . == "system")) and
+          (.content | type == "string" and length > 0) and
+          ((has("name") | not) or (.name | type == "string" and length > 0))
+        )
+      ))
+    ' >/dev/null 2>&1; then
       rm -f -- "$tmp_payload" 2>/dev/null || true
-      log_error "PARSE" "MESSAGES_JSON is invalid or not a non-empty JSON array"
+      log_error "PARSE" "MESSAGES_JSON must be a non-empty array of valid message objects"
       return "${BASH4LLM_ERR_PARSE:-13}"
     fi
     VALID_MESSAGES_JSON="${MESSAGES_JSON}"
@@ -5104,6 +5269,8 @@ _lock_security_guards() {
   readonly -f _exec_curl_secure \
               verify_module_integrity \
               read_secure_input \
+              _is_allowed_system_symlink \
+              _verify_path_no_symlinks \
               validate_path_security \
               atomic_write \
               check_local_rate_limit \
@@ -5778,17 +5945,16 @@ finalize_and_output() {
   local resp_file="" tmp_copy="" len=0 do_save=0 dest_dir="" dest_path="" tmp_save="" _fo_rc=0
 
   if [ -n "${OUT_PATH:-}" ] && { [ "$mode" = "text" ] || [ "$mode" = "raw" ]; } && [ "${FORCE_SAVE_MODE:-}" != "nosave" ]; then
-    local _out_norm="${OUT_PATH%/}" _out_parent=""
+    if ! _verify_path_no_symlinks "$OUT_PATH" 1; then
+      log_error "SEC" "Symbolic link or unverifiable path rejected on --out: $OUT_PATH"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    local _out_norm="$OUT_PATH"
+    while [[ "$_out_norm" == *"//"* ]]; do _out_norm="${_out_norm//\/\//\/}"; done
+    while [[ "$_out_norm" == *"/./"* ]]; do _out_norm="${_out_norm//\/.\//\/}"; done
+    [ "$_out_norm" != "/" ] && _out_norm="${_out_norm%/.}"
+    [ "$_out_norm" != "/" ] && _out_norm="${_out_norm%/}"
     [ -z "$_out_norm" ] && _out_norm="/"
-    if [ -L "$_out_norm" ]; then
-      log_error "SEC" "Symbolic link detected on --out path: $OUT_PATH"
-      return "${BASH4LLM_ERR_SEC:-17}"
-    fi
-    _out_parent="$(dirname "$_out_norm")"
-    if [ -L "${_out_parent%/}" ]; then
-      log_error "SEC" "Symbolic link detected on --out parent directory: $_out_parent"
-      return "${BASH4LLM_ERR_SEC:-17}"
-    fi
     if [ -e "$_out_norm" ] && [ ! -d "$_out_norm" ] && [ ! -f "$_out_norm" ]; then
       log_error "SEC" "Unsafe non-regular file type on --out path: $OUT_PATH"
       return "${BASH4LLM_ERR_SEC:-17}"
@@ -5864,16 +6030,16 @@ finalize_and_output() {
         dest_dir="$BASH4LLM_HISTORY_DIR"
         dest_path="$dest_dir/$(date +%Y%m%d-%H%M%S)-groq-output-$$.txt"
       fi
-      if [ -L "${dest_dir%/}" ]; then
-        log_error "SEC" "Symbolic link detected on output directory: $dest_dir"
+      if ! _verify_path_no_symlinks "$dest_dir" 1; then
+        log_error "SEC" "Symbolic link or unverifiable output directory: $dest_dir"
         return "${BASH4LLM_ERR_SEC:-17}"
       fi
       safe_mkdir "$dest_dir" 700
       if [ -z "$OUT_PATH" ]; then
         chmod 700 "$dest_dir" 2>/dev/null || true
       fi
-      if [ -L "$dest_path" ] || { [ -e "$dest_path" ] && [ ! -f "$dest_path" ]; }; then
-        log_error "SEC" "Symbolic link or non-regular file detected on output path: $dest_path"
+      if ! _verify_path_no_symlinks "$dest_path" 1 || [ -L "$dest_path" ] || { [ -e "$dest_path" ] && [ ! -f "$dest_path" ]; }; then
+        log_error "SEC" "Symbolic link, unverifiable, or non-regular output path: $dest_path"
         return "${BASH4LLM_ERR_SEC:-17}"
       fi
 
@@ -6251,11 +6417,12 @@ perform_request_once() {
 
 #--3<---[ SECTION: CORE_SETUP_INPUT_HELPERS ]--->3--
 collect_input_from_files() {
-  local out="" first=1 f _p=""
+  local out="" first=1 f="" _vns_rc=0
   for f in "$@"; do
-    _p="$(dirname -- "$f")"; _p="${_p%/}"; [ -z "$_p" ] && _p="/"
-    if [ -L "$f" ] || [ -L "$_p" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then
-      log_error "SEC" "Symbolic link or non-regular file rejected for -f: $f"
+    _vns_rc=0
+    _verify_path_no_symlinks "$f" 0 || _vns_rc=$?
+    if [ "$_vns_rc" -eq 1 ] || [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then
+      log_error "SEC" "Symbolic link, unverifiable, or non-regular file rejected for -f: $f"
       exit "${BASH4LLM_ERR_SEC:-17}"
     fi
     if file_readable "$f"; then
@@ -6274,16 +6441,17 @@ collect_input_from_files() {
 }
 
 expand_args_to_content() {
-  local out="" first=1 a _p=""
+  local out="" first=1 a="" _vns_rc=0
   for a in ${ARGS[@]+"${ARGS[@]}"}; do
     if [ -L "$a" ]; then
       log_error "SEC" "Symbolic link rejected in positional argument: $a"
       exit "${BASH4LLM_ERR_SEC:-17}"
     fi
     if [ -e "$a" ] && [ ! -d "$a" ]; then
-      _p="$(dirname -- "$a")"; _p="${_p%/}"; [ -z "$_p" ] && _p="/"
-      if [ -L "$_p" ] || [ ! -f "$a" ]; then
-        log_error "SEC" "Symlink parent or non-regular file rejected in argument: $a"
+      _vns_rc=0
+      _verify_path_no_symlinks "$a" 0 || _vns_rc=$?
+      if [ "$_vns_rc" -ne 0 ] || [ ! -f "$a" ]; then
+        log_error "SEC" "Symlink ancestor, unverifiable, or non-regular file rejected in argument: $a"
         exit "${BASH4LLM_ERR_SEC:-17}"
       fi
     fi
@@ -6508,6 +6676,7 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
                  _thread_state_write_unlocked _thread_meta_upsert_locked \
                  _thread_meta_and_index_locked _thread_append_line_locked \
                  _restore_trap_no_eval _lock_security_guards _rsi_cleanup _validate_runtime_params \
+                 _is_allowed_system_symlink _verify_path_no_symlinks \
                  diagnose_tls_connection emit_json_diagnostics _cleanup_sourced_env 2>/dev/null || true
   }
 
@@ -6930,6 +7099,12 @@ _validate_runtime_params || exit $?
 # Enforce B-07: forbid combining --json-input / JSON_INPUT with --thread / THREAD_ID
 if [ -n "${THREAD_ID:-}" ] && { [ "${JSON_INPUT_CLI_SET:-0}" -eq 1 ] || [ -n "${JSON_INPUT:-}" ]; }; then
   log_error "TMP" "Options --json-input and --thread cannot be combined"
+  exit "${BASH4LLM_ERR_TMP:-15}"
+fi
+
+# Enforce ADV-3.1: forbid combining --json-input / JSON_INPUT with --batch / BATCH_FILE
+if [ -n "${BATCH_FILE:-}" ] && { [ "${JSON_INPUT_CLI_SET:-0}" -eq 1 ] || [ "${JSON_INPUT_FROM_STDIN:-0}" -eq 1 ] || [ -n "${JSON_INPUT:-}" ]; }; then
+  log_error "TMP" "Options --json-input and --batch cannot be combined"
   exit "${BASH4LLM_ERR_TMP:-15}"
 fi
 
@@ -7824,14 +7999,28 @@ if [ "${JSON_INPUT_FROM_STDIN:-0}" -eq 1 ]; then
   rm -f -- "$_b4l_json_file" 2>/dev/null || true
   unset _b4l_json_file _b4l_vfi_rc 2>/dev/null || true
 elif [ ! -t 0 ]; then
-  stdin_buffer="$(cat - 2>/dev/null || true)"
-  if [ -n "$stdin_buffer" ] && printf '%s' "$stdin_buffer" | jq -s -e 'length == 1 and (.[0] | type == "object" and has("api_key"))' >/dev/null 2>&1; then
-    stdin_buffer=""
-    log_error "SEC" "Rejected stdin JSON containing forbidden top-level api_key field"
+  _b4l_stdin_file="$(_tmpf file "$RUN_TMPDIR" stdin_raw 2>/dev/null)" || exit "${BASH4LLM_ERR_TMP:-15}"
+  if ! cat - > "$_b4l_stdin_file" 2>/dev/null; then
+    rm -f -- "$_b4l_stdin_file" 2>/dev/null || true
+    log_error "TMP" "Failed to read input from stdin"
+    exit "${BASH4LLM_ERR_TMP:-15}"
+  fi
+  _b4l_vfi_rc=0
+  validate_file_input "$_b4l_stdin_file" || _b4l_vfi_rc=$?
+  if [ "$_b4l_vfi_rc" -eq 0 ]; then
+    if _run_clean_env jq -s -e 'length == 1 and (.[0] | type == "object" and has("api_key"))' "$_b4l_stdin_file" >/dev/null 2>&1; then
+      rm -f -- "$_b4l_stdin_file" 2>/dev/null || true
+      log_error "SEC" "Rejected stdin JSON containing forbidden top-level api_key field"
+      exit "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    STDIN_CONTENT="$(cat -- "$_b4l_stdin_file")"
+  elif [ "$_b4l_vfi_rc" -ne 3 ]; then
+    rm -f -- "$_b4l_stdin_file" 2>/dev/null || true
+    log_error "SEC" "Stdin rejected (binary, control bytes, or malformed UTF-8 detected)"
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
-  STDIN_CONTENT="$stdin_buffer"
-  stdin_buffer=""
+  rm -f -- "$_b4l_stdin_file" 2>/dev/null || true
+  unset _b4l_stdin_file _b4l_vfi_rc 2>/dev/null || true
 fi
 
 if [ "${JSON_INPUT_FROM_STDIN:-0}" -eq 0 ] && { [ "${JSON_INPUT_CLI_SET:-0}" -eq 1 ] || [ -n "${JSON_INPUT:-}" ]; }; then
@@ -8072,10 +8261,14 @@ _save_thread_turn() {
 }
 
 if [ -n "$BATCH_FILE" ]; then
-  if [ -L "$BATCH_FILE" ] || { [ -e "$BATCH_FILE" ] && [ ! -f "$BATCH_FILE" ]; }; then
-    log_error "SEC" "Symbolic link or non-regular --batch file: $BATCH_FILE"
+  _bf_vns=0
+  _verify_path_no_symlinks "$BATCH_FILE" 0 || _bf_vns=$?
+  if [ "$_bf_vns" -eq 1 ] || [ -L "$BATCH_FILE" ] || { [ -e "$BATCH_FILE" ] && [ ! -f "$BATCH_FILE" ]; }; then
+    unset _bf_vns
+    log_error "SEC" "Symbolic link, unverifiable, or non-regular --batch file: $BATCH_FILE"
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
+  unset _bf_vns
   if [ ! -f "$BATCH_FILE" ] || [ ! -r "$BATCH_FILE" ]; then
     log_error "TMP" "Batch file missing or unreadable: $BATCH_FILE"
     exit "${BASH4LLM_ERR_TMP:-15}"
