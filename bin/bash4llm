@@ -81,7 +81,10 @@ BASH4LLM_KEY_MANUAL_PROMPT=0
 VALIDATE_SML=0
 VALIDATE_REGEX=""
 SANITIZE_OUTPUT=0
-JSON_DIAGNOSTICS=0
+case "${JSON_DIAGNOSTICS:-0}" in
+  1|true|TRUE|True|yes|YES|Yes) JSON_DIAGNOSTICS=1 ;;
+  *) JSON_DIAGNOSTICS=0 ;;
+esac
 
 # Initialize cache for model normalization
 declare -A BASH4LLM_MODEL_CACHE=()
@@ -385,17 +388,21 @@ log_warn() {
 }
 
 log_error() {
-  local code="${1:-ERROR}" msg="${2:-}" err_num=13
-  case "$code" in
-    APIKEY|NO_KEY)   err_num="${BASH4LLM_ERR_NO_API_KEY:-10}" ;;
-    BAD_MODEL|MODEL) err_num="${BASH4LLM_ERR_BAD_MODEL:-11}" ;;
-    CURL|NETWORK)    err_num="${BASH4LLM_ERR_CURL_FAILED:-12}" ;;
-    SYNTAX_VAL|PARSE)err_num="${BASH4LLM_ERR_PARSE:-13}" ;;
-    PROMPT|NO_PROMPT)err_num="${BASH4LLM_ERR_NO_PROMPT:-14}" ;;
-    ARGS|TMP|STORAGE|CONFIG|FILE|THREAD|LOCKTIMEOUT|RESP|PAYLOAD|STAGE|ATOMICFAIL|B64FAIL|B64DECODE|HISTORYFAIL|EXTRAS|GUI|CHAT|TEST) err_num="${BASH4LLM_ERR_TMP:-15}" ;;
-    API|MODELREFRESH|CALL|CALL_STREAM) err_num="${BASH4LLM_ERR_API:-16}" ;;
-    SEC|SECURITY)    err_num="${BASH4LLM_ERR_SEC:-17}" ;;
-  esac
+  local code="${1:-ERROR}" msg="${2:-}" err_num="${3:-}"
+  if [[ ! "$err_num" =~ ^[0-9]+$ ]]; then
+    err_num=13
+    case "$code" in
+      USAGE)           err_num=2 ;;
+      APIKEY|NO_KEY)   err_num="${BASH4LLM_ERR_NO_API_KEY:-10}" ;;
+      BAD_MODEL|MODEL) err_num="${BASH4LLM_ERR_BAD_MODEL:-11}" ;;
+      CURL|NETWORK)    err_num="${BASH4LLM_ERR_CURL_FAILED:-12}" ;;
+      SYNTAX_VAL|PARSE)err_num="${BASH4LLM_ERR_PARSE:-13}" ;;
+      PROMPT|NO_PROMPT)err_num="${BASH4LLM_ERR_NO_PROMPT:-14}" ;;
+      ARGS|TMP|STORAGE|CONFIG|FILE|THREAD|LOCKTIMEOUT|RESP|PAYLOAD|STAGE|ATOMICFAIL|B64FAIL|B64DECODE|HISTORYFAIL|EXTRAS|GUI|CHAT|TEST|MANIFESTFAIL|UI_STATE|DRYRUN|DOCS|EXTRACT|PROVIDER) err_num="${BASH4LLM_ERR_TMP:-15}" ;;
+      API|MODELREFRESH|CALL|CALL_STREAM|STREAM|REQUEST) err_num="${BASH4LLM_ERR_API:-16}" ;;
+      SEC|SECURITY)    err_num="${BASH4LLM_ERR_SEC:-17}" ;;
+    esac
+  fi
 
   if is_truthy "${JSON_DIAGNOSTICS:-0}"; then
     emit_json_diagnostics "ERROR" "$err_num" "$code" "$msg"
@@ -1527,7 +1534,7 @@ print_persistence_reminder() {
 is_valid_json_string() {
   local s="${1:-}"
   [ -n "${s:-}" ] || return 1
-  printf '%s' "$s" | jq -e . >/dev/null 2>&1
+  printf '%s' "$s" | _run_clean_env jq -e . >/dev/null 2>&1
 }
 
 # Portable Base64 encoding removing the -A flag issue in LibreSSL/BSD
@@ -1570,7 +1577,7 @@ is_valid_json_file() {
   local f="${1:-}"
   [ -f "$f" ] || return 1
   [ -s "$f" ] || return 1
-  jq -e . "$f" >/dev/null 2>&1
+  _run_clean_env jq -e . "$f" >/dev/null 2>&1
 }
 
 stage_b64() {
@@ -1602,7 +1609,7 @@ stage_b64() {
       log_error "STAGE" "failed to allocate tmp_local"
       return 1
     }
-    if ! cat - > "$tmp_local" 2>/dev/null; then
+    if ! _run_clean_env cat - > "$tmp_local" 2>/dev/null; then
       rm -f -- "$tmp_local" 2>/dev/null || true
       log_error "STAGE" "failed to write staging payload from stdin"
       return 1
@@ -1623,7 +1630,7 @@ stage_b64() {
     return 1
   }
 
-  if base64 "$tmp_local" 2>/dev/null | tr -d '\012' > "$tmp_b64"; then
+  if _run_clean_env base64 "$tmp_local" 2>/dev/null | _run_clean_env tr -d '\012' > "$tmp_b64"; then
     :
   else
     rm -f -- "$tmp_b64" 2>/dev/null || true
@@ -1636,7 +1643,7 @@ stage_b64() {
   chmod 600 "$tmp_b64" 2>/dev/null || true
 
   lockfile="${workdir%/}/.bash4llm.lock"
-  lock_exec "$lockfile" 10 -- mv -f -- "$tmp_b64" "$dst" || {
+  lock_exec "$lockfile" 10 -- _run_clean_env mv -f -- "$tmp_b64" "$dst" || {
     rm -f -- "$tmp_local" "$tmp_b64" 2>/dev/null || true
     return 1
   }
@@ -1645,7 +1652,7 @@ stage_b64() {
   [ "$tmp_local_is_temp" -eq 1 ] && rm -f -- "$tmp_local" 2>/dev/null || true
 
   if [ "${DEBUG:-0}" -eq 1 ]; then
-    log_info "STAGE" "staged base64 payload: $dst (size $(wc -c < "$dst" 2>/dev/null)B)"
+    log_info "STAGE" "staged base64 payload: $dst (size $(_run_clean_env wc -c < "$dst" 2>/dev/null)B)"
   fi
   return 0
 }
@@ -1872,23 +1879,23 @@ extract_text_from_resp() {
   if ! cp -f -P "$resp_file" "$tmp_copy" 2>/dev/null; then rm -f -- "$tmp_copy" 2>/dev/null || true; return 1; fi
   resp_file="$tmp_copy"
   if ! is_valid_json_file "$resp_file"; then rm -f -- "$tmp_copy" 2>/dev/null || true; log_warn "EXTRACT" "RESP missing, empty, or not valid JSON"; return 1; fi
-  if jq -e 'type=="object" and has("diagnostic") and .diagnostic==true' "$resp_file" >/dev/null 2>&1; then rm -f -- "$tmp_copy" 2>/dev/null || true; log_warn "EXTRACT" "RESP is diagnostic JSON; skipping text extraction"; return 2; fi
-  if jq -e 'type=="object" and has("error") and .error!=null and .error!=false' "$resp_file" >/dev/null 2>&1; then rm -f -- "$tmp_copy" 2>/dev/null || true; log_warn "EXTRACT" "RESP contains error object; refusing text extraction"; return 2; fi
-  if jq -e '.choices and (.choices|length>0) and ([.choices[]?|(.message?.content//.delta?.content//"")]|map(select(.!=""))|length>0)' "$resp_file" >/dev/null 2>&1; then
-    jq -r '[.choices[]?|(.message?.content//.delta?.content//"")]|map(select(.!=""))|join([10,10]|implode)' "$resp_file" 2>/dev/null || _etr_rc=1
+  if _run_clean_env jq -e 'type=="object" and has("diagnostic") and .diagnostic==true' "$resp_file" >/dev/null 2>&1; then rm -f -- "$tmp_copy" 2>/dev/null || true; log_warn "EXTRACT" "RESP is diagnostic JSON; skipping text extraction"; return 2; fi
+  if _run_clean_env jq -e 'type=="object" and has("error") and .error!=null and .error!=false' "$resp_file" >/dev/null 2>&1; then rm -f -- "$tmp_copy" 2>/dev/null || true; log_warn "EXTRACT" "RESP contains error object; refusing text extraction"; return 2; fi
+  if _run_clean_env jq -e '.choices and (.choices|length>0) and ([.choices[]?|(.message?.content//.delta?.content//"")]|map(select(.!=""))|length>0)' "$resp_file" >/dev/null 2>&1; then
+    _run_clean_env jq -r '[.choices[]?|(.message?.content//.delta?.content//"")]|map(select(.!=""))|join([10,10]|implode)' "$resp_file" 2>/dev/null || _etr_rc=1
     rm -f -- "$tmp_copy" 2>/dev/null || true; return "$_etr_rc"
   fi
-  if jq -e '.choices and (.choices|length>0) and ([.choices[]? | (.text? // "")] | map(select(.!="")) | length > 0)' "$resp_file" >/dev/null 2>&1; then
-    jq -r '[.choices[]?.text? // empty] | map(select(.!="")) | join([10,10]|implode)' "$resp_file" 2>/dev/null || _etr_rc=1
+  if _run_clean_env jq -e '.choices and (.choices|length>0) and ([.choices[]? | (.text? // "")] | map(select(.!="")) | length > 0)' "$resp_file" >/dev/null 2>&1; then
+    _run_clean_env jq -r '[.choices[]?.text? // empty] | map(select(.!="")) | join([10,10]|implode)' "$resp_file" 2>/dev/null || _etr_rc=1
     rm -f -- "$tmp_copy" 2>/dev/null || true; return "$_etr_rc"
   fi
-  if jq -e '(.output_text? // "") != "" or (.data and (.data|length>0) and ([.data[]? | (.text? // "")] | map(select(.!="")) | length > 0))' "$resp_file" >/dev/null 2>&1; then
-    if [ "$(jq -r '.output_text // empty' "$resp_file" 2>/dev/null)" != "" ]; then jq -r '.output_text' "$resp_file" 2>/dev/null || _etr_rc=1; else jq -r '[.data[]?.text? // empty] | map(select(.!="")) | join([10,10]|implode)' "$resp_file" 2>/dev/null || _etr_rc=1; fi
+  if _run_clean_env jq -e '(.output_text? // "") != "" or (.data and (.data|length>0) and ([.data[]? | (.text? // "")] | map(select(.!="")) | length > 0))' "$resp_file" >/dev/null 2>&1; then
+    if [ "$(_run_clean_env jq -r '.output_text // empty' "$resp_file" 2>/dev/null)" != "" ]; then _run_clean_env jq -r '.output_text' "$resp_file" 2>/dev/null || _etr_rc=1; else _run_clean_env jq -r '[.data[]?.text? // empty] | map(select(.!="")) | join([10,10]|implode)' "$resp_file" 2>/dev/null || _etr_rc=1; fi
     rm -f -- "$tmp_copy" 2>/dev/null || true; return "$_etr_rc"
   fi
-  if jq -e 'type=="object" and has("choices") and (.choices|type=="array")' "$resp_file" >/dev/null 2>&1; then rm -f -- "$tmp_copy" 2>/dev/null || true; log_warn "EXTRACT" "RESP has choices array without textual content"; return 1; fi
-  if jq -e 'paths(scalars) as $p | getpath($p) | type=="string"' "$resp_file" >/dev/null 2>&1; then
-    jq -r '[..|scalars|select(type=="string")]|join([10,10]|implode)' "$resp_file" 2>/dev/null || _etr_rc=1
+  if _run_clean_env jq -e 'type=="object" and has("choices") and (.choices|type=="array")' "$resp_file" >/dev/null 2>&1; then rm -f -- "$tmp_copy" 2>/dev/null || true; log_warn "EXTRACT" "RESP has choices array without textual content"; return 1; fi
+  if _run_clean_env jq -e 'paths(scalars) as $p | getpath($p) | type=="string"' "$resp_file" >/dev/null 2>&1; then
+    _run_clean_env jq -r '[..|scalars|select(type=="string")]|join([10,10]|implode)' "$resp_file" 2>/dev/null || _etr_rc=1
     rm -f -- "$tmp_copy" 2>/dev/null || true; return "$_etr_rc"
   fi
   rm -f -- "$tmp_copy" 2>/dev/null || true; log_warn "EXTRACT" "No textual content found in RESP"; return 1
@@ -2202,11 +2209,11 @@ explain_error_code() {
   local matched=""
   
   if [ -z "$input_code" ]; then
-    log_error "ARGS" "Option --explain-error requires an error code or alias argument"
+    log_error "ARGS" "Option --explain-error requires an error code or alias argument" 2
     exit 2
   fi
   if [[ ! "$input_code" =~ ^[A-Za-z0-9_]+$ ]]; then
-    log_error "ARGS" "Invalid error code or alias format: $input_code"
+    log_error "ARGS" "Invalid error code or alias format: $input_code" 2
     exit 2
   fi
 
@@ -2261,7 +2268,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "$#" -gt 0 ]; then
           explain_error_code "${!next_index}"
           exit 0
         else
-          log_error "ARGS" "Usage: --explain-error <error_code_or_alias>"
+          log_error "ARGS" "Usage: --explain-error <error_code_or_alias>" 2
           exit 2
         fi
         ;;
@@ -2280,7 +2287,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "$#" -gt 0 ]; then
           printf '%s\n' "$(canonical_model_file "$prov")"
           exit 0
         else
-          log_error "ARGS" "Usage: --print-model-file <provider>"
+          log_error "ARGS" "Usage: --print-model-file <provider>" 2
           exit 2
         fi
         ;;  
@@ -2400,7 +2407,7 @@ load_provider_module() {
 
   resolved="$(_resolve_provider_module_path "$provider_raw" 2>/dev/null || true)"
   if [ -z "$resolved" ]; then
-    log_error "PROVIDER" "Failed to resolve provider path for: $provider_raw"
+    log_error "PROVIDER" "Failed to resolve provider path for: $provider_raw" 1
     _provider_env_restore
     return 1
   fi
@@ -2559,7 +2566,7 @@ EOF
     rm -f "$staged_file" 2>/dev/null || true
 
     if [ "$rc" -ne 0 ]; then
-      log_error "PROVIDER" "Provider module failed isolated import (rc=$rc)"
+      log_error "PROVIDER" "Provider module failed isolated import (rc=$rc)" "${BASH4LLM_ERR_SEC:-17}"
       rm -f "$dump_file" 2>/dev/null || true
       _provider_env_restore
       return "${BASH4LLM_ERR_SEC:-17}"
@@ -2607,15 +2614,15 @@ _detect_base64_opts() {
   B64_WRAP_OPT=""
   B64_DECODE_OPT="-d"
 
-  if printf '' | base64 -w0 >/dev/null 2>&1; then
+  if printf '' | _run_clean_env base64 -w0 >/dev/null 2>&1; then
     B64_WRAP_OPT="-w0"
   else
     B64_WRAP_OPT=""
   fi
 
-  if grep -q 'test' < <(printf 'dGVzdA==' | base64 -d 2>/dev/null); then
+  if _run_clean_env grep -q 'test' < <(printf 'dGVzdA==' | _run_clean_env base64 -d 2>/dev/null); then
     B64_DECODE_OPT="-d"
-  elif grep -q 'test' < <(printf 'dGVzdA==' | base64 -D 2>/dev/null); then
+  elif _run_clean_env grep -q 'test' < <(printf 'dGVzdA==' | _run_clean_env base64 -D 2>/dev/null); then
     B64_DECODE_OPT="-D"
   else
     B64_DECODE_OPT="-d"
@@ -2765,7 +2772,7 @@ save_to_history() {
     ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     base="$(basename "$dest")"
 
-    history_json="$(jq -c -n \
+    history_json="$(_run_clean_env jq -c -n \
       --arg path "$dest" \
       --arg base "$base" \
       --arg ts "$ts" \
@@ -2777,7 +2784,7 @@ save_to_history() {
   else
     local ts history_json
     ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    history_json="$(jq -c -n --arg ts "$ts" '{saved:false, ts:$ts}')"
+    history_json="$(_run_clean_env jq -c -n --arg ts "$ts" '{saved:false, ts:$ts}')"
     ui_state_write "last_history.json" "$history_json" || true
   fi
 
@@ -3445,7 +3452,7 @@ _thread_delete_locked() {
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
   if [ -f "$ifile" ]; then
-    if jq --arg tid "$tid" '.threads = ((.threads // []) - [$tid])' "$ifile" > "$t_idx" 2>/dev/null; then
+    if _run_clean_env jq --arg tid "$tid" '.threads = ((.threads // []) - [$tid])' "$ifile" > "$t_idx" 2>/dev/null; then
       chmod 600 "$t_idx" 2>/dev/null || true
       mv -f -- "$t_idx" "$ifile" 2>/dev/null
       chmod 600 "$ifile" 2>/dev/null || true
@@ -3527,8 +3534,8 @@ thread_rename_core() {
   if [ -f "$thread_file" ]; then
     msg_count="$(wc -l < "$thread_file" 2>/dev/null || echo 0)"
     last_line="$(tail -n 1 "$thread_file" 2>/dev/null || true)"
-    if printf '%s' "$last_line" | jq -e . >/dev/null 2>&1; then
-      last_ts="$(printf '%s' "$last_line" | jq -r '.ts // empty' 2>/dev/null || true)"
+    if printf '%s' "$last_line" | _run_clean_env jq -e . >/dev/null 2>&1; then
+      last_ts="$(printf '%s' "$last_line" | _run_clean_env jq -r '.ts // empty' 2>/dev/null || true)"
     fi
   fi
 
@@ -3710,7 +3717,7 @@ thread_read_window() {
   chmod 600 "$out_tmp" 2>/dev/null || true
 
   # Resilient parsing utilizing an isolated inner-try pipeline inside a single jq run
-  if ! jq -s -R -c '
+  if ! _run_clean_env jq -s -R -c '
     [ split("\n")[] | select(length > 0) | try fromjson catch null | select(. != null) ] |
     {
       messages: map({
@@ -3780,7 +3787,7 @@ thread_append() {
   fi
 
   invocation_ts="$(thread_now_ts)"
-  message_id="$(printf '%s' "$meta_json" | jq -r '.id // empty' 2>/dev/null || true)"
+  message_id="$(printf '%s' "$meta_json" | _run_clean_env jq -r '.id // empty' 2>/dev/null || true)"
   message_id="${message_id//[^A-Za-z0-9._-]/}"
   if [ -z "$message_id" ]; then
     normalized="$(printf '%s' "$content" | tr -d '\015' | awk '{$1=$1; print}')"
@@ -4186,18 +4193,18 @@ buildpayload_groq() {
   VALID_MESSAGES_JSON=""
 
   if [ -n "${JSON_INPUT:-}" ]; then
-    if ! printf '%s' "$JSON_INPUT" | jq -s -e 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1; then
+    if ! printf '%s' "$JSON_INPUT" | _run_clean_env jq -s -e 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1; then
       rm -f "$tmp_payload" 2>/dev/null || true
       log_error "PARSE" "Malformed or non-object JSON_INPUT"
       return "${BASH4LLM_ERR_PARSE:-13}"
     fi
-    if printf '%s' "$JSON_INPUT" | jq -e 'type == "object" and has("api_key")' >/dev/null 2>&1; then
+    if printf '%s' "$JSON_INPUT" | _run_clean_env jq -e 'type == "object" and has("api_key")' >/dev/null 2>&1; then
       rm -f "$tmp_payload" 2>/dev/null || true
       log_error "SEC" "Rejected JSON_INPUT containing forbidden top-level api_key field"
       return "${BASH4LLM_ERR_SEC:-17}"
     fi
-    if printf '%s' "$JSON_INPUT" | jq -e 'has("messages")' >/dev/null 2>&1; then
-      msgs="$(printf '%s' "$JSON_INPUT" | jq -c '.messages | select(type=="array" and length>0)' 2>/dev/null || true)"
+    if printf '%s' "$JSON_INPUT" | _run_clean_env jq -e 'has("messages")' >/dev/null 2>&1; then
+      msgs="$(printf '%s' "$JSON_INPUT" | _run_clean_env jq -c '.messages | select(type=="array" and length>0)' 2>/dev/null || true)"
       if [ -z "$msgs" ]; then
         rm -f -- "$tmp_payload" 2>/dev/null || true
         log_error "PARSE" "JSON_INPUT messages field must be a non-empty array"
@@ -4205,9 +4212,9 @@ buildpayload_groq() {
       fi
       VALID_MESSAGES_JSON="$msgs"
     else
-      content_val="$(printf '%s' "$JSON_INPUT" | jq -r '.content // .prompt // empty' 2>/dev/null || true)"
+      content_val="$(printf '%s' "$JSON_INPUT" | _run_clean_env jq -r '.content // .prompt // empty' 2>/dev/null || true)"
       if [ -n "$content_val" ]; then
-        VALID_MESSAGES_JSON="$(jq -c -n --arg content "$content_val" '[{role:"user",content:$content}]')"
+        VALID_MESSAGES_JSON="$(_run_clean_env jq -c -n --arg content "$content_val" '[{role:"user",content:$content}]')"
       else
         rm -f -- "$tmp_payload" 2>/dev/null || true
         log_error "PARSE" "JSON_INPUT requires a non-empty messages array or content/prompt"
@@ -4217,7 +4224,7 @@ buildpayload_groq() {
   fi
 
   if [ -z "$VALID_MESSAGES_JSON" ] && [ -n "${MESSAGES_JSON:-}" ]; then
-    if ! printf '%s' "$MESSAGES_JSON" | jq -s -e 'length == 1 and (.[0] | type == "array" and length > 0)' >/dev/null 2>&1; then
+    if ! printf '%s' "$MESSAGES_JSON" | _run_clean_env jq -s -e 'length == 1 and (.[0] | type == "array" and length > 0)' >/dev/null 2>&1; then
       rm -f -- "$tmp_payload" 2>/dev/null || true
       log_error "PARSE" "MESSAGES_JSON is invalid or not a non-empty JSON array"
       return "${BASH4LLM_ERR_PARSE:-13}"
@@ -4226,10 +4233,10 @@ buildpayload_groq() {
   fi
   
   if [ -z "$VALID_MESSAGES_JSON" ] && [ -n "${BUILD_MESSAGES_FILE:-}" ] && is_valid_json_file "${BUILD_MESSAGES_FILE}"; then
-    msgs_from_file="$(jq -c '.messages // []' "$BUILD_MESSAGES_FILE" 2>/dev/null || true)"
-    if printf '%s' "$msgs_from_file" | jq -e 'type=="array" and (length>0)' >/dev/null 2>&1; then
+    msgs_from_file="$(_run_clean_env jq -c '.messages // []' "$BUILD_MESSAGES_FILE" 2>/dev/null || true)"
+    if printf '%s' "$msgs_from_file" | _run_clean_env jq -e 'type=="array" and (length>0)' >/dev/null 2>&1; then
       if [ -n "${CONTENT:-}" ]; then
-        VALID_MESSAGES_JSON="$(printf '%s' "$msgs_from_file" | jq -c --arg content "$CONTENT" '. + [{role:"user", content:$content}]' 2>/dev/null)" || { rm -f -- "$tmp_payload" 2>/dev/null || true; log_error "PARSE" "Failed to append content to BUILD_MESSAGES_FILE"; return "${BASH4LLM_ERR_PARSE:-13}"; }
+        VALID_MESSAGES_JSON="$(printf '%s' "$msgs_from_file" | _run_clean_env jq -c --arg content "$CONTENT" '. + [{role:"user", content:$content}]' 2>/dev/null)" || { rm -f -- "$tmp_payload" 2>/dev/null || true; log_error "PARSE" "Failed to append content to BUILD_MESSAGES_FILE"; return "${BASH4LLM_ERR_PARSE:-13}"; }
       else
         VALID_MESSAGES_JSON="$msgs_from_file"
       fi
@@ -4237,21 +4244,21 @@ buildpayload_groq() {
   fi
 
   if [ -z "$VALID_MESSAGES_JSON" ] && [ -n "${CONTENT:-}" ]; then
-    VALID_MESSAGES_JSON="$(jq -c -n --arg content "$CONTENT" '[{role:"user",content:$content}]')"
+    VALID_MESSAGES_JSON="$(_run_clean_env jq -c -n --arg content "$CONTENT" '[{role:"user",content:$content}]')"
   fi
 
-  if [ -z "$VALID_MESSAGES_JSON" ] || ! printf '%s' "$VALID_MESSAGES_JSON" | jq -e 'type=="array" and (length>0)' >/dev/null 2>&1; then
+  if [ -z "$VALID_MESSAGES_JSON" ] || ! printf '%s' "$VALID_MESSAGES_JSON" | _run_clean_env jq -e 'type=="array" and (length>0)' >/dev/null 2>&1; then
     rm -f -- "$tmp_payload" 2>/dev/null || true
     log_error "PARSE" "No valid non-empty messages array available for payload"
     return "${BASH4LLM_ERR_PARSE:-13}"
   fi
 
   if [ -n "${SYSTEM_PROMPT:-}" ]; then
-    VALID_MESSAGES_JSON="$(jq -c -n --argjson messages "$VALID_MESSAGES_JSON" --arg sys "$SYSTEM_PROMPT" '[{role:"system", content:$sys}] + $messages' 2>/dev/null)" || { rm -f -- "$tmp_payload" 2>/dev/null || true; log_error "PARSE" "Failed to prepend SYSTEM_PROMPT to messages"; return "${BASH4LLM_ERR_PARSE:-13}"; }
+    VALID_MESSAGES_JSON="$(_run_clean_env jq -c -n --argjson messages "$VALID_MESSAGES_JSON" --arg sys "$SYSTEM_PROMPT" '[{role:"system", content:$sys}] + $messages' 2>/dev/null)" || { rm -f -- "$tmp_payload" 2>/dev/null || true; log_error "PARSE" "Failed to prepend SYSTEM_PROMPT to messages"; return "${BASH4LLM_ERR_PARSE:-13}"; }
   fi
 
   if [ -z "${MODEL:-}" ] && [ -n "${BUILD_MESSAGES_FILE:-}" ] && is_valid_json_file "${BUILD_MESSAGES_FILE}"; then
-    model_from_file="$(jq -r '.model // .provider?.model // empty' "$BUILD_MESSAGES_FILE" 2>/dev/null || true)"
+    model_from_file="$(_run_clean_env jq -r '.model // .provider?.model // empty' "$BUILD_MESSAGES_FILE" 2>/dev/null || true)"
     if [ -n "$model_from_file" ]; then
       MODEL="$model_from_file"
       if [ "${DEBUG:-0}" -eq 1 ]; then
@@ -4260,7 +4267,7 @@ buildpayload_groq() {
     fi
   fi
 
-  if ! jq -n --arg model "${MODEL:-}" --argjson stream "$stream_json" --arg ture "$TEMPERATURE" --arg max_tokens "$MAX_TOKENS" \
+  if ! _run_clean_env jq -n --arg model "${MODEL:-}" --argjson stream "$stream_json" --arg ture "$TEMPERATURE" --arg max_tokens "$MAX_TOKENS" \
        --argjson messages "$(printf '%s' "$VALID_MESSAGES_JSON")" \
        '{model:$model, stream:$stream, temperature:($ture|tonumber), max_tokens:($max_tokens|tonumber), messages:$messages }' >"$tmp_payload" 2>/dev/null; then
     log_error "PAYLOAD" "jq failed to build payload; tmp_payload not created"
@@ -4275,7 +4282,7 @@ buildpayload_groq() {
   fi
 
   if [ "${DEBUG:-0}" -eq 1 ]; then
-    payload_size=$(wc -c < "$tmp_payload" 2>/dev/null || echo 0)
+    payload_size=$(_run_clean_env wc -c < "$tmp_payload" 2>/dev/null || echo 0)
     log_info "PAYLOAD" "tmp_payload path: $tmp_payload size=${payload_size}B summary=$(_redact_payload_summary < "$tmp_payload")"
   fi
 
@@ -4954,7 +4961,7 @@ validate_provider_interface() {
 
   for f in "${required[@]}"; do
     if ! type "$f" >/dev/null 2>&1; then
-      log_error "PROVIDER" "Provider '$p' module does not define required function $f()."
+      log_error "PROVIDER" "Provider '$p' module does not define required function $f()." "${BASH4LLM_ERR_SEC:-17}"
       missing=1
     fi
   done
@@ -5413,12 +5420,12 @@ build_payload_from_vars() {
     rm -rf -- "$_dr_root" 2>/dev/null || true
     return 0
   fi
-  if _with_scoped_provider_key_export call_provider "$fn"; then
+  if call_provider "$fn"; then
     return 0
   else
     rc=$?
     if [ "$rc" -eq 127 ]; then
-      log_error "PROVIDER" "Provider '$PROVIDER' does not provide $fn()."
+      log_error "PROVIDER" "Provider '$PROVIDER' does not provide $fn()." "$BASH4LLM_ERR_API"
       exit "$BASH4LLM_ERR_API"
     else
       return "$rc"
@@ -5441,7 +5448,7 @@ call_api_once() {
   else
     rc=$?
     if [ "$rc" -eq 127 ]; then
-      log_error "PROVIDER" "Provider '$PROVIDER' does not provide $fn()."
+      log_error "PROVIDER" "Provider '$PROVIDER' does not provide $fn()." "$BASH4LLM_ERR_API"
       exit "$BASH4LLM_ERR_API"
     else
       return "$rc"
@@ -5486,15 +5493,15 @@ call_api_streaming() {
 
 extract_api_error() {
   if [ ! -s "${RESP:-}" ]; then return 0; fi
-  if jq -e . "$RESP" >/dev/null 2>&1; then
-    jq -r '
+  if _run_clean_env jq -e . "$RESP" >/dev/null 2>&1; then
+    _run_clean_env jq -r '
       ( [ .error?.message // empty ] 
         + [ .choices[]? | (.message?.content // .delta?.content // empty) ] )
       | map(select(length > 0))
       | .[0] // empty
-    ' "$RESP" 2>/dev/null | head -n1 || true
+    ' "$RESP" 2>/dev/null | _run_clean_env head -n1 || true
   else
-    awk 'NF{print; exit}' "$RESP" 2>/dev/null || true
+    _run_clean_env awk 'NF{print; exit}' "$RESP" 2>/dev/null || true
   fi
 }
 
@@ -5528,16 +5535,16 @@ detect_empty_edge_case() {
     return 0
   fi
 
-  if jq -e 'type == "object" and has("diagnostic") and .diagnostic==true' "$resp" >/dev/null 2>&1; then
+  if _run_clean_env jq -e 'type == "object" and has("diagnostic") and .diagnostic==true' "$resp" >/dev/null 2>&1; then
     rm -f -- "$tmp_copy" 2>/dev/null || true
     BASH4LLM_EDGE_EMPTY=1
     return 0
   fi
 
-  content="$(jq -r '.choices[0]?.message?.content // .choices[0]?.delta?.content // ""' "$resp" 2>/dev/null || echo "")"
-  finish_reason="$(jq -r '.choices[0]?.finish_reason // ""' "$resp" 2>/dev/null || echo "")"
-  completion_tokens="$(jq -r '.usage?.completion_tokens // 0' "$resp" 2>/dev/null || echo 0)"
-  req_id="$(jq -r '.x_groq?.id // .id // empty' "$resp" 2>/dev/null || echo "")"
+  content="$(_run_clean_env jq -r '.choices[0]?.message?.content // .choices[0]?.delta?.content // ""' "$resp" 2>/dev/null || echo "")"
+  finish_reason="$(_run_clean_env jq -r '.choices[0]?.finish_reason // ""' "$resp" 2>/dev/null || echo "")"
+  completion_tokens="$(_run_clean_env jq -r '.usage?.completion_tokens // 0' "$resp" 2>/dev/null || echo 0)"
+  req_id="$(_run_clean_env jq -r '.x_groq?.id // .id // empty' "$resp" 2>/dev/null || echo "")"
 
   BASH4LLM_EDGE_REQ_ID="${req_id:-}"
   BASH4LLM_EDGE_FINISH_REASON="${finish_reason:-}"
@@ -5816,8 +5823,8 @@ finalize_and_output() {
   case "$mode" in
     json) cat -- "$resp_file" || _fo_rc=$? ;;
     pretty)
-      if jq -e . "$resp_file" >/dev/null 2>&1; then
-        jq . "$resp_file" || _fo_rc=$?
+      if _run_clean_env jq -e . "$resp_file" >/dev/null 2>&1; then
+        _run_clean_env jq . "$resp_file" || _fo_rc=$?
       else
         log_error "PARSE" "Invalid JSON response for --pretty output"
         _fo_rc="${BASH4LLM_ERR_PARSE:-13}"
@@ -5836,7 +5843,7 @@ finalize_and_output() {
   if [ "$mode" = "text" ] || [ "$mode" = "raw" ]; then
     if [ "${FORCE_SAVE_MODE:-}" = "nosave" ]; then return 0; fi
     do_save=0
-    len="$(printf '%s' "$text" | wc -c | tr -d ' ')"
+    len="$(printf '%s' "$text" | _run_clean_env wc -c | _run_clean_env tr -d ' ')"
     if [ "${FORCE_SAVE_MODE:-}" = "save" ]; then
       do_save=1
     else
@@ -5899,10 +5906,10 @@ _validate_sml_file() {
   if [ "${san_sz:-0}" -ne "${orig_sz:-0}" ]; then
     return 1
   fi
-  if [ "$(tail -c 1 "$file" 2>/dev/null || true)" = "$(printf '\015')" ]; then
+  if [ "$(_run_clean_env tail -c 1 "$file" 2>/dev/null || true)" = "$(printf '\015')" ]; then
     return 1
   fi
-  LC_ALL=C awk '
+  LC_ALL=C _run_clean_env awk '
     BEGIN {
       cr = sprintf("%c", 13); s = 0; bad = 0; has_body = 0
       m["SML_VERSION: 2.0"] = 1
@@ -5949,7 +5956,7 @@ _validate_response_syntax_file() {
     if ! _validate_sml_file "$file"; then return 1; fi
   fi
   if [ -n "${VALIDATE_REGEX:-}" ]; then
-    if ! grep -qE -- "${VALIDATE_REGEX}" "$file"; then
+    if ! _run_clean_env grep -qE -- "${VALIDATE_REGEX}" "$file"; then
       return 1
     fi
   fi
@@ -6017,9 +6024,32 @@ perform_request_once() {
       BASH4LLM_EDGE_COMPLETION_TOKENS=0
 
       # Extract response text; fallback to prompt input in --dry-run mode
-      text="$(extract_text_from_resp 2>/dev/null || true)"
+      local etr_rc=0 has_api_err=0
+      text="$(extract_text_from_resp 2>/dev/null)" || etr_rc=$?
+      if [ "$etr_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+        release_thread_lock
+        return "${BASH4LLM_ERR_SEC:-17}"
+      fi
+      if [ "$etr_rc" -eq 2 ] && [ -s "${RESP:-}" ]; then
+        has_api_err=1
+      fi
       if [ -z "$text" ] && is_truthy "${DRY_RUN:-0}"; then
         text="${CONTENT:-}"
+      fi
+
+      if [ "$has_api_err" -eq 1 ] && ! is_truthy "${DRY_RUN:-0}" && ! is_truthy "${BASH4LLM_SKIP_NETWORK:-0}"; then
+        if [ "$OUTPUT_MODE" = "json" ] || [ "$OUTPUT_MODE" = "pretty" ]; then
+          local fin_err_rc=0
+          finalize_and_output "$OUTPUT_MODE" "" || fin_err_rc=$?
+          if [ "$fin_err_rc" -ne 0 ]; then
+            release_thread_lock
+            return "$fin_err_rc"
+          fi
+        fi
+        api_err="$(extract_api_error || true)"
+        log_error "API" "API error: ${api_err:-error object returned by provider}"
+        release_thread_lock
+        return "$BASH4LLM_ERR_API"
       fi
 
       # SYNTAX & SML VALIDATION ENGINE (Executed BEFORE dry-run early exit; parity with Modalita B / B-13.1)
@@ -6029,8 +6059,8 @@ perform_request_once() {
         val_buf="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" val.buf 2>/dev/null)" || { rm -f "$val_raw" 2>/dev/null || true; release_thread_lock; return "${BASH4LLM_ERR_TMP:-15}"; }
         if is_truthy "${DRY_RUN:-0}" && [ ! -s "${RESP:-}" ]; then
           printf '%s' "${CONTENT:-}" > "$val_raw"
-        elif [ -s "${RESP:-}" ] && jq -e '(.choices[0]?.message?.content // empty) | type == "string"' "$RESP" >/dev/null 2>&1; then
-          jq -j '.choices[0].message.content' "$RESP" > "$val_raw" 2>/dev/null || : > "$val_raw"
+        elif [ -s "${RESP:-}" ] && _run_clean_env jq -e '(.choices[0]?.message?.content // empty) | type == "string"' "$RESP" >/dev/null 2>&1; then
+          _run_clean_env jq -j '.choices[0].message.content' "$RESP" > "$val_raw" 2>/dev/null || : > "$val_raw"
         else
           extract_text_from_resp > "$val_raw" 2>/dev/null || : > "$val_raw"
         fi
@@ -6067,14 +6097,14 @@ perform_request_once() {
 
       ui_last="${BASH4LLM_CONFIG_DIR%/}/ui_state/last_api.json"
       if [ ! -f "$ui_last" ] || [ "$ui_last" -ot "${RESP:-/dev/null}" ]; then
-        finish_reason="$(jq -r '.choices[0]?.finish_reason // empty' "$RESP" 2>/dev/null || echo "")"
-        req_id="$(jq -r '.x_groq?.id // .id // empty' "$RESP" 2>/dev/null || echo "")"
+        finish_reason="$(_run_clean_env jq -r '.choices[0]?.finish_reason // empty' "$RESP" 2>/dev/null || echo "")"
+        req_id="$(_run_clean_env jq -r '.x_groq?.id // .id // empty' "$RESP" 2>/dev/null || echo "")"
         edgecase=0
         if [ "${BASH4LLM_EDGE_EMPTY:-0}" -eq 1 ]; then edgecase=1; fi
         now_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
         http_code_fallback=0
         if [ -s "$RESP" ]; then http_code_fallback=200; fi
-        api_json="$(jq -c -n --argjson http "$http_code_fallback" --arg fr "${finish_reason:-}" --argjson edge "$edgecase" --arg id "${req_id:-}" --arg ts "$now_ts" '{last_http_status:$http, last_finish_reason:$fr, last_edgecase_detected:$edge, last_req_id:$id, last_time_utc:$ts}')"
+        api_json="$(_run_clean_env jq -c -n --argjson http "$http_code_fallback" --arg fr "${finish_reason:-}" --argjson edge "$edgecase" --arg id "${req_id:-}" --arg ts "$now_ts" '{last_http_status:$http, last_finish_reason:$fr, last_edgecase_detected:$edge, last_req_id:$id, last_time_utc:$ts}')"
         ui_state_write "last_api.json" "$api_json" || { if [ "${DEBUG:-0}" -eq 1 ]; then log_warn "UI_STATE" "failed to write fallback last_api.json"; fi; }
       fi
 
@@ -6213,7 +6243,7 @@ perform_request_once() {
   if [ "$rc" -eq "$BASH4LLM_ERR_CURL_FAILED" ]; then
     final_rc="$BASH4LLM_ERR_CURL_FAILED"
   fi
-  log_error "REQUEST" "request failed after $MAX_RETRIES attempts."
+  log_error "REQUEST" "request failed after $MAX_RETRIES attempts." "$final_rc"
   release_thread_lock
   return "$final_rc"
 }
@@ -6478,7 +6508,7 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
                  _thread_state_write_unlocked _thread_meta_upsert_locked \
                  _thread_meta_and_index_locked _thread_append_line_locked \
                  _restore_trap_no_eval _lock_security_guards _rsi_cleanup _validate_runtime_params \
-                 diagnose_tls_connection _cleanup_sourced_env 2>/dev/null || true
+                 diagnose_tls_connection emit_json_diagnostics _cleanup_sourced_env 2>/dev/null || true
   }
 
   if [ "${BASH4LLM_OPENSSL_ACTIVE:-0}" -eq 1 ] && vault_exists && [ -t 0 ]; then
@@ -6747,8 +6777,21 @@ while [ $# -gt 0 ]; do
         log_info "TEST" "Delegating test execution to verified orchestrator: $suite_script"
       fi
 
-      # Atomic process image transfer forwarding all remaining positional arguments
-      exec bash "$suite_script" "$@"
+      # Atomic process image transfer forwarding context flags and remaining positional arguments
+      suite_args=()
+      _has_nc=0; _has_dr=0
+      for _sa in "$@"; do
+        case "$_sa" in
+          --) break ;;
+          --no-color) _has_nc=1 ;;
+          --dry-run) _has_dr=1 ;;
+        esac
+      done
+      [ -n "${NO_COLOR:-}" ] && [ "$_has_nc" -eq 0 ] && suite_args+=("--no-color")
+      [ "${DRY_RUN:-0}" -eq 1 ] && [ "$_has_dr" -eq 0 ] && suite_args+=("--dry-run")
+      suite_args+=("$@")
+      unset _has_nc _has_dr _sa
+      exec bash "$suite_script" ${suite_args[@]+"${suite_args[@]}"}
       ;;
     --gui|--webapp)
       shift
@@ -7001,10 +7044,10 @@ unset _b4l_pf
 
 # 2. Immediately load the corresponding provider module before persisting
 if [ "${PROVIDER_INTERACTIVE:-0}" -eq 0 ]; then
-  load_provider_module "$PROVIDER"
-  prov_rc=$?
+  prov_rc=0
+  load_provider_module "$PROVIDER" || prov_rc=$?
   if [ "$prov_rc" -ne 0 ]; then
-    log_error "PROVIDER" "failed to load provider module: $PROVIDER"
+    log_error "PROVIDER" "failed to load provider module: $PROVIDER" "$prov_rc"
     exit "$prov_rc"
   fi
 fi
@@ -7491,10 +7534,10 @@ EOF
   resolve_provider_url "${PROVIDER:-}" >/dev/null 2>&1 || true
   PROVIDER_INTERACTIVE_SELECTED=1
 
-  load_provider_module "$PROVIDER"
-  prov_rc=$?
+  prov_rc=0
+  load_provider_module "$PROVIDER" || prov_rc=$?
   if [ "$prov_rc" -ne 0 ]; then
-    log_error "PROVIDER" "failed to load provider module: $PROVIDER"
+    log_error "PROVIDER" "failed to load provider module: $PROVIDER" "$prov_rc"
     exit "$prov_rc"
   fi
 
@@ -7518,10 +7561,10 @@ if [ "${PROVIDER_MODULE_LOADED:-0}" -eq 1 ]; then
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
 else
-  load_provider_module "$PROVIDER"
-  prov_rc=$?
+  prov_rc=0
+  load_provider_module "$PROVIDER" || prov_rc=$?
   if [ "$prov_rc" -ne 0 ]; then
-    log_error "PROVIDER" "failed to load provider module: $PROVIDER"
+    log_error "PROVIDER" "failed to load provider module: $PROVIDER" "$prov_rc"
     exit "$prov_rc"
   fi
   if ! validate_provider_interface "$PROVIDER"; then
@@ -8095,8 +8138,8 @@ if [ -n "$BATCH_FILE" ]; then
         thread_read_window "$THREAD_ID" "$THREAD_WINDOW" "$BUILD_MESSAGES_FILE" 2>/dev/null || log_warn "THREAD" "legacy thread_read_window failed"
       fi
 
-      if [ ! -f "${BUILD_MESSAGES_FILE:-}" ] || [ "$(jq -r '.messages | length' "$BUILD_MESSAGES_FILE" 2>/dev/null || echo 0)" -eq 0 ]; then
-        jq -n --arg role "user" --arg content "${CONTENT:-}" '{messages:[{role:$role,content:$content}] }' > "${BUILD_MESSAGES_FILE}"
+      if [ ! -f "${BUILD_MESSAGES_FILE:-}" ] || [ "$(_run_clean_env jq -r '.messages | length' "$BUILD_MESSAGES_FILE" 2>/dev/null || echo 0)" -eq 0 ]; then
+        _run_clean_env jq -n --arg role "user" --arg content "${CONTENT:-}" '{messages:[{role:$role,content:$content}] }' > "${BUILD_MESSAGES_FILE}"
       fi
     fi
 
@@ -8238,7 +8281,7 @@ if [ "$STREAM_MODE" -eq 1 ]; then
     print_persistence_reminder
   else
     rc=$?
-    log_error "STREAM" "streaming request failed with code $rc"
+    log_error "STREAM" "streaming request failed with code $rc" "$rc"
     exit "$rc"
   fi
   printf '\n'
