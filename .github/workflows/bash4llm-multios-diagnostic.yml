@@ -1,0 +1,827 @@
+name: Bash4LLM+ Multi-Platform Diagnostics
+
+on:
+  workflow_dispatch:
+    inputs:
+      script_path:
+        description: "Path to the Bash4LLM executable in the selected branch"
+        required: true
+        default: "bin/bash4llm"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bash4llm-multios-diagnostic
+  cancel-in-progress: false
+
+jobs:
+  diagnostics:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux x64
+          - name: Ubuntu 24.04 x64
+            runner: ubuntu-24.04
+            id: ubuntu-2404-x64
+          - name: Ubuntu 26.04 x64
+            runner: ubuntu-26.04
+            id: ubuntu-2604-x64
+
+          # Linux ARM64
+          - name: Ubuntu 24.04 ARM64
+            runner: ubuntu-24.04-arm
+            id: ubuntu-2404-arm64
+          - name: Ubuntu 26.04 ARM64
+            runner: ubuntu-26.04-arm
+            id: ubuntu-2604-arm64
+
+          # Windows x64
+          - name: Windows 2022 x64 - Git Bash
+            runner: windows-2022
+            id: windows-2022-x64
+          - name: Windows 2025 x64 - Git Bash
+            runner: windows-2025
+            id: windows-2025-x64
+
+          # Windows ARM64
+          - name: Windows 11 ARM64 - Git Bash
+            runner: windows-11-arm
+            id: windows-11-arm64
+
+          # macOS Intel
+          - name: macOS 15 Intel
+            runner: macos-15-intel
+            id: macos-15-intel
+          - name: macOS 26 Intel
+            runner: macos-26-intel
+            id: macos-26-intel
+
+          # macOS Apple Silicon
+          - name: macOS 15 ARM64
+            runner: macos-15
+            id: macos-15-arm64
+          - name: macOS 26 ARM64
+            runner: macos-26
+            id: macos-26-arm64
+
+    steps:
+      - name: Checkout diagnostic branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: kamaludu-patch-1
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Collect environment and compatibility diagnostics
+        id: diagnostics
+        shell: bash
+        env:
+          TARGET_SCRIPT: ${{ inputs.script_path }}
+          MATRIX_NAME: ${{ matrix.name }}
+          MATRIX_ID: ${{ matrix.id }}
+        run: |
+          set +e
+
+          REPORT_DIR="$RUNNER_TEMP/bash4llm-diagnostic"
+          mkdir -p "$REPORT_DIR"
+
+          if command -v python3 >/dev/null 2>&1; then
+            PYTHON_BIN=(python3)
+          elif command -v python >/dev/null 2>&1; then
+            PYTHON_BIN=(python)
+          elif command -v py >/dev/null 2>&1; then
+            PYTHON_BIN=(py -3)
+          else
+            printf '%s\n' \
+              '{"overall_diagnostic_status":"INCOMPLETE_DIAGNOSTIC","reason":"Python unavailable"}' \
+              > "$REPORT_DIR/report.json"
+            printf '%s\n' \
+              "Python unavailable; structured diagnostics could not run." \
+              > "$REPORT_DIR/diagnostic.log"
+            exit 0
+          fi
+
+          export TARGET_SCRIPT MATRIX_NAME MATRIX_ID REPORT_DIR
+
+          "${PYTHON_BIN[@]}" - <<'PY'
+          import json
+          import os
+          import platform
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          from pathlib import Path
+
+          report_dir = Path(os.environ["REPORT_DIR"])
+          report_dir.mkdir(parents=True, exist_ok=True)
+
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          target_input = os.environ.get("TARGET_SCRIPT", "bin/bash4llm")
+          target = Path(target_input)
+
+          if not target.is_absolute():
+              target = workspace / target
+
+          try:
+              target = target.resolve()
+          except Exception:
+              pass
+
+          log_lines = []
+
+          def log(title, result):
+              log_lines.append("")
+              log_lines.append("===== " + title + " =====")
+              log_lines.append("exit_code: " + str(result.returncode))
+              if result.stdout:
+                  log_lines.append("stdout:")
+                  log_lines.append(result.stdout.rstrip())
+              if result.stderr:
+                  log_lines.append("stderr:")
+                  log_lines.append(result.stderr.rstrip())
+
+          def run(args, timeout=30, input_data=None, cwd=None):
+              try:
+                  return subprocess.run(
+                      args,
+                      input=input_data,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.PIPE,
+                      text=isinstance(input_data, str) or input_data is None,
+                      timeout=timeout,
+                      cwd=cwd,
+                      check=False
+                  )
+              except Exception as exc:
+                  return subprocess.CompletedProcess(
+                      args, 127, "", str(exc)
+                  )
+
+          def command_info(name, version_args=None):
+              path = shutil.which(name)
+              result = {
+                  "available": path is not None,
+                  "path": path,
+                  "version": None,
+                  "version_exit_code": None
+              }
+
+              if path and version_args:
+                  version = run([path] + version_args)
+                  output = version.stdout or version.stderr
+                  result["version"] = (
+                      output.splitlines()[0][:500] if output else None
+                  )
+                  result["version_exit_code"] = version.returncode
+
+              return result
+
+          report = {
+              "schema_version": 1,
+              "workflow": "Bash4LLM+ Multi-Platform Diagnostics",
+              "matrix": {
+                  "name": os.environ.get("MATRIX_NAME"),
+                  "id": os.environ.get("MATRIX_ID")
+              },
+              "repository": {
+                  "branch": "kamaludu-patch-1",
+                  "commit": os.environ.get("GITHUB_SHA"),
+                  "target_script_input": target_input,
+                  "target_script_resolved": str(target)
+              },
+              "runner": {
+                  "os": os.environ.get("RUNNER_OS"),
+                  "architecture": os.environ.get("RUNNER_ARCH"),
+                  "image_os": os.environ.get("ImageOS"),
+                  "image_version": os.environ.get("ImageVersion"),
+                  "system": platform.system(),
+                  "release": platform.release(),
+                  "machine": platform.machine(),
+                  "platform": platform.platform(),
+                  "python_version": sys.version
+              },
+              "checks": {},
+              "utilities": {},
+              "notes": [
+                  "Diagnostic workflow only; not a compatibility certification.",
+                  "The Bash4LLM executable is not invoked.",
+                  "No real API keys are used.",
+                  "No repository extras or installation modules are installed.",
+                  "No HTTP requests are sent.",
+                  "Ed25519 checks use temporary independent test keys.",
+                  "A PASS indicates only that the specific diagnostic probe succeeded."
+              ]
+          }
+
+          # -------------------------------------------------------
+          # Target file
+          # -------------------------------------------------------
+
+          target_exists = target.is_file()
+
+          report["checks"]["target_exists"] = {
+              "status": "PASS" if target_exists else "FAIL",
+              "path": str(target)
+          }
+
+          # -------------------------------------------------------
+          # Bash availability and syntax
+          # -------------------------------------------------------
+
+          bash_path = shutil.which("bash")
+          report["utilities"]["bash"] = command_info(
+              "bash", ["--version"]
+          )
+
+          if not bash_path:
+              report["checks"]["bash_syntax"] = {
+                  "status": "UNAVAILABLE",
+                  "detail": "Bash executable not found."
+              }
+
+          elif not target_exists:
+              report["checks"]["bash_syntax"] = {
+                  "status": "SKIPPED",
+                  "detail": "Target script does not exist."
+              }
+
+          else:
+              bash_target = str(target)
+
+              # Git Bash expects POSIX-style paths. Python subprocess
+              # does not perform MSYS argument conversion automatically.
+              if os.environ.get("RUNNER_OS") == "Windows":
+                  cygpath = shutil.which("cygpath")
+                  if cygpath:
+                      converted = run([cygpath, "-u", str(target)])
+                      if converted.returncode == 0:
+                          bash_target = converted.stdout.strip()
+                      else:
+                          report["checks"]["windows_path_conversion"] = {
+                              "status": "FAIL",
+                              "stderr": converted.stderr[-2000:]
+                          }
+                  else:
+                      report["checks"]["windows_path_conversion"] = {
+                          "status": "UNAVAILABLE",
+                          "detail": "cygpath not found."
+                      }
+
+              syntax = run(
+                  [bash_path, "-n", bash_target],
+                  timeout=60,
+                  cwd=str(workspace)
+              )
+              log("Bash syntax check", syntax)
+
+              report["checks"]["bash_syntax"] = {
+                  "status": "PASS" if syntax.returncode == 0 else "FAIL",
+                  "exit_code": syntax.returncode,
+                  "stdout": syntax.stdout[-4000:],
+                  "stderr": syntax.stderr[-4000:]
+              }
+
+          # -------------------------------------------------------
+          # Bash version
+          # -------------------------------------------------------
+
+          bash_version = ""
+          if bash_path:
+              result = run([bash_path, "--version"])
+              bash_version = result.stdout or result.stderr
+
+          match = re.search(
+              r"version\s+(\d+)\.(\d+)(?:\.(\d+))?",
+              bash_version
+          )
+
+          if match:
+              version = tuple(int(x or 0) for x in match.groups())
+              minimum_ok = version >= (4, 0, 0)
+
+              report["checks"]["bash_minimum_version"] = {
+                  "status": "PASS" if minimum_ok else "FAIL",
+                  "detected": ".".join(map(str, version)),
+                  "minimum": "4.0"
+              }
+          else:
+              report["checks"]["bash_minimum_version"] = {
+                  "status": "UNKNOWN",
+                  "detected": None,
+                  "minimum": "4.0"
+              }
+
+          # -------------------------------------------------------
+          # Utility inventory
+          # -------------------------------------------------------
+
+          version_args = {
+              "find": ["--version"],
+              "awk": ["--version"],
+              "curl": ["--version"],
+              "jq": ["--version"],
+              "openssl": ["version"],
+              "ssh": ["-V"],
+              "sed": ["--version"],
+              "grep": ["--version"],
+              "stat": ["--version"],
+              "base64": ["--version"],
+              "flock": ["--version"]
+          }
+
+          for name, args in version_args.items():
+              report["utilities"][name] = command_info(name, args)
+
+          required_commands = [
+              "bash", "find", "awk", "curl", "jq",
+              "cp", "mv", "rm", "mkdir", "mktemp",
+              "chmod", "cat", "head", "tail", "tr",
+              "wc", "sort", "date", "dirname", "basename"
+          ]
+
+          optional_commands = [
+              "flock", "openssl", "ssh-keygen", "stat",
+              "base64", "realpath", "readlink", "sed",
+              "grep", "cut", "paste", "tee", "xargs"
+          ]
+
+          for name in required_commands + optional_commands:
+              if name not in report["utilities"]:
+                  report["utilities"][name] = command_info(name)
+
+          missing_required = [
+              name for name in required_commands
+              if not report["utilities"][name]["available"]
+          ]
+
+          report["checks"]["required_commands"] = {
+              "status": "PASS" if not missing_required else "FAIL",
+              "required": required_commands,
+              "missing": missing_required
+          }
+
+          report["checks"]["optional_commands"] = {
+              "available": [
+                  name for name in optional_commands
+                  if report["utilities"][name]["available"]
+              ],
+              "unavailable": [
+                  name for name in optional_commands
+                  if not report["utilities"][name]["available"]
+              ]
+          }
+
+          # -------------------------------------------------------
+          # Core utilities and findutils inventory
+          # -------------------------------------------------------
+
+          coreutils_candidates = [
+              "cat", "cp", "date", "dirname", "echo", "env",
+              "head", "install", "ln", "ls", "mkdir", "mktemp",
+              "mv", "printf", "readlink", "realpath", "rm",
+              "rmdir", "sleep", "sort", "tail", "touch",
+              "tr", "uniq", "wc"
+          ]
+
+          report["checks"]["coreutils_inventory"] = {
+              name: report["utilities"].get(name, command_info(name))
+              for name in coreutils_candidates
+          }
+
+          report["checks"]["findutils_inventory"] = {
+              name: report["utilities"].get(name, command_info(name))
+              for name in ["find", "xargs", "locate"]
+          }
+
+          # util-linux: flock is optional according to the project
+          report["checks"]["util_linux_probe"] = {
+              "flock_available": shutil.which("flock") is not None,
+              "classification": "OPTIONAL",
+              "note": "Absence of flock is not classified as a failure."
+          }
+
+          # -------------------------------------------------------
+          # AWK probes
+          # -------------------------------------------------------
+
+          awk_path = shutil.which("awk")
+
+          if awk_path:
+              awk_tests = {
+                  "basic_posix": (
+                      'BEGIN { if ("abc" ~ /^a/) exit 0; exit 1 }'
+                  ),
+                  "interval_expression": (
+                      'BEGIN { if ("123" ~ /^[0-9][0-9][0-9]$/) exit 0; exit 1 }'
+                  ),
+                  "length_function": (
+                      'BEGIN { if (length("abcd") == 4) exit 0; exit 1 }'
+                  )
+              }
+
+              awk_results = {}
+
+              for name, program in awk_tests.items():
+                  result = run(
+                      [awk_path, program],
+                      input_data=""
+                  )
+                  awk_results[name] = {
+                      "status": "PASS" if result.returncode == 0 else "FAIL",
+                      "exit_code": result.returncode,
+                      "stderr": result.stderr[-1000:]
+                  }
+
+              report["checks"]["awk"] = awk_results
+          else:
+              report["checks"]["awk"] = {
+                  "status": "UNAVAILABLE"
+              }
+
+          # -------------------------------------------------------
+          # base64 encode/decode round trip
+          # -------------------------------------------------------
+
+          base64_path = shutil.which("base64")
+
+          if base64_path:
+              payload = b"Bash4LLM diagnostic probe\n"
+
+              encode = run(
+                  [base64_path],
+                  input_data=payload
+              )
+
+              decode_results = {}
+
+              if encode.returncode == 0:
+                  encoded = encode.stdout
+
+                  for flag in ["-d", "-D"]:
+                      decoded = run(
+                          [base64_path, flag],
+                          input_data=encoded
+                      )
+
+                      decode_results[flag] = {
+                          "status": (
+                              "PASS"
+                              if decoded.returncode == 0
+                              and decoded.stdout == payload
+                              else "FAIL"
+                          ),
+                          "exit_code": decoded.returncode,
+                          "stderr": decoded.stderr[-1000:]
+                      }
+
+              report["checks"]["base64"] = {
+                  "encode_status": (
+                      "PASS" if encode.returncode == 0 else "FAIL"
+                  ),
+                  "encode_exit_code": encode.returncode,
+                  "decode": decode_results,
+                  "roundtrip_supported": any(
+                      item["status"] == "PASS"
+                      for item in decode_results.values()
+                  )
+              }
+          else:
+              report["checks"]["base64"] = {
+                  "status": "UNAVAILABLE"
+              }
+
+          # -------------------------------------------------------
+          # stat syntax probes
+          # -------------------------------------------------------
+
+          stat_path = shutil.which("stat")
+
+          if stat_path:
+              with tempfile.TemporaryDirectory() as temp_dir:
+                  sample = Path(temp_dir) / "stat-probe.txt"
+                  sample.write_text("probe", encoding="utf-8")
+
+                  stat_results = {}
+
+                  for label, args in {
+                      "gnu_format": ["-c", "%s"],
+                      "bsd_format": ["-f", "%z"]
+                  }.items():
+                      result = run(
+                          [stat_path] + args + [str(sample)]
+                      )
+                      stat_results[label] = {
+                          "status": (
+                              "PASS" if result.returncode == 0 else "FAIL"
+                          ),
+                          "exit_code": result.returncode,
+                          "output": result.stdout.strip(),
+                          "stderr": result.stderr[-1000:]
+                      }
+
+                  report["checks"]["stat"] = stat_results
+          else:
+              report["checks"]["stat"] = {
+                  "status": "UNAVAILABLE"
+              }
+
+          # -------------------------------------------------------
+          # jq JSON processing
+          # -------------------------------------------------------
+
+          jq_path = shutil.which("jq")
+
+          if jq_path:
+              result = run(
+                  [jq_path, "-e", "."],
+                  input_data='{"probe":true}'
+              )
+
+              report["checks"]["jq_json_probe"] = {
+                  "status": "PASS" if result.returncode == 0 else "FAIL",
+                  "exit_code": result.returncode,
+                  "output": result.stdout.strip(),
+                  "stderr": result.stderr[-1000:]
+              }
+          else:
+              report["checks"]["jq_json_probe"] = {
+                  "status": "UNAVAILABLE"
+              }
+
+          # -------------------------------------------------------
+          # umask probe
+          # -------------------------------------------------------
+
+          if bash_path:
+              result = run(
+                  [bash_path, "-c", "umask"],
+                  timeout=10
+              )
+
+              report["checks"]["umask"] = {
+                  "status": "PASS" if result.returncode == 0 else "FAIL",
+                  "value": result.stdout.strip(),
+                  "exit_code": result.returncode,
+                  "note": "Reports shell umask; does not verify ACL behavior."
+              }
+          else:
+              report["checks"]["umask"] = {
+                  "status": "UNAVAILABLE"
+              }
+
+          # -------------------------------------------------------
+          # OpenSSL Ed25519 temporary key/sign/verify
+          # -------------------------------------------------------
+
+          openssl_path = shutil.which("openssl")
+
+          if openssl_path:
+              with tempfile.TemporaryDirectory() as temp_dir:
+                  private_key = Path(temp_dir) / "ed25519-private.pem"
+                  public_key = Path(temp_dir) / "ed25519-public.pem"
+                  message = Path(temp_dir) / "message.bin"
+                  signature = Path(temp_dir) / "signature.bin"
+
+                  message.write_bytes(
+                      b"Bash4LLM temporary Ed25519 diagnostic"
+                  )
+
+                  keygen = run([
+                      openssl_path, "genpkey",
+                      "-algorithm", "ED25519",
+                      "-out", str(private_key)
+                  ])
+                  log("OpenSSL Ed25519 key generation", keygen)
+
+                  pub = sign = verify = None
+
+                  if keygen.returncode == 0:
+                      pub = run([
+                          openssl_path, "pkey",
+                          "-in", str(private_key),
+                          "-pubout",
+                          "-out", str(public_key)
+                      ])
+                      log("OpenSSL Ed25519 public key export", pub)
+
+                      if pub.returncode == 0:
+                          sign = run([
+                              openssl_path, "pkeyutl",
+                              "-sign", "-rawin",
+                              "-inkey", str(private_key),
+                              "-in", str(message),
+                              "-out", str(signature)
+                          ])
+                          log("OpenSSL Ed25519 signing", sign)
+
+                          if sign.returncode == 0:
+                              verify = run([
+                                  openssl_path, "pkeyutl",
+                                  "-verify", "-rawin",
+                                  "-pubin",
+                                  "-inkey", str(public_key),
+                                  "-in", str(message),
+                                  "-sigfile", str(signature)
+                              ])
+                              log("OpenSSL Ed25519 verification", verify)
+
+                  success = (
+                      keygen.returncode == 0
+                      and pub is not None and pub.returncode == 0
+                      and sign is not None and sign.returncode == 0
+                      and verify is not None and verify.returncode == 0
+                  )
+
+                  report["checks"]["openssl_ed25519"] = {
+                      "status": "PASS" if success else "FAIL",
+                      "key_generation_exit_code": keygen.returncode,
+                      "public_key_export_exit_code": (
+                          pub.returncode if pub else None
+                      ),
+                      "sign_exit_code": sign.returncode if sign else None,
+                      "verify_exit_code": verify.returncode if verify else None
+                  }
+          else:
+              report["checks"]["openssl_ed25519"] = {
+                  "status": "UNAVAILABLE"
+              }
+
+          # -------------------------------------------------------
+          # OpenSSH Ed25519 temporary key generation
+          # -------------------------------------------------------
+
+          ssh_keygen_path = shutil.which("ssh-keygen")
+
+          if ssh_keygen_path:
+              with tempfile.TemporaryDirectory() as temp_dir:
+                  key_file = str(
+                      Path(temp_dir) / "diagnostic_ed25519"
+                  )
+
+                  result = run([
+                      ssh_keygen_path,
+                      "-q", "-t", "ed25519",
+                      "-N", "", "-f", key_file
+                  ])
+
+                  success = (
+                      result.returncode == 0
+                      and Path(key_file).is_file()
+                      and Path(key_file + ".pub").is_file()
+                  )
+
+                  report["checks"]["openssh_ed25519_keygen"] = {
+                      "status": "PASS" if success else "FAIL",
+                      "exit_code": result.returncode,
+                      "stderr": result.stderr[-1000:]
+                  }
+          else:
+              report["checks"]["openssh_ed25519_keygen"] = {
+                  "status": "UNAVAILABLE"
+              }
+
+          # -------------------------------------------------------
+          # Overall diagnostic classification
+          # -------------------------------------------------------
+
+          statuses = []
+
+          def collect_statuses(value):
+              if isinstance(value, dict):
+                  status = value.get("status")
+                  if status:
+                      statuses.append(status)
+                  for key, child in value.items():
+                      if key != "status":
+                          collect_statuses(child)
+              elif isinstance(value, list):
+                  for child in value:
+                      collect_statuses(child)
+
+          collect_statuses(report["checks"])
+
+          if "FAIL" in statuses:
+              overall = "DIAGNOSTIC_FAILURES_FOUND"
+          elif "UNKNOWN" in statuses or "UNAVAILABLE" in statuses:
+              overall = "INCOMPLETE_DIAGNOSTIC"
+          else:
+              overall = "NO_FAILURES_DETECTED"
+
+          report["overall_diagnostic_status"] = overall
+          report["status_counts"] = {
+              status: statuses.count(status)
+              for status in [
+                  "PASS", "FAIL", "SKIPPED",
+                  "UNAVAILABLE", "UNKNOWN"
+              ]
+          }
+
+          report["interpretation"] = (
+              "This result summarizes only the probes executed by this workflow. "
+              "It does not certify Bash4LLM runtime compatibility."
+          )
+
+          # -------------------------------------------------------
+          # Write report and log
+          # -------------------------------------------------------
+
+          report_file = report_dir / "report.json"
+          log_file = report_dir / "diagnostic.log"
+
+          report_file.write_text(
+              json.dumps(report, indent=2, ensure_ascii=False) + "\n",
+              encoding="utf-8"
+          )
+
+          log_file.write_text(
+              "\n".join(log_lines) + "\n",
+              encoding="utf-8"
+          )
+
+          # -------------------------------------------------------
+          # GitHub Step Summary
+          # -------------------------------------------------------
+
+          summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+
+          if summary_file:
+              lines = [
+                  "## Bash4LLM+ Multi-Platform Diagnostics",
+                  "",
+                  f"**Runner:** {report['matrix']['name']}",
+                  "",
+                  f"**Overall:** `{overall}`",
+                  "",
+                  "| Check | Result |",
+                  "|---|---|"
+              ]
+
+              def add_summary(name, value):
+                  if isinstance(value, dict):
+                      status = value.get("status")
+                      if status:
+                          lines.append(f"| {name} | `{status}` |")
+                      else:
+                          for key, child in value.items():
+                              add_summary(f"{name} / {key}", child)
+
+              for name, value in report["checks"].items():
+                  add_summary(name, value)
+
+              lines.extend([
+                  "",
+                  "### Environment",
+                  "",
+                  f"- OS: `{report['runner']['os']}`",
+                  f"- Architecture: `{report['runner']['architecture']}`",
+                  f"- Machine: `{report['runner']['machine']}`",
+                  f"- Bash: `{report['utilities']['bash'].get('version')}`",
+                  f"- OpenSSL: `{report['utilities']['openssl'].get('version')}`",
+                  "",
+                  "### Status counts",
+                  "",
+                  "| Status | Count |",
+                  "|---|---:|"
+              ])
+
+              for name, count in report["status_counts"].items():
+                  lines.append(f"| {name} | {count} |")
+
+              lines.extend([
+                  "",
+                  "Full JSON report and diagnostic log are available as workflow artifacts.",
+                  "",
+                  "> Diagnostic only. Bash4LLM itself is not executed by this workflow."
+              ])
+
+              with open(summary_file, "a", encoding="utf-8") as handle:
+                  handle.write("\n".join(lines) + "\n")
+
+          print(json.dumps({
+              "overall_diagnostic_status": overall,
+              "report": str(report_file),
+              "log": str(log_file)
+          }, indent=2))
+
+          # Keep the matrix running and preserve diagnostic artifacts.
+          # Findings are reported in JSON and Step Summary.
+          sys.exit(0)
+          PY
+
+      - name: Upload diagnostic reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bash4llm-diagnostic-${{ matrix.id }}
+          path: ${{ runner.temp }}/bash4llm-diagnostic/
+          if-no-files-found: warn
+          retention-days: 30
