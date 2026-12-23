@@ -321,13 +321,13 @@ if ! command -v printf >/dev/null 2>&1; then
   _b4l_boot_fatal "required shell builtin not available: printf" || return 15
 fi
 
-# 2. Verify all 29 core external executables exist as physical binaries in PATH.
+# 2. Verify all 30 core external executables exist as physical binaries in PATH.
 #    `type -P` rejects shell functions, aliases, and builtins so _run_clean_env
 #    (`exec "$@"`) targets real executables.
 #    Removed redundant checks: xargs, rmdir.
 #    Deferred feature-specific checks: stty (read_secure_input), comm (load_provider_module).
 #    Probed separately: stat / gstat (_init_stat_subsystem).
-for _b4l_cmd in bash jq curl mktemp base64 find awk sed grep tr sort head wc tee date mv chmod cp rm cat basename dirname id mkdir touch sleep uname cut tail; do
+for _b4l_cmd in bash jq curl mktemp base64 find awk sed grep tr sort head wc tee date mv chmod cp rm cat basename dirname id mkdir touch sleep uname cut tail fold; do
   if ! type -P "$_b4l_cmd" >/dev/null 2>&1; then
     _b4l_boot_fatal "required external utility not found in PATH: ${_b4l_cmd}" || return 15
   fi
@@ -343,15 +343,48 @@ if ! _b4l_jq_bin="$(type -P jq 2>/dev/null)" || ! LC_ALL=C "$_b4l_jq_bin" -n -e 
 fi
 unset _b4l_jq_bin
 
-# 4. Functional probe for `head -c` (Mode B streaming byte cap).
-#    Sentinel 'X' prevents trailing-newline stripping from masking bad output.
-_b4l_head_bin="$(type -P head 2>/dev/null)" || { _b4l_boot_fatal "required external utility not found in PATH: head" || return 15; }
-_b4l_probe_head=""
-if ! _b4l_probe_head="$(printf 'abcdef' | LC_ALL=C "$_b4l_head_bin" -c 3 2>/dev/null && printf 'X')" || [ "$_b4l_probe_head" != "abcX" ]; then
-  unset _b4l_head_bin _b4l_probe_head
-  _b4l_boot_fatal "head utility does not support '-c <bytes>' cleanly." || return 15
+# 4. On-demand capability probe for `head -c` (Mode B streaming byte cap).
+#    Tolerates OpenBSD base head lacking -c at boot; tries `head` then `ghead`.
+_probe_head_c_candidate() {
+  local bin="${1:-}" out=""
+  [ -n "$bin" ] && [ -f "$bin" ] && [ -x "$bin" ] && [ ! -d "$bin" ] || return 1
+  out="$(printf 'abcdef' | LC_ALL=C "$bin" -c 3 2>/dev/null && printf 'X')" || return 1
+  [ "$out" = "abcX" ]
+}
+
+_init_head_subsystem() {
+  local cand="" bin="" _hc_decl=""
+  _hc_decl="$(declare -p BASH4LLM_HEAD_C_BIN 2>/dev/null || true)"
+  if [[ "$_hc_decl" =~ ^declare[[:space:]]+-[^[:space:]]*r ]] || ! unset BASH4LLM_HEAD_C_BIN 2>/dev/null; then
+    return 15
+  fi
+  BASH4LLM_HEAD_C_BIN=""
+  for cand in head ghead; do
+    if bin="$(type -P "$cand" 2>/dev/null)" && [ -n "$bin" ]; then
+      if _probe_head_c_candidate "$bin"; then
+        BASH4LLM_HEAD_C_BIN="$bin"
+        return 0
+      fi
+    fi
+  done
+  return 0
+}
+
+_has_head_c_bin() {
+  [ -n "${BASH4LLM_HEAD_C_BIN:-}" ] \
+    && [[ "${BASH4LLM_HEAD_C_BIN}" == /* ]] \
+    && [ -f "${BASH4LLM_HEAD_C_BIN}" ] \
+    && [ -x "${BASH4LLM_HEAD_C_BIN}" ] \
+    && [ ! -d "${BASH4LLM_HEAD_C_BIN}" ]
+}
+
+_b4l_hc_rc=0
+_init_head_subsystem || _b4l_hc_rc=$?
+if [ "$_b4l_hc_rc" -ne 0 ]; then
+  unset _b4l_hc_rc
+  _b4l_boot_fatal "BASH4LLM_HEAD_C_BIN must not be pre-set as readonly." || return 15
 fi
-unset _b4l_head_bin _b4l_probe_head
+unset _b4l_hc_rc
 
 # 5. Functional probe for `sed -E` (extended regular expressions).
 #    Sentinel 'X' enforces exact output and exit-code check without `|| true`.
@@ -362,6 +395,16 @@ if ! _b4l_probe_sed="$(printf 'abc123\n' | LC_ALL=C "$_b4l_sed_bin" -E 's/^([a-z
   _b4l_boot_fatal "sed utility does not support extended regex ('-E') cleanly." || return 15
 fi
 unset _b4l_sed_bin _b4l_probe_sed
+
+# 5b. Functional probe for `fold -w 64` (used by b64decode).
+_b4l_fold_bin="$(type -P fold 2>/dev/null)" || { _b4l_boot_fatal "required external utility not found in PATH: fold" || return 15; }
+_b4l_probe_fold=""
+_b4l_fold_exp="$(printf '%064d\n%06dX' 0 0)"
+if ! _b4l_probe_fold="$(printf '%070d' 0 | LC_ALL=C "$_b4l_fold_bin" -w 64 2>/dev/null && printf 'X')" || [ "$_b4l_probe_fold" != "$_b4l_fold_exp" ]; then
+  unset _b4l_fold_bin _b4l_probe_fold _b4l_fold_exp
+  _b4l_boot_fatal "fold utility does not support '-w 64' cleanly." || return 15
+fi
+unset _b4l_fold_bin _b4l_probe_fold _b4l_fold_exp
 
 # 6. Atomic mktemp directory probe using platform-appropriate temp root.
 _b4l_mktemp_base=""
@@ -423,7 +466,7 @@ safe_mkdir() {
     fi
   fi
   if [ ! -d "$dir" ]; then
-    mkdir -p "$dir" 2>/dev/null || {
+    ( umask 077; mkdir -p -- "$dir" ) 2>/dev/null || {
       log_error "TMP" "Cannot create directory: $dir"
       if [ "${BASH_SOURCE[0]}" = "$0" ]; then
         exit "${BASH4LLM_ERR_TMP:-15}"
@@ -563,6 +606,12 @@ is_truthy() {
     1|true|TRUE|True|yes|YES|Yes) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+_b4l_is_tmpdir_readonly() {
+  local _td_decl=""
+  _td_decl="$(declare -p TMPDIR 2>/dev/null || true)"
+  [[ "$_td_decl" =~ ^declare[[:space:]]+-[^[:space:]]*r ]]
 }
 
 # Private helper to extract a section from core-notes.sh securely without execution (Zero-Eval).
@@ -1391,8 +1440,16 @@ _strip_secret_vars() {
 
 _run_clean_env() {
   [ "$#" -gt 0 ] || return 1
+  if [ -n "${BASH4LLM_TMPDIR:-}" ] && [ -d "$BASH4LLM_TMPDIR" ] && _b4l_is_tmpdir_readonly; then
+    log_error "TMP" "readonly TMPDIR is not supported when overriding TMPDIR in _run_clean_env"
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
   (
     _strip_secret_vars
+    if [ -n "${BASH4LLM_TMPDIR:-}" ] && [ -d "$BASH4LLM_TMPDIR" ]; then
+      unset TMPDIR
+      export TMPDIR="$BASH4LLM_TMPDIR"
+    fi
     exec "$@" 3>&- 3<&- 8>&-
   )
 }
@@ -1456,13 +1513,11 @@ _resolve_openssl_bin() {
     ver_str="${ver_str%$'\r'}"
     pkey_help="$(_run_clean_env "$cand" pkeyutl -help 2>&1 || true)"
 
-    if [[ "$ver_str" =~ ^OpenSSL[[:space:]]+(1\.1\.[1-9]|1\.([2-9]|[1-9][0-9]+)\.|([2-9]|[1-9][0-9]+)\.) ]]; then
+    if [[ "$ver_str" == OpenSSL* ]]; then
       if [[ "$pkey_help" == *"-rawin"* ]]; then
         printf '%s' "$cand"
         return 0
       fi
-      saw_legacy=1
-    elif [[ "$ver_str" == OpenSSL* ]]; then
       saw_legacy=1
     elif [[ "$ver_str" == LibreSSL* ]]; then
       if [[ "$pkey_help" == *"-rawin"* ]]; then
@@ -1571,7 +1626,7 @@ verify_module_integrity() {
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
   if [ -n "${BASH4LLM_TMPDIR:-}" ] && [ -d "$BASH4LLM_TMPDIR" ] && [ ! -L "${BASH4LLM_TMPDIR%/}" ] && [ -w "$BASH4LLM_TMPDIR" ]; then
-    _mf_snap="$(mktemp -d "${BASH4LLM_TMPDIR%/}/.mf-snap.XXXXXX" 2>/dev/null || true)"
+    _mf_snap="$( ( umask 077; mktemp -d "${BASH4LLM_TMPDIR%/}/.mf-snap.XXXXXX" ) 2>/dev/null || true)"
     if [ -n "$_mf_snap" ] && [ -d "$_mf_snap" ]; then
       chmod 700 "$_mf_snap" 2>/dev/null || true
       if cp -f -P "$manifest_file" "$_mf_snap/manifest.sha256" 2>/dev/null \
@@ -2267,6 +2322,10 @@ if [ "${BASH4LLM_PLAT_WSL:-0}" -eq 1 ]; then
   unset _b4l_pair _b4l_lbl _b4l_val
 fi
 
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  umask 077
+fi
+
 if [ "${BASH4LLM_SOURCE_ONLY:-0}" -ne 1 ] && [ "${BASH_SOURCE[0]}" = "$0" ] && ! is_truthy "${DRY_RUN:-0}"; then
   safe_mkdir "$BASH4LLM_DIR" 700
   safe_mkdir "$BASH4LLM_CONFIG_DIR" 700
@@ -2287,8 +2346,10 @@ fi
 THREAD_DIR="${BASH4LLM_HISTORY_DIR}/threads"
 
 # LOCAL PATH ISOLATION & DIRECTORY SETUP
-# Override system TMPDIR to force internal commands and curl to use our local secure tmp
-export TMPDIR="${BASH4LLM_TMPDIR:-}"
+# Override system TMPDIR only when executed directly (never mutate caller shell when sourced)
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  export TMPDIR="${BASH4LLM_TMPDIR:-}"
+fi
 
 # Ensure BASH4LLM_TMPDIR is defined and not empty before defining rates directory
 if [ -n "${BASH4LLM_TMPDIR:-}" ]; then
@@ -2345,7 +2406,7 @@ unset _b4l_vault_extras_base
 ensure_config_dir() {
   if is_truthy "${DRY_RUN:-0}"; then return 0; fi
   safe_mkdir "${BASH4LLM_CONFIG_DIR}" 700
-  if ! : > "${BASH4LLM_CONFIG_DIR}/.bash4llm_tmp_check" 2>/dev/null; then
+  if ! ( umask 077; : > "${BASH4LLM_CONFIG_DIR}/.bash4llm_tmp_check" ) 2>/dev/null; then
     log_error "CONFIG" "config dir not writable: ${BASH4LLM_CONFIG_DIR}"
     return 1
   else
@@ -2354,7 +2415,9 @@ ensure_config_dir() {
   return 0
 }
 
-ensure_config_dir || { log_error "CONFIG" "config dir unavailable; aborting."; if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "$BASH4LLM_ERR_TMP"; else return "$BASH4LLM_ERR_TMP"; fi; }
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  ensure_config_dir || { log_error "CONFIG" "config dir unavailable; aborting."; exit "$BASH4LLM_ERR_TMP"; }
+fi
 
 write_provider_url_if_missing() {
   if is_truthy "${DRY_RUN:-0}"; then return 0; fi
@@ -2383,7 +2446,7 @@ write_provider_url_if_missing() {
     chmod 600 "$file" 2>/dev/null || true
     return 0
   else
-    printf '%s\n' "$url" > "$file" 2>/dev/null || return 1
+    ( umask 077; printf '%s\n' "$url" > "$file" ) 2>/dev/null || return 1
     chmod 600 "$file" 2>/dev/null || true
     return 0
   fi
@@ -2530,20 +2593,45 @@ is_valid_json_string() {
 
 # Portable Base64 encoding removing the -A flag issue in LibreSSL/BSD
 b64encode() {
-  local openssl_bin=""
+  local openssl_bin="" _s0=1 _s1=1
+  local -a _ps=()
   if openssl_bin="$(_resolve_openssl_bin "any" 2>/dev/null)" && [ -n "$openssl_bin" ]; then
-    _run_clean_env "$openssl_bin" enc -base64 2>/dev/null | tr -d '\012'
+    if _run_clean_env "$openssl_bin" enc -base64 2>/dev/null | _run_clean_env tr -d '\012'; then
+      _ps=("${PIPESTATUS[@]}")
+    else
+      _ps=("${PIPESTATUS[@]}")
+    fi
   else
-    _run_clean_env base64 2>/dev/null | tr -d '\012'
+    if _run_clean_env base64 2>/dev/null | _run_clean_env tr -d '\012'; then
+      _ps=("${PIPESTATUS[@]}")
+    else
+      _ps=("${PIPESTATUS[@]}")
+    fi
   fi
+  [ "${#_ps[@]}" -eq 2 ] || return 1
+  _s0="${_ps[0]:-1}"
+  _s1="${_ps[1]:-1}"
+  [ "$_s0" -eq 0 ] || return "$_s0"
+  [ "$_s1" -eq 0 ] || return "$_s1"
+  return 0
 }
 
-# Portable Base64 decoding utilizing standard fallbacks (folding single-line inputs to avoid -A bugs on macOS/BSD)
+# Portable Base64 decoding utilizing standard fallbacks (LC_ALL=C fold -w 64 + LF avoids O(N^2) awk and LibreSSL/OpenSSL -A issues)
 b64decode() {
-  local openssl_bin=""
+  local openssl_bin="" _s0=1 _s1=1
+  local -a _ps=()
   if openssl_bin="$(_resolve_openssl_bin "any" 2>/dev/null)" && [ -n "$openssl_bin" ]; then
-    # Fold long input lines to 64 chars using POSIX awk without interval regexes, avoiding macOS/BSD LibreSSL -A truncation bugs
-    LC_ALL=C awk '{while (length($0) > 64) { print substr($0, 1, 64); $0 = substr($0, 65) } print}' | _run_clean_env "$openssl_bin" enc -base64 -d 2>/dev/null
+    if ( _fr=0; LC_ALL=C _run_clean_env fold -w 64 || _fr=$?; [ "$_fr" -eq 0 ] && printf '\012'; exit "$_fr" ) | _run_clean_env "$openssl_bin" enc -base64 -d 2>/dev/null; then
+      _ps=("${PIPESTATUS[@]}")
+    else
+      _ps=("${PIPESTATUS[@]}")
+    fi
+    [ "${#_ps[@]}" -eq 2 ] || return 1
+    _s0="${_ps[0]:-1}"
+    _s1="${_ps[1]:-1}"
+    [ "$_s0" -eq 0 ] || return "$_s0"
+    [ "$_s1" -eq 0 ] || return "$_s1"
+    return 0
   else
     if [ -n "${B64_DECODE_OPT:-}" ]; then
       _run_clean_env base64 "${B64_DECODE_OPT:--d}"
@@ -2639,7 +2727,7 @@ stage_b64() {
     return 1
   }
 
-  if _run_clean_env base64 "$tmp_local" 2>/dev/null | _run_clean_env tr -d '\012' > "$tmp_b64"; then
+  if b64encode < "$tmp_local" > "$tmp_b64" && [ -s "$tmp_b64" ]; then
     :
   else
     rm -f -- "$tmp_b64" 2>/dev/null || true
@@ -2730,8 +2818,12 @@ lock_exec() {
   fi
 
   if [ "$use_flock" -eq 1 ]; then
+    if [ ! -e "$lockfile" ] && [ ! -L "$lockfile" ]; then
+      ( umask 077; : >> "$lockfile" ) 2>/dev/null || true
+    fi
     (
       if flock -x -w "$timeout" 200 2>/dev/null; then
+        umask 077
         set -e
         "$@"
       else
@@ -2751,11 +2843,12 @@ lock_exec() {
         log_error "SEC" "lockdir is a symlink: $lockdir. Aborting."
         return "${BASH4LLM_ERR_SEC:-17}"
       fi
-      if mkdir "$lockdir" 2>/dev/null; then
-        {
+      if ( umask 077; mkdir "$lockdir" ) 2>/dev/null; then
+        (
+          umask 077
           printf '%s\012' "$my_pid" > "$lockdir/owner.pid"
           printf '%s\012' "$(date +%s 2>/dev/null || echo 0)" > "$lockdir/owner.ts"
-        } 2>/dev/null || true
+        ) 2>/dev/null || true
         acquired=1
         break
       fi
@@ -2769,6 +2862,7 @@ lock_exec() {
     if [ "$acquired" -eq 1 ]; then
       rc=0
       (
+        umask 077
         set -e
         "$@"
       ) || rc=$?
@@ -2856,7 +2950,7 @@ atomic_write() {
   safe_mkdir "$destdir" 700
   lockfile="${destdir}/.bash4llm.lock"
 
-  tmp="$(mktemp "${destdir}/.groq-atomic.XXXXXX" 2>/dev/null || mktemp "${BASH4LLM_TMPDIR:-$destdir}/.groq-atomic.XXXXXX" 2>/dev/null || true)"
+  tmp="$( ( umask 077; mktemp "${destdir}/.groq-atomic.XXXXXX" 2>/dev/null || mktemp "${BASH4LLM_TMPDIR:-$destdir}/.groq-atomic.XXXXXX" 2>/dev/null ) || true)"
   if [ -z "$tmp" ]; then
     log_error "ATOMICFAIL" "failed to create secure temporary file"
     return "$BASH4LLM_ERR_TMP"
@@ -2991,9 +3085,9 @@ ensure_run_tmpdir() {
               log_error "SEC" "Symbolic link detected on runtime RESP or ERRF path"
               return "${BASH4LLM_ERR_SEC:-17}"
             fi
-            if [ ! -e "$RESP" ]; then : > "$RESP" 2>/dev/null || true; fi
+            if [ ! -e "$RESP" ]; then ( umask 077; : > "$RESP" ) 2>/dev/null || true; fi
             [ -f "$RESP" ] && chmod 600 "$RESP" 2>/dev/null || true
-            if [ ! -e "$ERRF" ]; then : > "$ERRF" 2>/dev/null || true; fi
+            if [ ! -e "$ERRF" ]; then ( umask 077; : > "$ERRF" ) 2>/dev/null || true; fi
             [ -f "$ERRF" ] && chmod 600 "$ERRF" 2>/dev/null || true
             export RUN_TMPDIR PAYLOAD RESP ERRF
           fi
@@ -3035,9 +3129,9 @@ ensure_run_tmpdir() {
   ERRF="$RUN_TMPDIR/err.log"
 
   if [ "$print_only" -eq 0 ] && [ "$subshell" -eq 0 ]; then
-    : > "$RESP" 2>/dev/null || true
+    ( umask 077; : > "$RESP" ) 2>/dev/null || true
     chmod 600 "$RESP" 2>/dev/null || true
-    : > "$ERRF" 2>/dev/null || true
+    ( umask 077; : > "$ERRF" ) 2>/dev/null || true
     chmod 600 "$ERRF" 2>/dev/null || true
   fi
 
@@ -3318,7 +3412,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "$#" -gt 0 ]; then
   done
 fi
 
-umask 077
+# umask 077 is applied in PRECORE_BOOT_DIR_PATH only when executed directly ($0).
 
 # --------------------------------------------------
 # Centralized lock names (stored inside isolated var/run/locks)
@@ -3702,6 +3796,11 @@ rotate_history() {
   local max_bytes="${BASH4LLM_HISTORY_MAX_BYTES:-104857600}"
   local keep_days="${BASH4LLM_HISTORY_KEEP_DAYS:-90}"
 
+  if [ -n "${BASH4LLM_TMPDIR:-}" ] && [ -d "$BASH4LLM_TMPDIR" ] && _b4l_is_tmpdir_readonly; then
+    log_error "TMP" "readonly TMPDIR is not supported when overriding TMPDIR for sort in rotate_history"
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+
   local now_epoch="" cutoff="" f="" f_mtime=""
   now_epoch=$(date +%s)
   cutoff=$(( now_epoch - (keep_days * 86400) ))
@@ -3728,7 +3827,11 @@ rotate_history() {
       _rf_mt="$(_file_mtime "$f" 2>/dev/null)" || continue
       _rf_sz="$(file_size "$f" 2>/dev/null)" || continue
       printf '%s|%s|%s\n' "$_rf_mt" "$_rf_sz" "$f"
-    done | sort -t'|' -k1,1n
+    done | if [ -n "${BASH4LLM_TMPDIR:-}" ] && [ -d "$BASH4LLM_TMPDIR" ]; then
+      ( unset TMPDIR; export TMPDIR="$BASH4LLM_TMPDIR"; exec sort -t'|' -k1,1n )
+    else
+      sort -t'|' -k1,1n
+    fi
   )
 
   local count="${#entries[@]}"
@@ -3830,28 +3933,33 @@ save_to_history() {
 manifest_create() {
   local manifest="${1:-}"
   local timeout="${2:-$BASH4LLM_LOCK_TIMEOUT_MODELS}"
+  [ -n "$manifest" ] || { log_error "MANIFESTFAIL" "manifest_create: manifest path required"; return 1; }
+  if [ -L "$manifest" ] || [ -L "${manifest}.b64" ]; then
+    log_error "SEC" "Symbolic link detected on manifest path: $manifest"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if [ -d "$manifest" ] || [ -d "${manifest}.b64" ]; then
+    log_error "MANIFESTFAIL" "manifest_create: target is a directory: $manifest"
+    return 1
+  fi
   safe_mkdir "$(dirname "$manifest")" 700
-  lock_exec "${manifest}.lock" "$timeout" -- bash -c '
-   set -e
-   manifest="$1"
-   tmp="$(mktemp "$(dirname "$manifest")/manifest.tmp.XXXXXX")"
-   printf "%s" "{\"parts\":[]}" > "$tmp"
-   if [ -n "${B64_WRAP_OPT:-}" ]; then
-     base64 "${B64_WRAP_OPT}" "$tmp" > "${manifest}.b64"
-   else
-     base64 "$tmp" | tr -d "\012" > "${manifest}.b64"
-   fi
-   mv -f "$tmp" "$manifest"
-   chmod 600 "$manifest" 2>/dev/null || true
- ' _ "$manifest"
-
+  lock_exec "${manifest}.lock" "$timeout" -- _locked_manifest_create "$manifest"
   return $?
 }
 
 manifest_add_part() {
   local manifest="${1:-}" name="${2:-}" file_path="${3:-}" mime="${4:-}" timeout="${5:-$BASH4LLM_LOCK_TIMEOUT_MODELS}"
-  local destdir="" lockfile="" part_b64="" tmpstamp="" tmp_part="" rc=""
-  [ -f "$file_path" ] || { log_error "MANIFESTFAIL" "manifest_add_part: file not found: $file_path"; return 1; }
+  local destdir="" lockfile="" part_b64="" tmpstamp="" tmp_part=""
+  [ -n "$manifest" ] && [ -n "$file_path" ] || { log_error "MANIFESTFAIL" "manifest_add_part: manifest and file_path required"; return 1; }
+  if [ -L "$file_path" ] || [ -L "$manifest" ] || [ -L "${manifest}.b64" ]; then
+    log_error "SEC" "Symbolic link detected in manifest_add_part"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  [ -f "$file_path" ] && [ -r "$file_path" ] || { log_error "MANIFESTFAIL" "manifest_add_part: file missing or unreadable: $file_path"; return 1; }
+  if [ -d "$manifest" ] || [ -d "${manifest}.b64" ]; then
+    log_error "MANIFESTFAIL" "manifest_add_part: target is a directory: $manifest"
+    return 1
+  fi
   safe_mkdir "$(dirname "$manifest")" 700
 
   lockfile="${manifest}.lock"
@@ -3859,46 +3967,29 @@ manifest_add_part() {
   destdir="$(dirname "$manifest")"
   tmpstamp="$(date +%s)-$$"
   part_b64="$destdir/parts-$(basename "$file_path").${tmpstamp}.b64"
+  if [ -L "$part_b64" ] || [ -d "$part_b64" ]; then
+    log_error "SEC" "Unsafe part destination path: $part_b64"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
   tmp_part="$(_tmpf file "$BASH4LLM_TMPDIR" part 2>/dev/null)" || {
     log_error "TMP" "manifest_add_part: _tmpf failed for BASH4LLM_TMPDIR"
     return 1
   }
 
-  if ! b64encode < "$file_path" > "$tmp_part"; then
-    rm -f "$tmp_part" 2>/dev/null || true
+  if ! b64encode < "$file_path" > "$tmp_part" || { [ -s "$file_path" ] && [ ! -s "$tmp_part" ]; }; then
+    rm -f -- "$tmp_part" 2>/dev/null || true
     log_error "B64FAIL" "manifest_add_part: b64 encode failed"
     return 1
   fi
 
-  mv -f "$tmp_part" "$part_b64" 2>/dev/null || { rm -f "$tmp_part" 2>/dev/null || true; log_error "MANIFESTFAIL" "cannot move staged part to $part_b64"; return 1; }
+  mv -f -- "$tmp_part" "$part_b64" 2>/dev/null || { rm -f -- "$tmp_part" 2>/dev/null || true; log_error "MANIFESTFAIL" "cannot move staged part to $part_b64"; return 1; }
   chmod 600 "$part_b64" 2>/dev/null || true
 
-  lock_exec "$lockfile" "$timeout" -- bash -c '
-    set -e
-    manifest="$1"
-    part_b64="$2"
-    name="$3"
-    mime="$4"
-    tmp="$(mktemp "$(dirname "$manifest")/manifest.edit.XXXXXX")"
-    if [ -f "${manifest}.b64" ]; then
-      base64 ${B64_DECODE_OPT} < "${manifest}.b64" > "$tmp" 2>/dev/null || printf "%s" "{\"parts\":[]}" > "$tmp"
-    elif [ -f "$manifest" ]; then
-      cp -f "$manifest" "$tmp"
-    else
-      printf "%s" "{\"parts\":[]}" > "$tmp"
-    fi
-    jq --arg name "$name" --arg path "$part_b64" --arg enc "b64" --arg type "$mime" \
-       ".parts += [{name:\$name, path:\$path, encoding:\$enc, type:\$type}]" "$tmp" > "${tmp}.new"
-    mv -f "${tmp}.new" "$tmp"
-    if [ -n "${B64_WRAP_OPT:-}" ]; then
-      base64 "${B64_WRAP_OPT}" "$tmp" > "${manifest}.b64"
-    else
-      base64 "$tmp" | tr -d "\012" > "${manifest}.b64"
-    fi
-    cp -f "$tmp" "$manifest"
-    chmod 600 "$manifest" 2>/dev/null || true
-    rm -f "$tmp" 2>/dev/null || true
-  ' _ "$manifest" "$part_b64" "$name" "$mime" || { log_error "MANIFESTFAIL" "manifest_add_part: update failed"; return 1; }
+  if ! lock_exec "$lockfile" "$timeout" -- _locked_manifest_add_part "$manifest" "$part_b64" "$name" "$mime"; then
+    rm -f -- "$part_b64" 2>/dev/null || true
+    log_error "MANIFESTFAIL" "manifest_add_part: update failed"
+    return 1
+  fi
 
   if [ "${DEBUG:-0}" -eq 1 ]; then
     log_info "MANIFEST_ADD" "added part $name -> $part_b64"
@@ -3908,8 +3999,13 @@ manifest_add_part() {
 
 manifest_read() {
   local manifest="${1:-}"
+  [ -n "$manifest" ] || return 1
+  if [ -L "$manifest" ] || [ -L "${manifest}.b64" ]; then
+    log_error "SEC" "Symbolic link detected on manifest path: $manifest"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
   if [ -f "$manifest" ]; then
-    cat "$manifest"
+    cat -- "$manifest"
     return 0
   fi
   if [ -f "${manifest}.b64" ]; then
@@ -3978,6 +4074,12 @@ anonymize_thread_id() {
 
   SAFE_THREAD_ID="$digest"
   export SAFE_THREAD_ID
+}
+
+_is_valid_b64_rfc4648() {
+  local s="${1:-}"
+  [ -n "$s" ] || return 1
+  [[ "$s" =~ ^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)$ ]]
 }
 
 # SECURE HOOK ISOLATION & DETERMINISTIC PARSING
@@ -4062,14 +4164,20 @@ execute_isolated_hook() {
           fi
           ;;
         FALLBACK_PAYLOAD)
-          if [[ "$val" =~ ^[a-zA-Z0-9+/=]+$ ]]; then
+          if _is_valid_b64_rfc4648 "$val"; then
             export FALLBACK_PAYLOAD="$val"
+          else
+            log_error "B64DECODE" "Hook emitted invalid RFC 4648 FALLBACK_PAYLOAD"
+            return "${BASH4LLM_ERR_PARSE:-13}"
           fi
           ;;
         TRANSFORMED_PAYLOAD)
-          # Base64 whitelist for payloads transformed into memory by hooks
-          if [[ "$val" =~ ^[a-zA-Z0-9+/=]+$ ]]; then
+          # Strict RFC 4648 Base64 validation for payloads transformed by hooks
+          if _is_valid_b64_rfc4648 "$val"; then
             export TRANSFORMED_PAYLOAD="$val"
+          else
+            log_error "B64DECODE" "Hook emitted invalid RFC 4648 TRANSFORMED_PAYLOAD"
+            return "${BASH4LLM_ERR_PARSE:-13}"
           fi
           ;;
       esac
@@ -4184,50 +4292,97 @@ _locked_history_save() {
 }
 
 _locked_manifest_create() {
-  local manifest="${1:-}"
+  local manifest="${1:-}" dir="" tmp_json="" tmp_b64=""
   [ -n "$manifest" ] || return 1
-  local tmp=""
-  tmp="$(mktemp "$(dirname "$manifest")/manifest.tmp.XXXXXX")"
-  printf "%s" "{\"parts\":[]}" > "$tmp"
-  if [ -n "${B64_WRAP_OPT:-}" ]; then
-    base64 "$B64_WRAP_OPT" "$tmp" > "${manifest}.b64"
-  else
-    base64 "$tmp" | tr -d "\012" > "${manifest}.b64"
+  if [ -L "$manifest" ] || [ -d "$manifest" ] || [ -L "${manifest}.b64" ] || [ -d "${manifest}.b64" ]; then
+    return 1
   fi
-  mv -f "$tmp" "$manifest"
-  chmod 600 "$manifest" 2>/dev/null || true
+  dir="$(dirname -- "$manifest")"
+  safe_mkdir "$dir" 700 || return 1
+  (
+    umask 077
+    tmp_json="$(mktemp "${dir%/}/.manifest.tmp.XXXXXX" 2>/dev/null || true)"
+    tmp_b64="$(mktemp "${dir%/}/.manifest.b64.XXXXXX" 2>/dev/null || true)"
+    [ -n "$tmp_json" ] && [ -n "$tmp_b64" ] || { rm -f -- "${tmp_json:-}" "${tmp_b64:-}" 2>/dev/null || true; exit 1; }
+    trap 'rm -f -- "${tmp_json:-}" "${tmp_b64:-}" 2>/dev/null || true' EXIT
+
+    printf '%s' '{"parts":[]}' > "$tmp_json" || exit 1
+    if ! b64encode < "$tmp_json" > "$tmp_b64" || [ ! -s "$tmp_b64" ]; then
+      exit 1
+    fi
+    chmod 600 "$tmp_json" "$tmp_b64" 2>/dev/null || true
+    if ! mv -f -- "$tmp_b64" "${manifest}.b64" 2>/dev/null; then
+      exit 1
+    fi
+    tmp_b64=""
+    if ! mv -f -- "$tmp_json" "$manifest" 2>/dev/null; then
+      exit 1
+    fi
+    tmp_json=""
+    chmod 600 "$manifest" "${manifest}.b64" 2>/dev/null || true
+    exit 0
+  )
 }
 
 _locked_manifest_add_part() {
-  local manifest="${1:-}"
-  local part_b64="${2:-}"
-  local name="${3:-}"
-  local mime="${4:-}"
+  local manifest="${1:-}" part_b64="${2:-}" name="${3:-}" mime="${4:-}" dir="" tmp_cur="" tmp_new="" tmp_b64=""
   [ -n "$manifest" ] && [ -n "$part_b64" ] || return 1
-  local tmp=""
-  
-  tmp="$(mktemp "$(dirname "$manifest")/manifest.edit.XXXXXX")"
-  if [ -f "${manifest}.b64" ]; then
-    base64 "${B64_DECODE_OPT:--d}" < "${manifest}.b64" > "$tmp" 2>/dev/null || printf "%s" "{\"parts\":[]}" > "$tmp"
-  elif [ -f "$manifest" ]; then
-    cp -f "$manifest" "$tmp"
-  else
-    printf "%s" "{\"parts\":[]}" > "$tmp"
+  if [ -L "$manifest" ] || [ -d "$manifest" ] || [ -L "${manifest}.b64" ] || [ -d "${manifest}.b64" ]; then
+    return 1
   fi
-  
-  # Standard single quotes prevent premature shell expansion of jq variables
-  jq --arg name "$name" --arg path "$part_b64" --arg enc "b64" --arg type "$mime" \
-     '.parts += [{name:$name, path:$path, encoding:$enc, type:$type}]' "$tmp" > "${tmp}.new"
-  mv -f "${tmp}.new" "$tmp"
-  
-  if [ -n "${B64_WRAP_OPT:-}" ]; then
-    base64 "$B64_WRAP_OPT" "$tmp" > "${manifest}.b64"
-  else
-    base64 "$tmp" | tr -d "\012" > "${manifest}.b64"
+  if [ -L "$part_b64" ] || [ ! -f "$part_b64" ]; then
+    return 1
   fi
-  cp -f "$tmp" "$manifest"
-  chmod 600 "$manifest" 2>/dev/null || true
-  rm -f "$tmp" 2>/dev/null || true
+  dir="$(dirname -- "$manifest")"
+  safe_mkdir "$dir" 700 || return 1
+  (
+    umask 077
+    tmp_cur="$(mktemp "${dir%/}/.manifest.cur.XXXXXX" 2>/dev/null || true)"
+    tmp_new="$(mktemp "${dir%/}/.manifest.new.XXXXXX" 2>/dev/null || true)"
+    tmp_b64="$(mktemp "${dir%/}/.manifest.b64.XXXXXX" 2>/dev/null || true)"
+    [ -n "$tmp_cur" ] && [ -n "$tmp_new" ] && [ -n "$tmp_b64" ] || { rm -f -- "${tmp_cur:-}" "${tmp_new:-}" "${tmp_b64:-}" 2>/dev/null || true; exit 1; }
+    trap 'rm -f -- "${tmp_cur:-}" "${tmp_new:-}" "${tmp_b64:-}" 2>/dev/null || true' EXIT
+
+    if [ -e "${manifest}.b64" ]; then
+      [ -f "${manifest}.b64" ] && [ -r "${manifest}.b64" ] || exit 1
+      if ! b64decode < "${manifest}.b64" > "$tmp_cur" 2>/dev/null; then
+        exit 1
+      fi
+      if [ ! -s "$tmp_cur" ] || ! _run_clean_env jq -e 'type == "object" and (.parts | type == "array")' "$tmp_cur" >/dev/null 2>&1; then
+        exit 1
+      fi
+    elif [ -e "$manifest" ]; then
+      [ -f "$manifest" ] && [ -r "$manifest" ] || exit 1
+      cat -- "$manifest" > "$tmp_cur" 2>/dev/null || exit 1
+      if [ ! -s "$tmp_cur" ] || ! _run_clean_env jq -e 'type == "object" and (.parts | type == "array")' "$tmp_cur" >/dev/null 2>&1; then
+        exit 1
+      fi
+    else
+      printf '%s' '{"parts":[]}' > "$tmp_cur" || exit 1
+    fi
+
+    if ! _run_clean_env jq -c --arg name "$name" --arg path "$part_b64" --arg enc "b64" --arg type "$mime" \
+         '.parts += [{name:$name, path:$path, encoding:$enc, type:$type}]' "$tmp_cur" > "$tmp_new" 2>/dev/null; then
+      exit 1
+    fi
+    if [ ! -s "$tmp_new" ] || ! _run_clean_env jq -e 'type == "object" and (.parts | type == "array")' "$tmp_new" >/dev/null 2>&1; then
+      exit 1
+    fi
+    if ! b64encode < "$tmp_new" > "$tmp_b64" || [ ! -s "$tmp_b64" ]; then
+      exit 1
+    fi
+    chmod 600 "$tmp_new" "$tmp_b64" 2>/dev/null || true
+    if ! mv -f -- "$tmp_b64" "${manifest}.b64" 2>/dev/null; then
+      exit 1
+    fi
+    tmp_b64=""
+    if ! mv -f -- "$tmp_new" "$manifest" 2>/dev/null; then
+      exit 1
+    fi
+    tmp_new=""
+    chmod 600 "$manifest" "${manifest}.b64" 2>/dev/null || true
+    exit 0
+  )
 }
 
 # ------------------------------------
@@ -4301,7 +4456,6 @@ check_local_rate_limit() {
 fi
 
 make_tmpdir() {
-  umask 077
   local tmpd="" lockfile="" rc=""
   lockfile="$TMP_LOCK"
 
@@ -4380,9 +4534,8 @@ _tmpf() {
     esac
   fi
 
-  umask 077
   if [ "$mode" = "file" ]; then
-    tmp="$(mktemp "$base/${prefix}.XXXXXX" 2>/dev/null || true)"
+    tmp="$( ( umask 077; mktemp "$base/${prefix}.XXXXXX" ) 2>/dev/null || true)"
     if [ -z "$tmp" ]; then
       log_error "TMP" "_tmpf: mktemp failed for file in $base"
       return "$BASH4LLM_ERR_TMP"
@@ -4391,7 +4544,7 @@ _tmpf() {
     printf '%s' "$tmp"
     return 0
   elif [ "$mode" = "dir" ]; then
-    tmp="$(mktemp -d "$base/${prefix}.XXXXXX" 2>/dev/null || true)"
+    tmp="$( ( umask 077; mktemp -d "$base/${prefix}.XXXXXX" ) 2>/dev/null || true)"
     if [ -z "$tmp" ]; then
       log_error "TMP" "_tmpf: mktemp failed for dir in $base"
       return "$BASH4LLM_ERR_TMP"
@@ -4646,6 +4799,9 @@ acquire_thread_lock() {
   fi
 
   if [ "$use_flock" -eq 1 ]; then
+    if [ ! -e "$lockfile" ] && [ ! -L "$lockfile" ]; then
+      ( umask 077; : >> "$lockfile" ) 2>/dev/null || true
+    fi
     exec 8>"$lockfile" 2>/dev/null || { log_error "THREAD" "Cannot open thread lockfile: $lockfile"; return 15; }
     if ! flock -x -n 8 2>/dev/null; then
       log_error "THREAD" "Thread '$tid' is already active in another instance of Bash4LLM."
@@ -4653,17 +4809,18 @@ acquire_thread_lock() {
       return 15
     fi
   else
-    local lockdir="${thread_file}.concurrency.lockdir"
+    local lockdir="${thread_file}.concurrency.lockdir" my_pid="${BASHPID:-$$}"
     if [ -L "$lockdir" ]; then
       log_error "SEC" "thread lockdir is a symlink: $lockdir"
       return 15
     fi
     _lockdir_try_recover_stale "$lockdir" 15 || { log_error "SEC" "unsafe thread lockdir: $lockdir"; return 15; }
-    if mkdir "$lockdir" 2>/dev/null; then
-      {
-        printf '%s\012' "${BASHPID:-$$}" > "$lockdir/owner.pid"
+    if ( umask 077; mkdir "$lockdir" ) 2>/dev/null; then
+      (
+        umask 077
+        printf '%s\012' "$my_pid" > "$lockdir/owner.pid"
         printf '%s\012' "$(date +%s 2>/dev/null || echo 0)" > "$lockdir/owner.ts"
-      } 2>/dev/null || true
+      ) 2>/dev/null || true
       _B4L_HELD_THREAD_LOCKDIR="$lockdir"
       return 0
     else
@@ -4832,7 +4989,7 @@ _thread_append_line_locked() {
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
   if [ ! -f "$tfile" ]; then
-    : > "$tfile" 2>/dev/null && chmod 600 "$tfile" 2>/dev/null || return "${BASH4LLM_ERR_TMP:-15}"
+    ( umask 077; : > "$tfile" ) 2>/dev/null && chmod 600 "$tfile" 2>/dev/null || return "${BASH4LLM_ERR_TMP:-15}"
   fi
   if [ -n "$mid" ] && grep -F -q -- "\"id\":\"${mid}\"" "$tfile" 2>/dev/null; then
     return 0
@@ -4891,9 +5048,12 @@ thread_append() {
 
   if [ -n "${message_id:-}" ]; then
     marker_dir="${RUN_TMPDIR:-$BASH4LLM_TMPDIR}/thread-msg-${message_id}.lockdir"
-    if mkdir "$marker_dir" 2>/dev/null; then
-      printf '%s\n' "$$" > "${marker_dir}/owner.pid" 2>/dev/null || true
-      printf '%s\n' "$(date +%s)" > "${marker_dir}/owner.ts" 2>/dev/null || true
+    if ( umask 077; mkdir "$marker_dir" ) 2>/dev/null; then
+      (
+        umask 077
+        printf '%s\n' "$$" > "${marker_dir}/owner.pid"
+        printf '%s\n' "$(date +%s)" > "${marker_dir}/owner.ts"
+      ) 2>/dev/null || true
       chmod 700 "$marker_dir" 2>/dev/null || true
       created_marker=1
     else
@@ -4904,9 +5064,12 @@ thread_append() {
     fi
   else
     marker_dir="${RUN_TMPDIR:-$BASH4LLM_TMPDIR}/run-$$-${RANDOM}.lockdir"
-    mkdir -p "$marker_dir" 2>/dev/null || true
-    printf '%s\n' "$$" > "${marker_dir}/owner.pid" 2>/dev/null || true
-    printf '%s\n' "$(date +%s)" > "${marker_dir}/owner.ts" 2>/dev/null || true
+    (
+      umask 077
+      mkdir -p "$marker_dir"
+      printf '%s\n' "$$" > "${marker_dir}/owner.pid"
+      printf '%s\n' "$(date +%s)" > "${marker_dir}/owner.ts"
+    ) 2>/dev/null || true
     chmod 700 "$marker_dir" 2>/dev/null || true
     created_marker=1
   fi
@@ -4932,7 +5095,7 @@ thread_append() {
 
   if [ "$write_success" -eq 1 ]; then
     chmod 600 "$thread_file" 2>/dev/null || true
-    touch "${marker_dir}/done" 2>/dev/null || true
+    ( umask 077; touch "${marker_dir}/done" ) 2>/dev/null || true
     if ensure_run_tmpdir >/dev/null 2>&1; then
       lock_exec "$HISTORY_LOCK" 10 -- _thread_meta_and_index_locked "$tid" "$thread_file" "true" "" \
         || log_warn "UI_STATE" "failed to update thread meta/index for $tid"
@@ -4951,7 +5114,7 @@ thread_append() {
 # Thread cache helpers (Strict-safe under set -u)
 # ======================================
 THREAD_CACHE_DIR="${BASH4LLM_CONFIG_DIR%/}/thread_cache"
-if [ "${BASH4LLM_SOURCE_ONLY:-0}" -ne 1 ] && ! is_truthy "${DRY_RUN:-0}"; then
+if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${BASH4LLM_SOURCE_ONLY:-0}" -ne 1 ] && ! is_truthy "${DRY_RUN:-0}"; then
   safe_mkdir "$THREAD_CACHE_DIR" 700
 fi
 
@@ -5074,10 +5237,12 @@ THRESHOLD="${THRESHOLD:-1000}"
 
 MAX_RETRIES="${MAX_RETRIES:-1}"
 
-if type ensure_config_dir >/dev/null 2>&1; then
-  ensure_config_dir >/dev/null 2>&1 || true
-else
-  safe_mkdir "${BASH4LLM_CONFIG_DIR}" 700
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  if type ensure_config_dir >/dev/null 2>&1; then
+    ensure_config_dir >/dev/null 2>&1 || true
+  else
+    safe_mkdir "${BASH4LLM_CONFIG_DIR}" 700
+  fi
 fi
 
 CURL_BASE_OPTS=( -q --silent --show-error --no-buffer --max-time 120 --max-redirs 0 --proto '=https' --proto-redir '=https' )
@@ -5444,6 +5609,11 @@ call_api_groq() {
       rm -f "$payload_dec" 2>/dev/null || true
       return "$BASH4LLM_ERR_TMP"
     fi
+    if [ ! -s "$payload_dec" ] || ! _run_clean_env jq -e 'type == "object"' "$payload_dec" >/dev/null 2>&1; then
+      log_error "B64DECODE" "Decoded staging payload is empty or invalid JSON object"
+      rm -f "$payload_dec" 2>/dev/null || true
+      return "$BASH4LLM_ERR_PARSE"
+    fi
   fi
 
   tmp_resp="$(_tmpf file "$RUN_TMPDIR" resp.tmp 2>/dev/null)" || { [ "$payload_dec" != "$PAYLOAD" ] && rm -f "$payload_dec" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
@@ -5494,6 +5664,11 @@ call_api_groq() {
 call_api_streaming_groq() {
   local tmp_payload="" provider_url="" resp_raw="" resp_lines="" resp_valid="" resp_chunks="" resp_tmp="" rc=0 now_ts="" decoded_payload="" finish_reason="" req_id="" edgecase=0 send_payload="" http_code="" resp_json_tmp="" api_json=""
   local curl_err_log="" _line="" api_key="" custom_key_var=""
+
+  if { is_truthy "${VALIDATE_SML:-0}" || [ -n "${VALIDATE_REGEX:-}" ]; } && ! _has_head_c_bin; then
+    log_error "TMP" "Mode B streaming validation (--stream with --validate-sml/--validate-regex) requires a 'head -c' compatible binary (head or ghead; on OpenBSD install coreutils)."
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
 
   if ! enforce_network_policy >/dev/null 2>&1; then
     if is_truthy "${DRY_RUN:-0}" || is_truthy "${BASH4LLM_SKIP_NETWORK:-0}"; then
@@ -5561,6 +5736,11 @@ call_api_streaming_groq() {
       rm -f "$decoded_payload" "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
       return "$BASH4LLM_ERR_TMP"
     fi
+    if [ ! -s "$decoded_payload" ] || ! _run_clean_env jq -e 'type == "object"' "$decoded_payload" >/dev/null 2>&1; then
+      log_error "B64DECODE" "Decoded streaming payload is empty or invalid JSON object"
+      rm -f "$decoded_payload" "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
+      return "$BASH4LLM_ERR_PARSE"
+    fi
     send_payload="$decoded_payload"
   else
     send_payload="$tmp_payload"
@@ -5595,7 +5775,7 @@ call_api_streaming_groq() {
       substr($0, 1, 2) == "C " { print substr($0, 3); fflush() }
     ' | \
     if is_truthy "${SANITIZE_OUTPUT:-0}"; then _sanitize_ecma48_utf8 --sse-b64lines; else _b64lines_decode; fi | \
-    head -c "$((mode_b_limit + 1))" > "$stream_buf"
+    "$BASH4LLM_HEAD_C_BIN" -c "$((mode_b_limit + 1))" > "$stream_buf"
     pipe_rc=("${PIPESTATUS[@]}")
     rc="${pipe_rc[0]:-0}"
     rc_jq="${pipe_rc[1]:-0}"
@@ -5621,7 +5801,7 @@ call_api_streaming_groq() {
       rm -f "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
       return "$BASH4LLM_ERR_CURL_FAILED"
     fi
-    http_code="$(awk 'BEGIN{cr=sprintf("%c",13)} {sub(cr "$",""); if ($1 ~ /^HTTP\/[0-9.]+$/ && $2 ~ /^[0-9]{3}$/) code=$2} END{print code}' "$hdr_dump" 2>/dev/null || true)"
+    http_code="$(LC_ALL=C _run_clean_env awk 'BEGIN{cr=sprintf("%c",13)} {sub(cr "$",""); if ($1 ~ /^HTTP\/[0-9.]+$/ && $2 ~ /^[0-9][0-9][0-9]$/) code=$2} END{print code}' "$hdr_dump" 2>/dev/null || true)"
     rm -f "$hdr_dump" 2>/dev/null || true
     if [[ "$http_code" =~ ^[0-9]{3}$ ]]; then http_num="$http_code"; else http_num=0; fi
     if [ "$http_num" -lt 200 ] || [ "$http_num" -ge 300 ] || [ -s "$err_flag" ]; then
@@ -5717,7 +5897,7 @@ call_api_streaming_groq() {
     return "$BASH4LLM_ERR_CURL_FAILED"
   fi
 
-  http_code="$(awk 'BEGIN{cr=sprintf("%c",13)} {sub(cr "$",""); if ($1 ~ /^HTTP\/[0-9.]+$/ && $2 ~ /^[0-9]{3}$/) code=$2} END{print code}' "$hdr_dump" 2>/dev/null || true)"
+  http_code="$(LC_ALL=C _run_clean_env awk 'BEGIN{cr=sprintf("%c",13)} {sub(cr "$",""); if ($1 ~ /^HTTP\/[0-9.]+$/ && $2 ~ /^[0-9][0-9][0-9]$/) code=$2} END{print code}' "$hdr_dump" 2>/dev/null || true)"
   rm -f "$hdr_dump" 2>/dev/null || true
   if [[ "$http_code" =~ ^[0-9]{3}$ ]]; then http_num="$http_code"; else http_num=0; fi
   if [ "$http_num" -lt 200 ] || [ "$http_num" -ge 300 ]; then
@@ -5735,7 +5915,7 @@ call_api_streaming_groq() {
   fi
 
   if [ -s "$resp_raw" ]; then
-    awk 'BEGIN{cr=sprintf("%c",13)} {sub(cr "$",""); if ($0 ~ /^data:/) {sub(/^data:[[:space:]]*/, ""); print}}' "$resp_raw" > "$resp_lines" 2>/dev/null || true
+    LC_ALL=C _run_clean_env awk 'BEGIN{cr=sprintf("%c",13)} {sub(cr "$",""); if ($0 ~ /^data:/) {sub(/^data:[[:space:]]*/, ""); print}}' "$resp_raw" > "$resp_lines" 2>/dev/null || true
   fi
 
   : > "$resp_valid" 2>/dev/null || true
@@ -5816,6 +5996,42 @@ call_api_streaming_groq() {
   return 0
 }
 
+_locked_refresh_models_from_b64() {
+  local b64_src="${1:-}" dest="${2:-}" dest_dir="" tmp_dec=""
+  [ -n "$b64_src" ] && [ -n "$dest" ] || return 1
+  if [ -L "$b64_src" ] || [ ! -f "$b64_src" ] || [ ! -r "$b64_src" ]; then
+    return 1
+  fi
+  if [ -L "$dest" ] || [ -d "$dest" ]; then
+    return 1
+  fi
+  dest_dir="$(dirname -- "$dest")"
+  safe_mkdir "$dest_dir" 700 || return 1
+  tmp_dec="$( ( umask 077; mktemp "${dest_dir%/}/.models-dec.XXXXXX" ) 2>/dev/null || true )"
+  [ -n "$tmp_dec" ] || return 1
+  trap 'rm -f -- "${tmp_dec:-}" 2>/dev/null || true' EXIT
+
+  if ! b64decode < "$b64_src" > "$tmp_dec" 2>/dev/null; then
+    rm -f -- "$tmp_dec" 2>/dev/null || true
+    tmp_dec=""
+    return 1
+  fi
+  if [ ! -s "$tmp_dec" ] || ! grep -q '[^[:space:]]' "$tmp_dec" 2>/dev/null; then
+    rm -f -- "$tmp_dec" 2>/dev/null || true
+    tmp_dec=""
+    return 1
+  fi
+  chmod 600 "$tmp_dec" 2>/dev/null || true
+  if ! mv -f -- "$tmp_dec" "$dest" 2>/dev/null; then
+    rm -f -- "$tmp_dec" 2>/dev/null || true
+    tmp_dec=""
+    return 1
+  fi
+  tmp_dec=""
+  chmod 600 "$dest" 2>/dev/null || true
+  return 0
+}
+
 refresh_models_groq() {
   if ! enforce_network_policy >/dev/null 2>&1; then
     if is_truthy "${DRY_RUN:-0}" || is_truthy "${BASH4LLM_SKIP_NETWORK:-0}"; then
@@ -5840,7 +6056,7 @@ refresh_models_groq() {
   local workdir="" tmpd="" out="" errf="" api_url="" tmp_parsed="" tmp_trim="" tmpout="" rc=0 origin="" lockfile=""
   workdir="${RUN_TMPDIR:-}"
   [ -n "$workdir" ] || return "$BASH4LLM_ERR_TMP"
-  tmpd="$(mktemp -d "$workdir/groq-models.XXXXXX")" || return "$BASH4LLM_ERR_TMP"
+  tmpd="$( ( umask 077; mktemp -d "$workdir/groq-models.XXXXXX" ) )" || return "$BASH4LLM_ERR_TMP"
   out="$tmpd/models.json"
   errf="$tmpd/curl.err"
 
@@ -5953,8 +6169,8 @@ refresh_models_groq() {
   fi
 
   lockfile="$MODELS_LOCK"
-  lock_exec "$lockfile" 10 -- base64 "${B64_DECODE_OPT}" < "${MODELS_FILE}.b64" > "$MODELS_FILE" \
-    || { log_error "MODELREFRESH" "failed to write models file under lock"; rm -rf "$tmpd"; return "$BASH4LLM_ERR_TMP"; }
+  lock_exec "$lockfile" 10 -- _locked_refresh_models_from_b64 "${MODELS_FILE}.b64" "$MODELS_FILE" \
+    || { log_error "MODELREFRESH" "failed to write models file under lock"; rm -f "$tmpout" 2>/dev/null || true; rm -rf "$tmpd"; return "$BASH4LLM_ERR_TMP"; }
 
   chmod 600 "$MODELS_FILE" 2>/dev/null || true
 
@@ -6234,9 +6450,14 @@ _lock_security_guards() {
               _enforce_wsl_tier1_dir \
               _should_ignore_sec_for_path \
               _resolve_openssl_bin \
+              _probe_head_c_candidate \
+              _init_head_subsystem \
+              _has_head_c_bin \
+              _b4l_is_tmpdir_readonly \
+              _is_valid_b64_rfc4648 \
               _get_file_signature_tuple \
               _get_file_signature 2>/dev/null || true
-  readonly BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT 2>/dev/null || true
+  readonly BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT BASH4LLM_HEAD_C_BIN 2>/dev/null || true
 }
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   _lock_security_guards
@@ -6407,6 +6628,10 @@ build_payload_from_vars() {
   local fn="buildpayload_${PROVIDER}"
   local rc=""
   if is_truthy "${DRY_RUN:-0}"; then
+    if _b4l_is_tmpdir_readonly; then
+      log_error "TMP" "readonly TMPDIR is not supported in dry-run sandbox (build_payload_from_vars)"
+      return "${BASH4LLM_ERR_TMP:-15}"
+    fi
     local _dr_root="" _dr_meta="" _dr_bmf="" _sub_rc=0
     _dr_root="$(_tmpf dir "$RUN_TMPDIR" dr_bp 2>/dev/null)" || return "${BASH4LLM_ERR_TMP:-15}"
     _dr_meta="$(_tmpf file "$RUN_TMPDIR" dr_bp_meta 2>/dev/null)" || { rm -rf -- "$_dr_root" 2>/dev/null || true; return "${BASH4LLM_ERR_TMP:-15}"; }
@@ -6458,6 +6683,7 @@ build_payload_from_vars() {
       HISTORY_LOCK="$_dr_root/history/history.lock"
       TMP_LOCK="$_dr_root/var/run/locks/tmp.lock"
       RUN_TMPDIR="$_dr_root/tmp/run"
+      unset TMPDIR
       TMPDIR="$_dr_root/tmp"
       export TMPDIR BASH4LLM_EXTRAS_DIR PROVIDERS_DIR BASH4LLM_LOCAL_EXTRAS_DIR LOCAL_PROVIDERS_DIR BASH4LLM_RUN_DIR BASH4LLM_LOCKS_DIR BASH4LLM_RATES_DIR RUN_TMPDIR
       if [ -n "${MODELS_FILE:-}" ]; then
@@ -6579,6 +6805,11 @@ call_api_once() {
 }
 
 call_api_streaming() {
+  if { is_truthy "${VALIDATE_SML:-0}" || [ -n "${VALIDATE_REGEX:-}" ]; } && ! _has_head_c_bin; then
+    log_error "TMP" "Mode B streaming validation (--stream with --validate-sml/--validate-regex) requires a 'head -c' compatible binary (head or ghead; on OpenBSD install coreutils)."
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+
   acquire_thread_lock || return $?
 
   # HARDENING CHECK: Enforce local rate limit policy on streaming execution
@@ -6847,7 +7078,19 @@ BEGIN {
   if [ "$mode" = "--b64lines" ]; then
     LC_ALL=C _run_clean_env awk "${_san_ansi}${_san_utf8}"
   else
-    _run_clean_env base64 | LC_ALL=C _run_clean_env awk "${_san_ansi}${_san_utf8}"
+    local _s0=1 _s1=1
+    local -a _ps=()
+    if _run_clean_env base64 | LC_ALL=C _run_clean_env awk "${_san_ansi}${_san_utf8}"; then
+      _ps=("${PIPESTATUS[@]}")
+    else
+      _ps=("${PIPESTATUS[@]}")
+    fi
+    [ "${#_ps[@]}" -eq 2 ] || return 1
+    _s0="${_ps[0]:-1}"
+    _s1="${_ps[1]:-1}"
+    [ "$_s0" -eq 0 ] || return "$_s0"
+    [ "$_s1" -eq 0 ] || return "$_s1"
+    return 0
   fi
 }
 
@@ -7272,18 +7515,27 @@ perform_request_once() {
       # Invoke the secure generic post-execution hook on transaction success
       local post_status=0
       execute_isolated_hook "post" "hook" "SUCCESS" "$rc" "${http_code_fallback:-200}" || post_status=$?
-      if [ "$post_status" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+      if [ "$post_status" -eq "${BASH4LLM_ERR_SEC:-17}" ] || [ "$post_status" -eq "${BASH4LLM_ERR_PARSE:-13}" ]; then
         release_thread_lock
-        return "${BASH4LLM_ERR_SEC:-17}"
+        return "$post_status"
       fi
 
       # Override payload if transformed payload base64 string was emitted by post hook
       if [ "$post_status" -eq 0 ] && [ -n "${TRANSFORMED_PAYLOAD:-}" ]; then
-        local decoded_transformed=""
-        decoded_transformed="$(printf '%s' "$TRANSFORMED_PAYLOAD" | b64decode 2>/dev/null || true)"
-        if [ -n "$decoded_transformed" ]; then
-          text="$decoded_transformed"
+        local decoded_transformed="" _tp_rc=0
+        if ! _is_valid_b64_rfc4648 "$TRANSFORMED_PAYLOAD"; then
+          log_error "B64DECODE" "Invalid RFC 4648 TRANSFORMED_PAYLOAD"
+          release_thread_lock
+          return "${BASH4LLM_ERR_PARSE:-13}"
         fi
+        decoded_transformed="$(printf '%s' "$TRANSFORMED_PAYLOAD" | b64decode 2>/dev/null && printf 'X')" || _tp_rc=$?
+        decoded_transformed="${decoded_transformed%X}"
+        if [ "$_tp_rc" -ne 0 ] || [ -z "$decoded_transformed" ]; then
+          log_error "B64DECODE" "Failed to decode TRANSFORMED_PAYLOAD"
+          release_thread_lock
+          return "${BASH4LLM_ERR_PARSE:-13}"
+        fi
+        text="$decoded_transformed"
       fi
 
       local fin_rc=0
@@ -7313,17 +7565,28 @@ perform_request_once() {
         # Invoke the secure generic post-execution hook on non-retryable API failure
         local post_status=0
         execute_isolated_hook "post" "hook" "ERROR" "$rc" "${http_code_fallback:-0}" || post_status=$?
-        if [ "$post_status" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+        if [ "$post_status" -eq "${BASH4LLM_ERR_SEC:-17}" ] || [ "$post_status" -eq "${BASH4LLM_ERR_PARSE:-13}" ]; then
           release_thread_lock
-          return "${BASH4LLM_ERR_SEC:-17}"
+          return "$post_status"
         fi
         if [ "$post_status" -eq 0 ] && [ -n "${FALLBACK_PAYLOAD:-}" ]; then
-          local decoded_fallback fin_rc=0
-          decoded_fallback="$(printf '%s' "$FALLBACK_PAYLOAD" | b64decode 2>/dev/null)"
-          finalize_and_output "$OUTPUT_MODE" "$decoded_fallback" || fin_rc=$?
-          if [ "$fin_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+          local decoded_fallback="" _fb_rc=0 fin_rc=0
+          if ! _is_valid_b64_rfc4648 "$FALLBACK_PAYLOAD"; then
+            log_error "B64DECODE" "Invalid RFC 4648 FALLBACK_PAYLOAD"
             release_thread_lock
-            return "${BASH4LLM_ERR_SEC:-17}"
+            return "${BASH4LLM_ERR_PARSE:-13}"
+          fi
+          decoded_fallback="$(printf '%s' "$FALLBACK_PAYLOAD" | b64decode 2>/dev/null && printf 'X')" || _fb_rc=$?
+          decoded_fallback="${decoded_fallback%X}"
+          if [ "$_fb_rc" -ne 0 ] || [ -z "$decoded_fallback" ]; then
+            log_error "B64DECODE" "Failed to decode FALLBACK_PAYLOAD"
+            release_thread_lock
+            return "${BASH4LLM_ERR_PARSE:-13}"
+          fi
+          finalize_and_output "$OUTPUT_MODE" "$decoded_fallback" || fin_rc=$?
+          if [ "$fin_rc" -ne 0 ]; then
+            release_thread_lock
+            return "$fin_rc"
           fi
           release_thread_lock
           return 0
@@ -7349,17 +7612,28 @@ perform_request_once() {
   # Invoke the secure generic post-execution hook if all transaction attempts failed
   local post_status=0
   execute_isolated_hook "post" "hook" "ERROR" "$rc" "${http_code_fallback:-0}" || post_status=$?
-  if [ "$post_status" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+  if [ "$post_status" -eq "${BASH4LLM_ERR_SEC:-17}" ] || [ "$post_status" -eq "${BASH4LLM_ERR_PARSE:-13}" ]; then
     release_thread_lock
-    return "${BASH4LLM_ERR_SEC:-17}"
+    return "$post_status"
   fi
   if [ "$post_status" -eq 0 ] && [ -n "${FALLBACK_PAYLOAD:-}" ]; then
-    local decoded_fallback fin_rc=0
-    decoded_fallback="$(printf '%s' "$FALLBACK_PAYLOAD" | b64decode 2>/dev/null)"
-    finalize_and_output "$OUTPUT_MODE" "$decoded_fallback" || fin_rc=$?
-    if [ "$fin_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+    local decoded_fallback="" _fb_rc=0 fin_rc=0
+    if ! _is_valid_b64_rfc4648 "$FALLBACK_PAYLOAD"; then
+      log_error "B64DECODE" "Invalid RFC 4648 FALLBACK_PAYLOAD"
       release_thread_lock
-      return "${BASH4LLM_ERR_SEC:-17}"
+      return "${BASH4LLM_ERR_PARSE:-13}"
+    fi
+    decoded_fallback="$(printf '%s' "$FALLBACK_PAYLOAD" | b64decode 2>/dev/null && printf 'X')" || _fb_rc=$?
+    decoded_fallback="${decoded_fallback%X}"
+    if [ "$_fb_rc" -ne 0 ] || [ -z "$decoded_fallback" ]; then
+      log_error "B64DECODE" "Failed to decode FALLBACK_PAYLOAD"
+      release_thread_lock
+      return "${BASH4LLM_ERR_PARSE:-13}"
+    fi
+    finalize_and_output "$OUTPUT_MODE" "$decoded_fallback" || fin_rc=$?
+    if [ "$fin_rc" -ne 0 ]; then
+      release_thread_lock
+      return "$fin_rc"
     fi
     release_thread_lock
     return 0
@@ -7643,8 +7917,10 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
                  _enforce_wsl_tier1_dir _should_ignore_sec_for_path \
                  _resolve_openssl_bin \
                  _get_file_signature_tuple \
+                 _probe_head_c_candidate _init_head_subsystem _has_head_c_bin _b4l_is_tmpdir_readonly \
+                 _is_valid_b64_rfc4648 _locked_refresh_models_from_b64 \
                  diagnose_tls_connection emit_json_diagnostics _cleanup_sourced_env 2>/dev/null || true
-    unset BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT _B4L_PATH_ERR_REASON 2>/dev/null || true
+    unset BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT BASH4LLM_HEAD_C_BIN _B4L_PATH_ERR_REASON 2>/dev/null || true
   }
 
   if [ "${BASH4LLM_OPENSSL_ACTIVE:-0}" -eq 1 ] && vault_exists && [ -t 0 ]; then
@@ -8141,6 +8417,31 @@ if is_truthy "${DRY_RUN:-0}"; then
   fi
 fi
 
+# Enforce D-08 (1A-ondemand / DEC-01): fail fast before Vault, provider persistence, locks,
+# rate-limit, and streaming temp files when Mode B streaming is requested without head/ghead -c.
+if is_truthy "${STREAM_MODE:-0}" && { is_truthy "${VALIDATE_SML:-0}" || [ -n "${VALIDATE_REGEX:-}" ]; } && ! _has_head_c_bin; then
+  if [ "${VAULT_CLI:-0}" -ne 1 ] && \
+     [ "${LIST_PROVIDERS_RAW:-0}" -ne 1 ] && \
+     [ "${LIST_MODELS_RAW:-0}" -ne 1 ] && \
+     [ "${DELETE_THREAD:-0}" -ne 1 ] && \
+     [ "${RENAME_THREAD:-0}" -ne 1 ] && \
+     [ "${LIST_PROVIDERS:-0}" -ne 1 ] && \
+     [ "${LIST_MODELS:-0}" -ne 1 ] && \
+     [ -z "${SET_DEFAULT_MODEL:-}" ] && \
+     ! is_truthy "${RUN_SUITE:-0}" && \
+     ! is_truthy "${INSTALL_EXTRAS:-0}" && \
+     [ "${INIT_THREAD:-0}" -ne 1 ] && \
+     [ "${PROVIDER_INTERACTIVE:-0}" -ne 1 ] && \
+     [ "${PROVIDER_CLI:-}" != "list" ] && \
+     [ "${SHOW_CONFIG:-0}" -ne 1 ] && \
+     [ "${DIAGNOSTICS:-0}" -ne 1 ] && \
+     [ "${REFRESH_MODELS:-0}" -ne 1 ] && \
+     [ "${BOOTSTRAP_ONLY:-0}" -ne 1 ]; then
+    log_error "TMP" "Mode B streaming validation (--stream with --validate-sml/--validate-regex) requires a 'head -c' compatible binary (head or ghead; on OpenBSD install coreutils)."
+    exit "${BASH4LLM_ERR_TMP:-15}"
+  fi
+fi
+
 if [ "${VAULT_CLI:-0}" -eq 1 ]; then
   if [ "${BASH4LLM_OPENSSL_ACTIVE:-0}" -eq 1 ]; then
     if [ "${_BASH4LLM_VAULT_PBKDF2:-0}" -ne 1 ]; then
@@ -8585,7 +8886,7 @@ if [ "${INIT_THREAD:-0}" -eq 1 ]; then
   safe_mkdir "$BASH4LLM_HISTORY_DIR/threads" 700
   thread_file="${BASH4LLM_HISTORY_DIR}/threads/${THREAD_ID}.ndjson"
   if [ ! -f "$thread_file" ]; then
-    : > "$thread_file"
+    ( umask 077; : > "$thread_file" )
     chmod 600 "$thread_file"
   fi
 
@@ -9299,7 +9600,7 @@ if [ -n "$BATCH_FILE" ]; then
       fi
 
       if [ ! -f "${BUILD_MESSAGES_FILE:-}" ] || [ "$(_run_clean_env jq -r '.messages | length' "$BUILD_MESSAGES_FILE" 2>/dev/null || echo 0)" -eq 0 ]; then
-        _run_clean_env jq -n --arg role "user" --arg content "${CONTENT:-}" '{messages:[{role:$role,content:$content}] }' > "${BUILD_MESSAGES_FILE}"
+        ( umask 077; _run_clean_env jq -n --arg role "user" --arg content "${CONTENT:-}" '{messages:[{role:$role,content:$content}] }' > "${BUILD_MESSAGES_FILE}" )
       fi
     fi
 
