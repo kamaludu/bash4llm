@@ -1157,10 +1157,10 @@ jobs:
       - name: Install Cygwin toolchain
         uses: cygwin/cygwin-install-action@5a1b0cd107181fa6bb6bf3f90d500f4fb3132f18
         with:
-          install-dir: C:\cygwin64
-          work-vol: C:
+          install-dir: 'C:\cygwin64'
+          work-vol: 'C:'
           add-to-path: false
-          packages: bash,coreutils,findutils,gawk,sed,grep,curl,jq,util-linux,openssl,python3,ca-certificates
+          packages: bash,coreutils,findutils,gawk,sed,grep,grep,curl,jq,util-linux,openssl,python3,ca-certificates
 
       - name: Run native Cygwin diagnostics
         shell: C:\cygwin64\bin\env.exe CYGWIN_NOWINPATH=1 CHERE_INVOKING=1 /usr/bin/bash {0}
