@@ -480,7 +480,7 @@ jobs:
                               else "FAIL"
                           ),
                           "exit_code": decoded.returncode,
-                          "stderr": decoded.stderr[-1000:]
+                          "stderr": decoded.stderr[-1000:].decode("utf-8", errors="replace")
                       }
 
               report["checks"]["base64"] = {
