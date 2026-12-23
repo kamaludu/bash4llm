@@ -488,6 +488,7 @@ jobs:
         run: |
           REPORT_DIR="$RUNNER_TEMP/bash4llm-diagnostic"
           mkdir -p "$REPORT_DIR"
+          export REPORT_DIR
           python3 - <<'PY'
           import json, os
           from pathlib import Path
