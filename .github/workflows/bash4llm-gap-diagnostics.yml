@@ -1163,7 +1163,7 @@ jobs:
           packages: bash,coreutils,findutils,gawk,sed,grep,grep,curl,jq,util-linux,openssl,python3,ca-certificates
 
       - name: Run native Cygwin diagnostics
-        shell: C:\cygwin64\bin\env.exe CYGWIN_NOWINPATH=1 CHERE_INVOKING=1 /usr/bin/bash {0}
+        shell: C:\cygwin64\bin\env.exe CYGWIN_NOWINPATH=1 CHERE_INVOKING=1 /usr/bin/bash -o igncr '{0}'
         env:
           TARGET_SCRIPT: ${{ inputs.script_path }}
           MATRIX_NAME: Windows 2022 - Native Cygwin
@@ -1245,11 +1245,15 @@ jobs:
   #    Tests Tier-1 ext4 ($HOME) vs Tier-2 drvfs/9p rejection (rc=17)
   # =========================================================================
   wsl2_diagnostics:
-    name: Windows 2025 - WSL 2 (Ubuntu 24.04)
-    runs-on: windows-2025
+    name: Windows 2022 - WSL 2 (Ubuntu 24.04)
+    runs-on: windows-2022
     timeout-minutes: 25
 
     steps:
+      - name: Configure git line endings
+        shell: pwsh
+        run: git config --global core.autocrlf input
+
       - name: Checkout diagnostic branch
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -1261,7 +1265,7 @@ jobs:
         uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4
         with:
           distribution: Ubuntu-24.04
-          use-cache: true
+          use-cache: false
 
       - name: Prepare WSL 2 probe script
         shell: pwsh
