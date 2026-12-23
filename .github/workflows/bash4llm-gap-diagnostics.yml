@@ -1041,7 +1041,7 @@ jobs:
 
       - name: Run on OpenBSD VM
         if: matrix.os_type == 'openbsd'
-        uses: vmactions/openbsd-vm@5f7b2c933b8846a138361d6843c52af4bef5d945
+        uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3
         with:
           usesh: true
           copyback: true
@@ -1158,7 +1158,7 @@ jobs:
         uses: cygwin/cygwin-install-action@5a1b0cd107181fa6bb6bf3f90d500f4fb3132f18
         with:
           install-dir: C:\cygwin64
-          work-vol: C:\
+          work-vol: C:
           add-to-path: false
           packages: bash,coreutils,findutils,gawk,sed,grep,curl,jq,util-linux,openssl,python3,ca-certificates
 
@@ -1338,8 +1338,10 @@ jobs:
                   (out / fn).write_text(p.read_text("utf-8", "replace"), encoding="utf-8")
           summary = os.environ.get("GITHUB_STEP_SUMMARY")
           if summary:
+              t1 = kv.get("TIER1_DRY_RC")
+              t2 = kv.get("TIER2_DRY_RC")
               with open(summary, "a", encoding="utf-8") as fh:
-                  fh.write(f"## Windows 2025 - WSL 2\n- Tier-1 ext4 dry-run rc: `{kv.get(\"TIER1_DRY_RC\")}`\n- Tier-2 drvfs rejected rc: `{kv.get(\"TIER2_DRY_RC\")}`\n")
+                  fh.write(f"## Windows 2025 - WSL 2\n- Tier-1 ext4 dry-run rc: `{t1}`\n- Tier-2 drvfs rejected rc: `{t2}`\n")
           '
 
       - name: Upload WSL 2 diagnostic reports
