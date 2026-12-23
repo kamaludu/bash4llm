@@ -1,0 +1,712 @@
+name: Bash4LLM+ Gap Diagnostics v3 (Pre-Patch Targeted)
+
+on:
+  workflow_dispatch:
+    inputs:
+      script_path:
+        description: "Path to the Bash4LLM executable in the selected branch"
+        required: true
+        default: "bin/bash4llm"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bash4llm-gap-diagnostics-v3
+  cancel-in-progress: false
+
+jobs:
+  # =========================================================================
+  # 1. H2 Combined b64decode + H7 Debian 12 mawk 1-line 10 MiB
+  # =========================================================================
+  linux_h2_h7_probes:
+    name: Linux H2/H7 - ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Ubuntu 26.04 x64 (OpenSSL 3.5.5 + uutils fold)
+            runner: ubuntu-26.04
+            kind: host_u26
+            id: ubuntu-2604-h2
+          - name: Debian 12 Bookworm (mawk + GNU fold + OpenSSL)
+            runner: ubuntu-24.04
+            kind: debian12_ctr
+            id: debian-12-h2-h7
+
+    steps:
+      - name: Checkout diagnostic branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Run H2/H7 probes
+        shell: bash
+        env:
+          MATRIX_NAME: ${{ matrix.name }}
+          MATRIX_ID: ${{ matrix.id }}
+          PROBE_KIND: ${{ matrix.kind }}
+        run: |
+          set +e
+          REPORT_DIR="$RUNNER_TEMP/bash4llm-diagnostic"
+          WORK_STAGE="$GITHUB_WORKSPACE/.diag-work"
+          OUT_STAGE="$RUNNER_TEMP/probe-out"
+          mkdir -p "$REPORT_DIR" "$WORK_STAGE" "$OUT_STAGE"
+
+          cat > "$WORK_STAGE/h2_h7.sh" <<'EOF'
+          set +e
+          exec > /out/probe.log 2>&1
+          if [ "$PROBE_KIND" = "debian12_ctr" ]; then
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update -qq >/dev/null 2>&1 && apt-get install -y -qq openssl >/dev/null 2>&1
+            echo "OSSL_INST_RC=$?"
+          fi
+          echo "OPENSSL_VER=$(openssl version 2>&1)"
+          echo "FOLD_VER=$(fold --version 2>&1 | head -n1)"
+
+          WORK_T="/tmp/h2t.$$"
+          mkdir -p "$WORK_T"
+          dd if=/dev/zero bs=1048576 count=10 2>/dev/null | tr '\000' 'A' > "$WORK_T/10m_no_nl.b64"
+          printf "" > "$WORK_T/0b.b64"
+          printf "YQ==" > "$WORK_T/4b_no_nl.b64"
+          printf "YWJj" > "$WORK_T/valid_no_nl.b64"
+          dd if="$WORK_T/10m_no_nl.b64" bs=1200 count=1 2>/dev/null > "$WORK_T/1200_no_nl.b64"
+          awk 'BEGIN{for(i=0;i<20;i++){for(j=0;j<76;j++)printf "A"; printf "\n"}}' > "$WORK_T/wrapped76.b64"
+          printf "YWJj=ZGVm" > "$WORK_T/bad_eq.b64"
+          printf "YWJj@#$!" > "$WORK_T/bad_chr.b64"
+          printf "YWJjZ" > "$WORK_T/bad_len1.b64"
+
+          test_h2() {
+            local mode="$1" label="$2" inf="$3" outf="$WORK_T/out.bin"
+            local -a ps=()
+            case "$mode" in
+              fold_bare)
+                if LC_ALL=C fold -w 64 < "$inf" | openssl enc -base64 -d > "$outf" 2>/dev/null; then ps=("${PIPESTATUS[@]}"); else ps=("${PIPESTATUS[@]}"); fi ;;
+              fold_plus_nl)
+                if ( LC_ALL=C fold -w 64; r=$?; printf '\012'; exit "$r" ) < "$inf" | openssl enc -base64 -d > "$outf" 2>/dev/null; then ps=("${PIPESTATUS[@]}"); else ps=("${PIPESTATUS[@]}"); fi ;;
+              ossl_dash_A)
+                openssl enc -base64 -d -A < "$inf" > "$outf" 2>/dev/null; ps=("$?" "-") ;;
+              bin_base64)
+                base64 -d < "$inf" > "$outf" 2>/dev/null; ps=("$?" "-") ;;
+            esac
+            echo "H2_${mode}_${label}=${ps[0]:-X}:${ps[1]:-X}|bytes=$(wc -c < "$outf" | tr -d ' ')"
+          }
+
+          for m in fold_bare fold_plus_nl ossl_dash_A bin_base64; do
+            for c in 0b 4b_no_nl valid_no_nl 1200_no_nl 10m_no_nl wrapped76 bad_eq bad_chr bad_len1; do
+              test_h2 "$m" "$c" "$WORK_T/${c}.b64"
+            done
+          done
+
+          if [ "$PROBE_KIND" = "debian12_ctr" ]; then
+            echo "MAWK_1LINE_10MIB=$(timeout 15 env LC_ALL=C awk 'BEGIN{c=0}{n=split($0,a,"");c+=n}END{print c}' < "$WORK_T/10m_no_nl.b64" 2>&1);rc=$?"
+          fi
+          rm -rf -- "$WORK_T"
+          EOF
+
+          if [ "$PROBE_KIND" = "debian12_ctr" ]; then
+            docker run --rm -e "PROBE_KIND=$PROBE_KIND" -v "$GITHUB_WORKSPACE:/work:ro" -v "$OUT_STAGE:/out:rw" debian:12 bash /work/.diag-work/h2_h7.sh
+          else
+            mkdir -p /out 2>/dev/null || true
+            OUT_LOG="$OUT_STAGE/probe.log"
+            sed 's|/out/probe.log|'"$OUT_LOG"'|g' "$WORK_STAGE/h2_h7.sh" | PROBE_KIND="$PROBE_KIND" bash
+          fi
+
+          export REPORT_DIR OUT_STAGE
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          out_stage = Path(os.environ["OUT_STAGE"])
+          rep_dir = Path(os.environ["REPORT_DIR"])
+          txt = (out_stage / "probe.log").read_text("utf-8", "replace") if (out_stage / "probe.log").is_file() else ""
+          kv = dict(line.split("=", 1) for line in txt.splitlines() if "=" in line)
+          rep = {"schema_version": 1, "workflow": "Bash4LLM+ Gap Diagnostics v3", "matrix": {"name": os.environ["MATRIX_NAME"], "id": os.environ["MATRIX_ID"]}, "parsed_probes": kv}
+          (rep_dir / "report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+          (rep_dir / "probe.log").write_text(txt, encoding="utf-8")
+          PY
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bash4llm-v3-${{ matrix.id }}
+          path: ${{ runner.temp }}/bash4llm-diagnostic/
+          if-no-files-found: warn
+          retention-days: 30
+
+  # =========================================================================
+  # 2. macOS 15/26 (Intel & ARM64): H2 on LibreSSL 3.3.6, Vault PBKDF2,
+  #    and real bash4llm --dry-run using brew install bash
+  # =========================================================================
+  macos_v3_probes:
+    name: macOS v3 - ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS 15 Intel
+            runner: macos-15-intel
+            id: macos-15-intel-v3
+          - name: macOS 26 Intel
+            runner: macos-26-intel
+            id: macos-26-intel-v3
+          - name: macOS 15 ARM64
+            runner: macos-15
+            id: macos-15-arm64-v3
+          - name: macOS 26 ARM64
+            runner: macos-26
+            id: macos-26-arm64-v3
+
+    steps:
+      - name: Checkout diagnostic branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Homebrew bash for probe execution
+        shell: bash
+        run: |
+          set +e
+          if [ -x /opt/homebrew/bin/brew ]; then
+            eval "$(/opt/homebrew/bin/brew shellenv)"
+          elif [ -x /usr/local/bin/brew ]; then
+            eval "$(/usr/local/bin/brew shellenv)"
+          fi
+          brew install bash >/dev/null 2>&1 || true
+
+      - name: Run macOS v3 diagnostics
+        shell: bash
+        env:
+          TARGET_SCRIPT: ${{ inputs.script_path }}
+          MATRIX_NAME: ${{ matrix.name }}
+          MATRIX_ID: ${{ matrix.id }}
+        run: |
+          set +e
+          REPORT_DIR="$RUNNER_TEMP/bash4llm-diagnostic"
+          mkdir -p "$REPORT_DIR"
+          export TARGET_SCRIPT MATRIX_NAME MATRIX_ID REPORT_DIR
+
+          python3 - <<'PY'
+          import json, os, shutil, subprocess, sys, tempfile
+          from pathlib import Path
+
+          rep_dir = Path(os.environ["REPORT_DIR"])
+          workspace = Path(os.environ["GITHUB_WORKSPACE"])
+          target = Path(os.environ.get("TARGET_SCRIPT", "bin/bash4llm"))
+          if not target.is_absolute():
+              target = workspace / target
+          target = target.resolve()
+
+          def run(args, timeout=30, input_data=None, env=None, text=True):
+              try:
+                  return subprocess.run(args, input=input_data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text, timeout=timeout, env=env, check=False)
+              except Exception as exc:
+                  return subprocess.CompletedProcess(args, 127, "" if text else b"", str(exc) if text else str(exc).encode())
+
+          bash4 = next((b for b in ["/opt/homebrew/bin/bash", "/usr/local/bin/bash"] if os.path.isfile(b)), None)
+
+          # H2 combined tests on LibreSSL 3.3.6 (/usr/bin/openssl) + brew OpenSSL
+          ossl_targets = []
+          for p in ["/usr/bin/openssl", "/opt/homebrew/opt/openssl@3/bin/openssl", "/usr/local/opt/openssl@3/bin/openssl", "/opt/homebrew/bin/openssl", "/usr/local/bin/openssl"]:
+              if os.path.isfile(p) and p not in [x[0] for x in ossl_targets]:
+                  ver = (run([p, "version"]).stdout or "").strip()
+                  ossl_targets.append((p, ver))
+
+          ten_mib = b"A" * (10 * 1024 * 1024)
+          wrapped = b"\n".join([b"A" * 76] * 20) + b"\n"
+          inputs = {
+              "0b": b"",
+              "4b_no_nl": b"YQ==",
+              "valid_no_nl": b"YWJj",
+              "1200_no_nl": b"A" * 1200,
+              "10m_no_nl": ten_mib,
+              "wrapped76": wrapped,
+              "bad_eq": b"YWJj=ZGVm",
+              "bad_chr": b"YWJj@#$!",
+              "bad_len1": b"YWJjZ",
+          }
+
+          h2_results = {}
+          vault_pbkdf2 = {}
+          for obin, ver in ossl_targets:
+              h2_results[obin] = {"version": ver, "cases": {}}
+              for cname, data in inputs.items():
+                  with tempfile.NamedTemporaryFile() as tf:
+                      tf.write(data)
+                      tf.flush()
+                      cmd_fold_nl = f'( LC_ALL=C fold -w 64; r=$?; printf "\\012"; exit "$r" ) < "{tf.name}" | "{obin}" enc -base64 -d'
+                      r_fnl = run(["bash", "-c", cmd_fold_nl], timeout=30, text=False)
+                      r_a = run([obin, "enc", "-base64", "-d", "-A"], timeout=30, input_data=data, text=False)
+                      h2_results[obin]["cases"][cname] = {
+                          "fold_plus_nl_rc": r_fnl.returncode,
+                          "fold_plus_nl_bytes": len(r_fnl.stdout),
+                          "dash_A_rc": r_a.returncode,
+                          "dash_A_bytes": len(r_a.stdout),
+                      }
+              # H4 Vault LibreSSL PBKDF2 roundtrip check
+              env_v = dict(os.environ, BASH4LLM_VAULT_PASS="test-passphrase-12345")
+              r_enc = run([obin, "enc", "-aes-256-cbc", "-a", "-pbkdf2", "-iter", "100000", "-salt", "-pass", "env:BASH4LLM_VAULT_PASS"], input_data=b'{"groq":"gsk_dummy"}', env=env_v, text=False)
+              r_dec = run([obin, "enc", "-aes-256-cbc", "-a", "-d", "-pbkdf2", "-iter", "100000", "-salt", "-pass", "env:BASH4LLM_VAULT_PASS"], input_data=r_enc.stdout, env=env_v, text=False) if r_enc.returncode == 0 else None
+              vault_pbkdf2[obin] = {
+                  "version": ver,
+                  "enc_rc": r_enc.returncode,
+                  "dec_rc": r_dec.returncode if r_dec else None,
+                  "roundtrip_ok": bool(r_dec and r_dec.returncode == 0 and r_dec.stdout == b'{"groq":"gsk_dummy"}'),
+              }
+
+          b4l = {"bash4_installed_for_probe": bash4}
+          if bash4 and target.is_file():
+              env_b4 = dict(os.environ, PATH=f"{os.path.dirname(bash4)}:{os.environ.get('PATH','')}", BASH4LLM_SKIP_NETWORK="1", NO_COLOR="1")
+              with tempfile.TemporaryDirectory(dir=os.environ["RUNNER_TEMP"]) as sr:
+                  env_b4["BASH4LLM_DIR"] = str(Path(sr) / "b4l_fresh")
+                  rv = run([bash4, str(target), "--no-color", "--version"], env=env_b4)
+                  rc = run([bash4, str(target), "--no-color", "--check-config"], env=env_b4)
+                  rd = run([bash4, str(target), "--no-color", "--dry-run", "--quiet", "-m", "llama-3.1-8b-instant", "diagnostic probe"], env=env_b4)
+                  b4l.update({
+                      "version_rc": rv.returncode, "version_out": rv.stdout.strip(),
+                      "check_config_rc": rc.returncode,
+                      "dry_run_rc": rd.returncode, "dry_run_err": rd.stderr.strip()[:1000],
+                  })
+
+          rep = {
+              "schema_version": 1,
+              "workflow": "Bash4LLM+ Gap Diagnostics v3",
+              "matrix": {"name": os.environ["MATRIX_NAME"], "id": os.environ["MATRIX_ID"]},
+              "h2_openssl_libressl": h2_results,
+              "h4_vault_pbkdf2": vault_pbkdf2,
+              "bash4llm_probes": b4l,
+          }
+          (rep_dir / "report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+          sys.exit(0)
+          PY
+
+      - name: Upload macOS reports
+        id: upload
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bash4llm-v3-${{ matrix.id }}
+          path: ${{ runner.temp }}/bash4llm-diagnostic/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Fallback dump JSON if artifact upload timed out
+        if: always() && steps.upload.outcome != 'success'
+        shell: bash
+        run: cat "$RUNNER_TEMP/bash4llm-diagnostic/report.json"
+
+  # =========================================================================
+  # 3. BSD VMs (OpenBSD 7.9/8.0 + coreutils/ghead/tail-c, FreeBSD/NetBSD H2)
+  # =========================================================================
+  bsd_v3_probes:
+    name: BSD v3 - ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: OpenBSD 7.9 (coreutils/ghead + tail -c + H2)
+            os_type: openbsd
+            release: "7.9"
+            id: openbsd-79-v3
+          - name: OpenBSD 8.0 (coreutils/ghead + tail -c + H2)
+            os_type: openbsd
+            release: "8.0"
+            id: openbsd-80-v3
+          - name: FreeBSD 14.5 (H2 + base64 rc)
+            os_type: freebsd
+            release: "14.5"
+            id: freebsd-145-v3
+          - name: FreeBSD 15.1 (H2 + base64 rc)
+            os_type: freebsd
+            release: "15.1"
+            id: freebsd-151-v3
+          - name: NetBSD 10.1 (H2 + base64 rc)
+            os_type: netbsd
+            release: "10.1"
+            id: netbsd-101-v3
+
+    steps:
+      - name: Checkout diagnostic branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Prepare BSD v3 probe script
+        shell: bash
+        run: |
+          mkdir -p .diag-work ".diag-out/${{ matrix.id }}"
+          cat > .diag-work/bsd_v3.sh <<'BSD'
+          set +e
+          export PATH="/usr/local/bin:/usr/pkg/bin:/usr/local/sbin:/usr/pkg/sbin:${PATH}"
+          OUT_DIR=".diag-out/${MATRIX_ID}"
+          mkdir -p "$OUT_DIR"
+          exec > "$OUT_DIR/probe.log" 2>&1
+
+          echo "UNAME_A=$(uname -a)"
+          for c in head ghead tail base64 fold openssl eopenssl bash; do
+            p="$(command -v "$c" 2>/dev/null || true)"
+            echo "BIN_${c}=${p:-ABSENT}"
+          done
+
+          # D-08 checks (ghead -c, tail -c 1, head -n1)
+          if command -v ghead >/dev/null 2>&1; then
+            echo "GHEAD_C3=$(printf 'abcdef' | LC_ALL=C ghead -c 3 2>&1; printf 'X')"
+          fi
+          TD="$HOME/b4l_v3_tmp"
+          mkdir -p "$TD"
+          printf 'abc\r' > "$TD/cr.txt"
+          printf 'line1\nline2\n' > "$TD/lines.txt"
+          [ "$(LC_ALL=C tail -c 1 "$TD/cr.txt" 2>/dev/null)" = "$(printf '\015')" ]
+          echo "TAIL_C1_CR_RC=$?"
+          [ "$(LC_ALL=C head -n1 "$TD/lines.txt" 2>/dev/null)" = "line1" ]
+          echo "HEAD_N1_RC=$?"
+
+          # Real exit code of base64 -d (without | wc -c masking)
+          for cname in bad_chr bad_eq bad_len1; do
+            case "$cname" in
+              bad_chr) printf 'YWJj@#$!' > "$TD/$cname" ;;
+              bad_eq) printf 'YWJj=ZGVm' > "$TD/$cname" ;;
+              bad_len1) printf 'YWJjZ' > "$TD/$cname" ;;
+            esac
+            base64 -d < "$TD/$cname" > "$TD/bout" 2>/dev/null
+            b_rc=$?
+            b_bytes="$(wc -c < "$TD/bout" | tr -d ' ')"
+            echo "BASE64_D_${cname}=rc:${b_rc}|bytes:${b_bytes}"
+          done
+
+          # H2 combined tests (fold + \n | openssl enc -base64 -d vs -d -A) & H4 LibreSSL PBKDF2
+          dd if=/dev/zero bs=1048576 count=10 2>/dev/null | tr '\000' 'A' > "$TD/10m_no_nl"
+          printf '' > "$TD/0b"
+          printf 'YQ==' > "$TD/4b_no_nl"
+          printf 'YWJj' > "$TD/valid_no_nl"
+          printf 'YWJj=ZGVm' > "$TD/bad_eq_h2"
+
+          for obin in /usr/bin/openssl /usr/local/bin/eopenssl; do
+            [ -x "$obin" ] || continue
+            tag="$(basename "$obin")"
+            ver="$("$obin" version 2>&1 | head -n1)"
+            echo "OSSL_${tag}_VER=${ver}"
+            BASH4LLM_VAULT_PASS="test-passphrase-12345" export BASH4LLM_VAULT_PASS
+            printf '{"k":"v"}' | "$obin" enc -aes-256-cbc -a -pbkdf2 -iter 100000 -salt -pass env:BASH4LLM_VAULT_PASS > "$TD/v.enc" 2>/dev/null
+            v_enc_rc=$?
+            "$obin" enc -aes-256-cbc -a -d -pbkdf2 -iter 100000 -salt -pass env:BASH4LLM_VAULT_PASS < "$TD/v.enc" > "$TD/v.dec" 2>/dev/null
+            v_dec_rc=$?
+            unset BASH4LLM_VAULT_PASS
+            echo "VAULT_PBKDF2_${tag}=enc:${v_enc_rc}|dec:${v_dec_rc}|match:$([ "$(cat "$TD/v.dec" 2>/dev/null)" = '{"k":"v"}' ] && echo YES || echo NO)"
+
+            for cname in 0b 4b_no_nl valid_no_nl 10m_no_nl bad_eq_h2; do
+              bash -c '
+                if ( LC_ALL=C fold -w 64; r=$?; printf "\012"; exit "$r" ) < "$1" | "$2" enc -base64 -d > "$3" 2>/dev/null; then
+                  ps=("${PIPESTATUS[@]}")
+                else
+                  ps=("${PIPESTATUS[@]}")
+                fi
+                printf "%s:%s" "${ps[0]:-X}" "${ps[1]:-X}"
+              ' _ "$TD/$cname" "$obin" "$TD/o1" > "$TD/rc1"
+              echo "H2_${tag}_FOLD_NL_${cname}=rc:$(cat "$TD/rc1")|bytes:$(wc -c < "$TD/o1" | tr -d ' ')"
+
+              "$obin" enc -base64 -d -A < "$TD/$cname" > "$TD/o2" 2>/dev/null
+              echo "H2_${tag}_DASH_A_${cname}=rc:$?|bytes:$(wc -c < "$TD/o2" | tr -d ' ')"
+            done
+          done
+          rm -rf -- "$TD"
+          BSD
+
+      - name: Run on OpenBSD VM
+        if: matrix.os_type == 'openbsd'
+        uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3
+        with:
+          usesh: true
+          copyback: true
+          release: ${{ matrix.release }}
+          prepare: |
+            pkg_add -I bash jq curl base64 coreutils
+            pkg_add -I openssl%3.5 || pkg_add -I openssl%3 || true
+          envs: MATRIX_ID
+          run: |
+            sh ./.diag-work/bsd_v3.sh
+        env:
+          MATRIX_ID: ${{ matrix.id }}
+
+      - name: Run on FreeBSD VM
+        if: matrix.os_type == 'freebsd'
+        uses: vmactions/freebsd-vm@c46abacb49f09938ca4e1702d15d836285d694cc
+        with:
+          usesh: true
+          copyback: true
+          release: ${{ matrix.release }}
+          prepare: |
+            ASSUME_ALWAYS_YES=yes pkg install -y bash
+          envs: MATRIX_ID
+          run: |
+            sh ./.diag-work/bsd_v3.sh
+        env:
+          MATRIX_ID: ${{ matrix.id }}
+
+      - name: Run on NetBSD VM
+        if: matrix.os_type == 'netbsd'
+        uses: vmactions/netbsd-vm@c8a0d7ddb84619a7a8cc4e652efa7950b3fd9f92
+        with:
+          usesh: true
+          copyback: true
+          release: ${{ matrix.release }}
+          prepare: |
+            if command -v pkgin >/dev/null 2>&1; then
+              pkgin -y install bash
+            else
+              /usr/sbin/pkg_add bash
+            fi
+          envs: MATRIX_ID
+          run: |
+            sh ./.diag-work/bsd_v3.sh
+        env:
+          MATRIX_ID: ${{ matrix.id }}
+
+      - name: Package BSD report
+        if: always()
+        shell: bash
+        env:
+          MATRIX_NAME: ${{ matrix.name }}
+          MATRIX_ID: ${{ matrix.id }}
+        run: |
+          REPORT_DIR="$RUNNER_TEMP/bash4llm-diagnostic"
+          mkdir -p "$REPORT_DIR"
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          src = Path(".diag-out") / os.environ["MATRIX_ID"]
+          txt = (src / "probe.log").read_text("utf-8", "replace") if (src / "probe.log").is_file() else ""
+          kv = dict(line.split("=", 1) for line in txt.splitlines() if "=" in line)
+          rep = {"schema_version": 1, "workflow": "Bash4LLM+ Gap Diagnostics v3", "matrix": {"name": os.environ["MATRIX_NAME"], "id": os.environ["MATRIX_ID"]}, "parsed_probes": kv}
+          Path(os.environ["REPORT_DIR"], "report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+          Path(os.environ["REPORT_DIR"], "probe.log").write_text(txt, encoding="utf-8")
+          PY
+
+      - name: Upload BSD reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bash4llm-v3-${{ matrix.id }}
+          path: ${{ runner.temp }}/bash4llm-diagnostic/
+          if-no-files-found: warn
+          retention-days: 30
+
+  # =========================================================================
+  # 4. Native Cygwin v3 (with core.autocrlf input before checkout)
+  # =========================================================================
+  cygwin_v3_probes:
+    name: Windows 2022 - Native Cygwin v3
+    runs-on: windows-2022
+    timeout-minutes: 25
+
+    steps:
+      - name: Configure git line endings
+        shell: pwsh
+        run: git config --global core.autocrlf input
+
+      - name: Checkout diagnostic branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install Cygwin toolchain
+        uses: cygwin/cygwin-install-action@5a1b0cd107181fa6bb6bf3f90d500f4fb3132f18
+        with:
+          install-dir: C:\cygwin64
+          work-vol: C:
+          add-to-path: false
+          packages: bash,coreutils,findutils,gawk,sed,grep,curl,jq,util-linux,openssl,python3,ca-certificates
+
+      - name: Run Cygwin v3 diagnostics
+        shell: C:\cygwin64\bin\env.exe CYGWIN_NOWINPATH=1 CHERE_INVOKING=1 /usr/bin/bash -o igncr '{0}'
+        env:
+          TARGET_SCRIPT: ${{ inputs.script_path }}
+          MATRIX_NAME: Windows 2022 - Native Cygwin v3
+          MATRIX_ID: windows-2022-cygwin-v3
+        run: |
+          export PATH="/usr/local/bin:/usr/bin"
+          set +e
+          REPORT_DIR="$(cygpath -u "$RUNNER_TEMP")/bash4llm-diagnostic"
+          mkdir -p "$REPORT_DIR"
+          export REPORT_DIR
+
+          python3 - <<'PY'
+          import json, os, shutil, subprocess, sys, tempfile
+          from pathlib import Path
+
+          rep_dir = Path(os.environ["REPORT_DIR"])
+          target = Path(os.environ.get("TARGET_SCRIPT", "bin/bash4llm")).resolve()
+
+          def run(args, timeout=30, input_data=None, env=None, text=True):
+              try:
+                  return subprocess.run(args, input=input_data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=text, timeout=timeout, env=env, check=False)
+              except Exception as exc:
+                  return subprocess.CompletedProcess(args, 127, "" if text else b"", str(exc) if text else str(exc).encode())
+
+          r_syn = run(["bash", "-n", str(target)], timeout=60)
+          with tempfile.TemporaryDirectory(dir=str(Path.home())) as sr:
+              srp = Path(sr)
+              env_b4 = dict(os.environ, BASH4LLM_DIR=str(srp / "b4l_fresh"), BASH4LLM_SKIP_NETWORK="1", NO_COLOR="1")
+              r_ver = run(["bash", str(target), "--no-color", "--version"], env=env_b4)
+              r_cc = run(["bash", str(target), "--no-color", "--check-config"], env=env_b4)
+              r_dry = run(["bash", str(target), "--no-color", "--dry-run", "--quiet", "-m", "llama-3.1-8b-instant", "diagnostic probe"], env=env_b4)
+              env_unc = dict(os.environ, BASH4LLM_DIR="//localhost/c$/b4l_unc_probe", BASH4LLM_SKIP_NETWORK="1", NO_COLOR="1")
+              r_unc = run(["bash", str(target), "--no-color", "--dry-run", "--quiet", "-m", "llama-3.1-8b-instant", "unc probe"], env=env_unc)
+              # stat ENOENT/lstat & cat/mv primitives on Cygwin
+              reg = srp / "reg.txt"
+              reg.write_text("hi", encoding="utf-8")
+              sym = srp / "sym"
+              sym.symlink_to(reg)
+              r_stat_sym = run(["stat", "-c", "%F", "--", str(sym)], env=dict(os.environ, LC_ALL="C"))
+              r_stat_ent = run(["stat", "-c", "%F", "--", str(srp / "missing")], env=dict(os.environ, LC_ALL="C"))
+
+          rep = {
+              "schema_version": 1,
+              "workflow": "Bash4LLM+ Gap Diagnostics v3",
+              "matrix": {"name": os.environ["MATRIX_NAME"], "id": os.environ["MATRIX_ID"]},
+              "checks": {
+                  "bash_n": {"status": "PASS" if r_syn.returncode == 0 else "FAIL", "exit_code": r_syn.returncode, "stderr": r_syn.stderr.strip()[:500]},
+                  "version": {"status": "PASS" if r_ver.returncode == 0 else "FAIL", "stdout": r_ver.stdout.strip()},
+                  "check_config": {"status": "PASS" if r_cc.returncode == 0 else "FAIL", "exit_code": r_cc.returncode},
+                  "dry_run": {"status": "PASS" if r_dry.returncode == 0 else "FAIL", "exit_code": r_dry.returncode, "stderr": r_dry.stderr.strip()[:1000]},
+                  "unc_rejected_17": {"status": "PASS" if r_unc.returncode == 17 else "FAIL", "exit_code": r_unc.returncode, "stderr": r_unc.stderr.strip()[:500]},
+                  "stat_sym_F": r_stat_sym.stdout.strip(),
+                  "stat_enoent_err": r_stat_ent.stderr.strip(),
+              },
+          }
+          (rep_dir / "report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+          sys.exit(0)
+          PY
+
+      - name: Upload Cygwin reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bash4llm-v3-windows-2022-cygwin
+          path: ${{ runner.temp }}/bash4llm-diagnostic/
+          if-no-files-found: warn
+          retention-days: 30
+
+  # =========================================================================
+  # 5. WSL 2 v3 (windows-2022 + < /dev/null on bash4llm so stdin is not eaten)
+  # =========================================================================
+  wsl2_v3_probes:
+    name: Windows 2022 - WSL 2 (Ubuntu 24.04) v3
+    runs-on: windows-2022
+    timeout-minutes: 25
+
+    steps:
+      - name: Configure git line endings
+        shell: pwsh
+        run: git config --global core.autocrlf input
+
+      - name: Checkout diagnostic branch
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up WSL 2 (Ubuntu-24.04)
+        uses: Vampire/setup-wsl@4c48163d9f981914dd8caa0fc335fe19cca5bff4
+        with:
+          distribution: Ubuntu-24.04
+          use-cache: false
+
+      - name: Prepare WSL 2 v3 script
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path ".diag-work", ".diag-out/windows-2022-wsl2" | Out-Null
+          $script = @'
+          set +e
+          TARGET_SCRIPT="$1"
+          OUT_DIR=".diag-out/windows-2022-wsl2"
+          mkdir -p "$OUT_DIR"
+          exec > "$OUT_DIR/probe.log" 2>&1
+
+          echo "UNAME_R=$(uname -r)"
+          if ! command -v jq >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+            export DEBIAN_FRONTEND=noninteractive
+            sudo apt-get update -qq >/dev/null 2>&1 && sudo apt-get install -y -qq jq curl ca-certificates >/dev/null 2>&1
+            echo "PKG_INST_RC=$?"
+          fi
+
+          bash -n "$TARGET_SCRIPT"
+          echo "BASH_N_RC=$?"
+
+          # Tier-1 ext4 inside WSL $HOME (< /dev/null prevents consuming script stdin)
+          BASH4LLM_DIR="$HOME/b4l_tier1_diag" BASH4LLM_SKIP_NETWORK=1 NO_COLOR=1 bash "$TARGET_SCRIPT" --no-color --dry-run --quiet -m llama-3.1-8b-instant "tier1 probe" < /dev/null > "$OUT_DIR/tier1.txt" 2>&1
+          echo "TIER1_DRY_RC=$?"
+
+          # Tier-2 drvfs/9p inside /mnt/... workspace (expected rc=17)
+          BASH4LLM_DIR="$(pwd)/.diag-work/tier2_probe" BASH4LLM_SKIP_NETWORK=1 NO_COLOR=1 bash "$TARGET_SCRIPT" --no-color --dry-run --quiet -m llama-3.1-8b-instant "tier2 probe" < /dev/null > "$OUT_DIR/tier2.txt" 2>&1
+          echo "TIER2_DRY_RC=$?"
+          '@ -replace "`r`n", "`n"
+          [System.IO.File]::WriteAllText((Join-Path $PWD ".diag-work/wsl2_v3.sh"), $script, [System.Text.UTF8Encoding]::new($false))
+
+      - name: Run WSL 2 v3 diagnostics
+        shell: wsl-bash {0}
+        env:
+          TARGET_SCRIPT: ${{ inputs.script_path }}
+          WSLENV: TARGET_SCRIPT
+        run: |
+          bash .diag-work/wsl2_v3.sh "$TARGET_SCRIPT"
+
+      - name: Package WSL 2 report
+        if: always()
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $env:RUNNER_TEMP "bash4llm-diagnostic"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          python -c '
+          import json, os
+          from pathlib import Path
+          src = Path(".diag-out/windows-2022-wsl2")
+          out = Path(os.environ["RUNNER_TEMP"]) / "bash4llm-diagnostic"
+          log_text = (src / "probe.log").read_text("utf-8", "replace") if (src / "probe.log").is_file() else ""
+          kv = dict(line.split("=", 1) for line in log_text.splitlines() if "=" in line)
+          rep = {
+              "schema_version": 1,
+              "workflow": "Bash4LLM+ Gap Diagnostics v3",
+              "matrix": {"name": "Windows 2022 - WSL 2 (Ubuntu 24.04) v3", "id": "windows-2022-wsl2-v3"},
+              "parsed_probes": kv,
+              "checks": {
+                  "bash_n": {"status": "PASS" if kv.get("BASH_N_RC") == "0" else "FAIL", "exit_code": kv.get("BASH_N_RC")},
+                  "tier1_ext4_dry_run": {"status": "PASS" if kv.get("TIER1_DRY_RC") == "0" else "FAIL", "exit_code": kv.get("TIER1_DRY_RC")},
+                  "tier2_drvfs_rejected_17": {"status": "PASS" if kv.get("TIER2_DRY_RC") == "17" else "FAIL", "exit_code": kv.get("TIER2_DRY_RC")},
+              },
+          }
+          (out / "report.json").write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+          for fn in ["probe.log", "tier1.txt", "tier2.txt"]:
+              p = src / fn
+              if p.is_file():
+                  (out / fn).write_text(p.read_text("utf-8", "replace"), encoding="utf-8")
+          '
+
+      - name: Upload WSL 2 reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: bash4llm-v3-windows-2022-wsl2
+          path: ${{ runner.temp }}/bash4llm-diagnostic/
+          if-no-files-found: warn
+          retention-days: 30
