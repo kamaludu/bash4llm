@@ -11,35 +11,36 @@
 # ======================================
 # Single file, Idempotent, Transparent, Optional Extras
 # --------------------------------------
-# TARGET OS (Termux empirically verified; others theoretical until validated):
-# GNU/Linux (Debian, Ubuntu, Fedora & derivatives)
-# macOS (Apple Silicon/Intel): Homebrew bash >= 4.0 (/bin/bash 3.2 excluded)
-# Windows: WSL 2 (managed dirs on Tier-1 ext4/tmpfs only; Tier-2 drvfs/9p/
-#   virtiofs forbidden) | Cygwin (per-mount acl/noacl; UNC // rejected)
-# Android: Termux (app-private storage)
-# BSD: FreeBSD, OpenBSD (>= 7.8 for base head -c), NetBSD, DragonFly BSD
+# SUPPORTED OS (tested: Termux aarch64/bash 5.3.20/lockdir only; others [UNKNOWN]):
+#   Linux (Debian/Ubuntu/Fedora), macOS (brew bash >= 4.0; /bin/bash 3.2 excluded),
+#   WSL 2 (Tier-1 ext4/tmpfs only; drvfs/9p/virtiofs forbidden), Cygwin (acl/noacl; UNC // rejected),
+#   Termux (Android), OpenBSD 7.9/8.0 amd64 (other arches [UNKNOWN]),
+#   FreeBSD >= 14 (13 EOL), NetBSD >= 10 (9 EOL), DragonFly BSD.
+#   Excluded: Bash < 4.0, non-Bash shells, MSYS2/MinGW/Git Bash.
 #
 # REQUIREMENTS:
-# Core start: Runtime bash >= 4.0 | Builtin printf | stat (gstat fallback, GNU/BSD)
-#   29 PATH executables (type -P, incl. bash for subshells/exec): bash jq curl
-#   mktemp base64 find awk sed grep tr sort head wc tee date mv chmod cp rm
-#   cat basename dirname id mkdir touch sleep uname cut tail
-#   Boot probes: jq >= 1.6 --rawfile [>= 1.8.2 rec., CVE-2026-49839], head -c, sed -E, mktemp -d
-# Feature/On-demand: stty (TTY input), comm (external providers),
-#   openssl >= 1.1.1/3+ with -rawin (signed extras & Vault; see _resolve_openssl_bin),
-#   readlink (macOS /var), sha256sum|openssl|shasum (SHA-256), ssh-keygen (SSHSIG),
-#   flock (Linux/WSL2/Cygwin; Termux/macOS/BSD use lockdir)
+#   Core: bash >= 4.0 | printf | stat (gnustat/gstat fallback, GNU/BSD; lstat symlink check skipped if no ln)
+#     30 PATH executables (type -P): bash jq curl mktemp base64 find awk sed grep tr
+#       sort head wc tee date mv chmod cp rm cat basename dirname id mkdir touch sleep uname cut tail fold
+#     Boot probes: jq >= 1.6 --rawfile [>= 1.8.2 rec., CVE-2026-49839], sed -E, fold -w 64, mktemp -d
+#   On-demand: head/ghead -c (Mode B streaming only), stty (TTY), comm (external providers),
+#     readlink (macOS /var), sha256sum|openssl|shasum (SHA-256), ssh-keygen (SSHSIG),
+#     flock (Linux/WSL2/Cygwin; Termux/macOS/BSD use lockdir; flock untested on Termux)
+#   OpenSSL: signed extras require `pkeyutl -rawin` (Ed25519 via _resolve_openssl_bin);
+#     optional Vault (openssl-helper.sh) uses `enc -aes-256-cbc -pbkdf2` (no -rawin).
 #
-# PER-OS PACKAGES & VARIANTS:
-#   Debian/Ubuntu (WSL 2): apt: bash coreutils findutils mawk sed grep curl jq util-linux openssl ca-certificates (Ubuntu 26.04 uutils fallback: coreutils-from-gnu)
+# PER-OS PACKAGES:
+#   Debian/Ubuntu (WSL 2): apt: bash coreutils findutils mawk sed grep curl jq util-linux openssl ca-certificates [Ubuntu 26.04: USN-9800-1 / coreutils-from-gnu]
 #   Fedora (WSL 2)       : dnf: bash coreutils findutils gawk sed grep curl jq util-linux openssl ca-certificates
-#   macOS (Homebrew)     : brew: bash jq curl (brew bin before /bin); + openssl@3 for signed extras/Vault
+#   macOS (Homebrew)     : brew: bash jq curl (before /bin); + openssl@3 for -rawin/Vault
 #   Cygwin               : setup: bash coreutils findutils gawk sed grep curl jq util-linux openssl ca-certificates
 #   Termux (Android)     : pkg: bash coreutils findutils gawk sed grep curl jq util-linux openssl-tool ca-certificates
-#   FreeBSD              : pkg: bash jq curl (+ base64 if < 14; + openssl if base < 1.1.1)
-#   OpenBSD (>= 7.8)     : pkg_add: bash jq curl base64; + openssl (eopenssl) for signed extras/Vault
-#   NetBSD               : pkgin: bash jq curl (+ base64, mozilla-rootcerts if minimal)
-#   DragonFly BSD        : pkg: bash jq curl (+ base64 if missing); + openssl for signed extras/Vault
+#   OpenBSD 7.9/8.0 amd64: pkg_add: bash jq curl base64 coreutils (ghead for Mode B) openssl (eopenssl for -rawin)
+#   FreeBSD >= 14        : pkg: bash jq curl (+ base64 if < 14; + openssl if < 1.1.1)
+#   NetBSD >= 10         : pkgin: bash jq curl (+ base64, mozilla-rootcerts if minimal)
+#   DragonFly BSD        : pkg: bash jq curl (+ base64 if missing); + openssl for -rawin/Vault
+#
+# NOTES: Source at top-level only; readonly TMPDIR -> rc=15; pure-Bash TOCTOU/lockdir limits.
 # --------------------------------------
 
 ########################################
@@ -222,6 +223,14 @@ _probe_mktemp_dir() {
 # ======================================
 # UNIFIED STAT / GSTAT SUBSYSTEM
 # ======================================
+for _b4l_sv in BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT; do
+  _b4l_sd="$(declare -p "$_b4l_sv" 2>/dev/null || true)"
+  if [[ "$_b4l_sd" =~ ^declare[[:space:]]+-[^[:space:]]*r ]] || ! unset "$_b4l_sv" 2>/dev/null; then
+    unset _b4l_sv _b4l_sd
+    _b4l_boot_fatal "BASH4LLM_STAT_BIN and BASH4LLM_STAT_DIALECT must not be pre-set as readonly." || return 15
+  fi
+done
+unset _b4l_sv _b4l_sd
 BASH4LLM_STAT_BIN=""
 BASH4LLM_STAT_DIALECT=""
 
@@ -237,74 +246,117 @@ _normalize_octal_mode() {
 _probe_stat_candidate() {
   local bin="${1:-}" out="" t_out="" p_out="" u_out="" rc=0
   local dev="" ino="" size="" ctime="" mtime="" uid="" gid="" raw_mode="" extra="" pipes=""
+  local _st_d="" _st_flag="" _st_t_fmt="" _st_base="" _st_mktemp="" _st_pfx="" _st_ln=""
 
   [ -n "$bin" ] && [ -x "$bin" ] || return 1
 
-  # Probe 1: GNU/uutils dialect (-c) with lstat semantics (no -L) on "/".
-  rc=0
-  out="$(LC_ALL=C "$bin" -c '%d|%i|%s|%Z|%Y|%u|%g|%a' -- / < /dev/null 2>/dev/null)" || rc=$?
-  if [ "$rc" -eq 0 ] && [ -n "$out" ]; then
-    case "$out" in *$'\n'*|*$'\r'*) ;; *)
-      pipes="${out//[^|]/}"
-      if [ "${#pipes}" -eq 7 ]; then
-        IFS='|' read -r dev ino size ctime mtime uid gid raw_mode extra <<< "$out"
-        if [ -z "${extra:-}" ] \
-           && [[ "$dev" =~ ^-?[0-9]+$ ]] && [[ "$ino" =~ ^[0-9]+$ ]] \
-           && [[ "$size" =~ ^[0-9]+$ ]] && [[ "$ctime" =~ ^-?[0-9]+$ ]] \
-           && [[ "$mtime" =~ ^-?[0-9]+$ ]] && [[ "$uid" =~ ^[0-9]+$ ]] \
-           && [[ "$gid" =~ ^[0-9]+$ ]] && [[ "$raw_mode" =~ ^[0-7]{1,4}$ ]]; then
-          t_out="$(LC_ALL=C "$bin" -c '%F' -- / < /dev/null 2>/dev/null)" || t_out=""
-          p_out="$(LC_ALL=C "$bin" -c '%A' -- / < /dev/null 2>/dev/null)" || p_out=""
-          u_out="$(LC_ALL=C "$bin" -c '%U' -- / < /dev/null 2>/dev/null)" || u_out=""
-          if [ -n "$t_out" ] && [ "${#p_out}" -eq 10 ] && [ -n "$u_out" ]; then
-            BASH4LLM_STAT_BIN="$bin"
-            BASH4LLM_STAT_DIALECT="gnu"
-            return 0
-          fi
-        fi
-      fi
-      ;;
-    esac
+  if [ -n "${TMPDIR:-}" ]; then
+    _st_base="$TMPDIR"
+  elif [ "${BASH4LLM_PLAT_ANDROID:-0}" -eq 1 ] && [ -n "${PREFIX:-}" ] && [ -d "${PREFIX%/}/tmp" ]; then
+    _st_base="${PREFIX%/}/tmp"
+  elif [ "${BASH4LLM_PLAT_ANDROID:-0}" -eq 1 ] && [ -d "/data/data/com.termux/files/usr/tmp" ]; then
+    _st_base="/data/data/com.termux/files/usr/tmp"
+  elif [ -d "/tmp" ]; then
+    _st_base="/tmp"
   fi
+  _st_mktemp="$(type -P mktemp 2>/dev/null || true)"
+  _st_ln="$(type -P ln 2>/dev/null || true)"
 
-  # Probe 2: BSD dialect (-f) — macOS, FreeBSD, OpenBSD, NetBSD, DragonFly.
-  # Uses %p (never %Lp) so OpenBSD stat(1) is supported identically.
-  rc=0
-  out="$(LC_ALL=C "$bin" -f '%d|%i|%z|%c|%m|%u|%g|%p' -- / < /dev/null 2>/dev/null)" || rc=$?
-  if [ "$rc" -eq 0 ] && [ -n "$out" ]; then
-    case "$out" in *$'\n'*|*$'\r'*) ;; *)
-      pipes="${out//[^|]/}"
-      if [ "${#pipes}" -eq 7 ]; then
-        IFS='|' read -r dev ino size ctime mtime uid gid raw_mode extra <<< "$out"
-        if [ -z "${extra:-}" ] \
-           && [[ "$dev" =~ ^-?[0-9]+$ ]] && [[ "$ino" =~ ^[0-9]+$ ]] \
-           && [[ "$size" =~ ^[0-9]+$ ]] && [[ "$ctime" =~ ^-?[0-9]+$ ]] \
-           && [[ "$mtime" =~ ^-?[0-9]+$ ]] && [[ "$uid" =~ ^[0-9]+$ ]] \
-           && [[ "$gid" =~ ^[0-9]+$ ]] && [[ "$raw_mode" =~ ^[0-7]{1,7}$ ]]; then
-          t_out="$(LC_ALL=C "$bin" -f '%HT' -- / < /dev/null 2>/dev/null)" || t_out=""
-          p_out="$(LC_ALL=C "$bin" -f '%Sp' -- / < /dev/null 2>/dev/null)" || p_out=""
-          u_out="$(LC_ALL=C "$bin" -f '%Su' -- / < /dev/null 2>/dev/null)" || u_out=""
-          if [ -n "$t_out" ] && [ "${#p_out}" -eq 10 ] && [ -n "$u_out" ]; then
-            BASH4LLM_STAT_BIN="$bin"
-            BASH4LLM_STAT_DIALECT="bsd"
-            return 0
-          fi
-        fi
+  for _st_d in gnu bsd; do
+    out="" t_out="" p_out="" u_out="" rc=0
+    dev="" ino="" size="" ctime="" mtime="" uid="" gid="" raw_mode="" extra="" pipes=""
+    if [ "$_st_d" = "gnu" ]; then
+      # Probe 1: GNU/uutils dialect (-c) with lstat semantics (no -L) on "/".
+      _st_flag="-c"; _st_t_fmt="%F"
+      out="$(LC_ALL=C "$bin" -c '%d|%i|%s|%Z|%Y|%u|%g|%a' -- / < /dev/null 2>/dev/null)" || rc=$?
+    else
+      # Probe 2: BSD dialect (-f) — macOS, FreeBSD, OpenBSD, NetBSD, DragonFly.
+      # Uses %p (never %Lp) so OpenBSD stat(1) is supported identically.
+      _st_flag="-f"; _st_t_fmt="%HT"
+      out="$(LC_ALL=C "$bin" -f '%d|%i|%z|%c|%m|%u|%g|%p' -- / < /dev/null 2>/dev/null)" || rc=$?
+    fi
+
+    [ "$rc" -eq 0 ] && [ -n "$out" ] || continue
+    case "$out" in *$'\n'*|*$'\r'*) continue ;; esac
+    pipes="${out//[^|]/}"
+    [ "${#pipes}" -eq 7 ] || continue
+    IFS='|' read -r dev ino size ctime mtime uid gid raw_mode extra <<< "$out"
+    [ -z "${extra:-}" ] \
+      && [[ "$dev" =~ ^-?[0-9]+$ ]] && [[ "$ino" =~ ^[0-9]+$ ]] \
+      && [[ "$size" =~ ^[0-9]+$ ]] && [[ "$ctime" =~ ^-?[0-9]+$ ]] \
+      && [[ "$mtime" =~ ^-?[0-9]+$ ]] && [[ "$uid" =~ ^[0-9]+$ ]] \
+      && [[ "$gid" =~ ^[0-9]+$ ]] || continue
+    if [ "$_st_d" = "gnu" ]; then
+      [[ "$raw_mode" =~ ^[0-7]{1,4}$ ]] || continue
+      t_out="$(LC_ALL=C "$bin" -c '%F' -- / < /dev/null 2>/dev/null)" || t_out=""
+      p_out="$(LC_ALL=C "$bin" -c '%A' -- / < /dev/null 2>/dev/null)" || p_out=""
+      u_out="$(LC_ALL=C "$bin" -c '%U' -- / < /dev/null 2>/dev/null)" || u_out=""
+    else
+      [[ "$raw_mode" =~ ^[0-7]{1,7}$ ]] || continue
+      t_out="$(LC_ALL=C "$bin" -f '%HT' -- / < /dev/null 2>/dev/null)" || t_out=""
+      p_out="$(LC_ALL=C "$bin" -f '%Sp' -- / < /dev/null 2>/dev/null)" || p_out=""
+      u_out="$(LC_ALL=C "$bin" -f '%Su' -- / < /dev/null 2>/dev/null)" || u_out=""
+    fi
+    [ -n "$t_out" ] && [ "${#p_out}" -eq 10 ] && [ -n "$u_out" ] || continue
+
+    # Probe 3: private mktemp -d check for ENOENT wording (always, matching
+    # _verify_path_no_symlinks `${st_line##*: }`) and lstat symlink semantics
+    # (mandatory when `ln` is present in PATH; skipped only if `ln` is absent).
+    [ -n "$_st_base" ] && [ -d "$_st_base" ] && [ -w "$_st_base" ] && [ -n "$_st_mktemp" ] || return 1
+    _st_pfx="${_st_base%/}/.b4l-stat-probe."
+    if (
+      umask 077
+      _b4l_sp=""
+      _b4l_cand=""
+      trap '[ -n "${_b4l_sp:-}" ] && [ -d "$_b4l_sp" ] && [ ! -L "$_b4l_sp" ] && rm -rf -- "$_b4l_sp" 2>/dev/null || true' EXIT INT TERM
+      _b4l_cand="$("$_st_mktemp" -d "${_st_pfx}XXXXXX" 2>/dev/null)" || exit 1
+      case "$_b4l_cand" in
+        "${_st_pfx}"*) ;;
+        *) exit 1 ;;
+      esac
+      [ -d "$_b4l_cand" ] && [ ! -L "$_b4l_cand" ] || exit 1
+      _b4l_sp="$_b4l_cand"
+
+      _e_rc=0
+      _e_out="$(LC_ALL=C "$bin" "$_st_flag" "$_st_t_fmt" -- "${_b4l_sp}/does_not_exist" < /dev/null 2>&1)" || _e_rc=$?
+      [ "$_e_rc" -ne 0 ] || exit 1
+      _e_line="${_e_out%%$'\n'*}"
+      _e_err="${_e_line##*: }"
+      [ "$_e_err" = "No such file or directory" ] || exit 1
+
+      if [ -n "$_st_ln" ]; then
+        : > "${_b4l_sp}/tgt" 2>/dev/null || exit 1
+        "$_st_ln" -s "${_b4l_sp}/tgt" "${_b4l_sp}/sym" 2>/dev/null || exit 1
+        _l_out="$(LC_ALL=C "$bin" "$_st_flag" "$_st_t_fmt" -- "${_b4l_sp}/sym" < /dev/null 2>/dev/null)" || exit 1
+        case "$_l_out" in
+          "symbolic link"|"Symbolic Link") ;;
+          *) exit 1 ;;
+        esac
       fi
-      ;;
-    esac
-  fi
+      exit 0
+    ); then
+      BASH4LLM_STAT_BIN="$bin"
+      BASH4LLM_STAT_DIALECT="$_st_d"
+      return 0
+    fi
+  done
 
   return 1
 }
 
 _init_stat_subsystem() {
-  local cand="" bin=""
+  local cand="" bin="" _st_v="" _st_decl=""
+  for _st_v in BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT; do
+    _st_decl="$(declare -p "$_st_v" 2>/dev/null || true)"
+    if [[ "$_st_decl" =~ ^declare[[:space:]]+-[^[:space:]]*r ]] || ! unset "$_st_v" 2>/dev/null; then
+      return 15
+    fi
+  done
   BASH4LLM_STAT_BIN=""
   BASH4LLM_STAT_DIALECT=""
 
-  # Priority: native `stat` first; `gstat` ONLY as secondary fallback.
-  for cand in stat gstat; do
+  # Priority: native `stat` first; `gnustat` then `gstat` ONLY as secondary fallbacks.
+  for cand in stat gnustat gstat; do
     if bin="$(type -P "$cand" 2>/dev/null)" && [ -n "$bin" ]; then
       if _probe_stat_candidate "$bin"; then
         export BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT
@@ -423,10 +475,17 @@ if [ -z "$_b4l_mktemp_base" ] || ! _probe_mktemp_dir "$_b4l_mktemp_base"; then
 fi
 unset _b4l_mktemp_base
 
-# 7. Initialize unified stat/gstat subsystem (native stat first, gstat fallback).
-if ! _init_stat_subsystem; then
-  _b4l_boot_fatal "no compatible stat/gstat utility found (GNU or BSD dialect required)." || return 15
+# 7. Initialize unified stat/gstat subsystem (native stat first, gnustat/gstat fallback).
+_b4l_st_rc=0
+_init_stat_subsystem || _b4l_st_rc=$?
+if [ "$_b4l_st_rc" -eq 15 ]; then
+  unset _b4l_st_rc
+  _b4l_boot_fatal "BASH4LLM_STAT_BIN and BASH4LLM_STAT_DIALECT must not be pre-set as readonly." || return 15
+elif [ "$_b4l_st_rc" -ne 0 ]; then
+  unset _b4l_st_rc
+  _b4l_boot_fatal "no compatible stat/gnustat/gstat utility found (GNU or BSD dialect required)." || return 15
 fi
+unset _b4l_st_rc
 #--2<---[ /SECTION: PRECORE_BOOT_SETUP_ENV_CMDS ]--->2--
 #--3<---[ SECTION: PRECORE_BOOT_EARLY_UTILITIES ]--->3--
 # Early Helpers 
@@ -1392,6 +1451,104 @@ validate_path_security() {
 fi
 
 # --------------------------------------------------
+# Function: _safe_copy_regular_file
+# Purpose: Copy a single regular file without `cp -f -P` (avoids OpenBSD dereference
+#          without -R) and without following symlinks on src or dst (incl. symlink-to-dir).
+# Return codes: 0=ok, 1=missing/unreadable/copy error, 15=dst dir/type error, 17=security violation
+# Limitations:
+#   - Shell-level TOCTOU races remain against concurrent same-UID or root processes
+#     (pure Bash lacks openat2/O_NOFOLLOW/fstat).
+#   - Copies bytes only (does NOT preserve source permissions, owner, xattr, or ACLs);
+#     destination is always created with mode 0600 on the same filesystem before atomic mv.
+# --------------------------------------------------
+if ! _is_readonly_func _safe_copy_regular_file; then
+_safe_copy_regular_file() {
+  local src="${1:-}" dst="${2:-}" dst_dir="" dst_base="" tmp_dst="" vrc=0
+  [ -n "$src" ] && [ -n "$dst" ] || return 1
+  case "$dst" in
+    */)
+      [ "$dst" != "/" ] && [ -L "${dst%/}" ] && return "${BASH4LLM_ERR_SEC:-17}"
+      return "${BASH4LLM_ERR_TMP:-15}"
+      ;;
+  esac
+
+  # 1. Validate source path (no disallowed symlinks, regular readable file).
+  _verify_path_no_symlinks "$src" 0 || vrc=$?
+  if [ "$vrc" -eq 1 ]; then
+    return "${BASH4LLM_ERR_SEC:-17}"
+  elif [ "$vrc" -eq 2 ]; then
+    return 1
+  elif [ "$vrc" -ne 0 ]; then
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  [ -L "$src" ] && return "${BASH4LLM_ERR_SEC:-17}"
+  [ ! -e "$src" ] && return 1
+  [ ! -f "$src" ] && return "${BASH4LLM_ERR_SEC:-17}"
+  [ ! -r "$src" ] && return 1
+
+  # 2. Validate destination parent directory and destination path.
+  dst_dir="$(dirname -- "$dst")"
+  dst_base="$(basename -- "$dst")"
+  if [ -z "$dst_base" ] || [ "$dst_base" = "/" ] || [ "$dst_base" = "." ] || [ "$dst_base" = ".." ]; then
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+  vrc=0
+  _verify_path_no_symlinks "$dst_dir" 1 || vrc=$?
+  if [ "$vrc" -ne 0 ]; then
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  [ -L "$dst_dir" ] && return "${BASH4LLM_ERR_SEC:-17}"
+  if [ ! -d "$dst_dir" ] || [ ! -w "$dst_dir" ]; then
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+  [ -L "$dst" ] && return "${BASH4LLM_ERR_SEC:-17}"
+  [ -d "$dst" ] && return "${BASH4LLM_ERR_TMP:-15}"
+  if [ -e "$dst" ] && [ ! -f "$dst" ]; then
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+
+  # 3. Allocate 0600 temp file on the same filesystem (dst_dir) and copy bytes.
+  tmp_dst="$( ( umask 077; mktemp "${dst_dir%/}/.b4l-cp.XXXXXX" ) 2>/dev/null || true)"
+  if [ -z "$tmp_dst" ] || [ -L "$tmp_dst" ] || [ ! -f "$tmp_dst" ]; then
+    [ -n "$tmp_dst" ] && [ ! -L "$tmp_dst" ] && rm -f -- "$tmp_dst" 2>/dev/null || true
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+
+  if ! cat -- "$src" > "$tmp_dst" 2>/dev/null; then
+    rm -f -- "$tmp_dst" 2>/dev/null || true
+    return 1
+  fi
+
+  # 4. Post-copy validation and atomic replacement (chmod 600 strictly pre-mv).
+  if [ -L "$tmp_dst" ] || [ ! -f "$tmp_dst" ]; then
+    rm -f -- "$tmp_dst" 2>/dev/null || true
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if ! chmod 600 "$tmp_dst" 2>/dev/null; then
+    rm -f -- "$tmp_dst" 2>/dev/null || true
+    return 1
+  fi
+  if [ -L "$dst" ]; then
+    rm -f -- "$tmp_dst" 2>/dev/null || true
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if [ -d "$dst" ]; then
+    rm -f -- "$tmp_dst" 2>/dev/null || true
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+  if [ -e "$dst" ] && [ ! -f "$dst" ]; then
+    rm -f -- "$tmp_dst" 2>/dev/null || true
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if ! mv -f -- "$tmp_dst" "$dst" 2>/dev/null; then
+    rm -f -- "$tmp_dst" 2>/dev/null || true
+    return 1
+  fi
+  return 0
+}
+fi
+
+# --------------------------------------------------
 # Function: _core_sha256
 # Purpose: Calculate SHA-256 digest using native system binaries (independent of openssl-helper)
 # --------------------------------------------------
@@ -1629,11 +1786,10 @@ verify_module_integrity() {
     _mf_snap="$( ( umask 077; mktemp -d "${BASH4LLM_TMPDIR%/}/.mf-snap.XXXXXX" ) 2>/dev/null || true)"
     if [ -n "$_mf_snap" ] && [ -d "$_mf_snap" ]; then
       chmod 700 "$_mf_snap" 2>/dev/null || true
-      if cp -f -P "$manifest_file" "$_mf_snap/manifest.sha256" 2>/dev/null \
-         && cp -f -P "$_mf_sig" "$_mf_snap/manifest.sha256.sig" 2>/dev/null \
-         && cp -f -P "$_mf_pub" "$_mf_snap/official-ed25519.pub" 2>/dev/null \
+      if _safe_copy_regular_file "$manifest_file" "$_mf_snap/manifest.sha256" \
+         && _safe_copy_regular_file "$_mf_sig" "$_mf_snap/manifest.sha256.sig" \
+         && _safe_copy_regular_file "$_mf_pub" "$_mf_snap/official-ed25519.pub" \
          && [ ! -L "$_mf_snap/manifest.sha256" ] && [ ! -L "$_mf_snap/manifest.sha256.sig" ] && [ ! -L "$_mf_snap/official-ed25519.pub" ]; then
-        chmod 600 "$_mf_snap/manifest.sha256" "$_mf_snap/manifest.sha256.sig" "$_mf_snap/official-ed25519.pub" 2>/dev/null || true
         _mf_use="$_mf_snap/manifest.sha256"
       else
         rm -rf -- "$_mf_snap" 2>/dev/null || true
@@ -2376,12 +2532,20 @@ if [ "${BASH4LLM_SOURCE_ONLY:-0}" -ne 1 ] && [ "${BASH_SOURCE[0]}" = "$0" ] && !
   fi
 fi
 
-# Check whether the vault is explicitly enabled by the user (default: 1)
+# Check whether the vault is explicitly enabled by the user (default: 1; strict 0/1)
+case "${BASH4LLM_VAULT_ENABLED-1}" in
+  ""|1) BASH4LLM_VAULT_ENABLED=1 ;;
+  0)    BASH4LLM_VAULT_ENABLED=0 ;;
+  *)
+    log_error "ARGS" "Invalid BASH4LLM_VAULT_ENABLED value (expected 0 or 1): ${BASH4LLM_VAULT_ENABLED}"
+    if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_TMP:-15}"; else return "${BASH4LLM_ERR_TMP:-15}"; fi
+    ;;
+esac
 _b4l_vault_extras_base="${BASH4LLM_EXTRAS_DIR:-}"
 _b4l_vault_extras_base="${_b4l_vault_extras_base%/}"
 _BASH4LLM_OPENSSL_HELPER="${_b4l_vault_extras_base}/security/openssl-helper.sh"
 BASH4LLM_OPENSSL_ACTIVE=0
-if [ "${BASH4LLM_VAULT_ENABLED:-1}" -eq 1 ] && [ -n "$_b4l_vault_extras_base" ]; then
+if [ "$BASH4LLM_VAULT_ENABLED" -eq 1 ] && [ -n "$_b4l_vault_extras_base" ]; then
   if [ -L "$_BASH4LLM_OPENSSL_HELPER" ] || [ -e "$_BASH4LLM_OPENSSL_HELPER" ]; then
     if [ -L "$_BASH4LLM_OPENSSL_HELPER" ] || [ ! -f "$_BASH4LLM_OPENSSL_HELPER" ] || [ ! -r "$_BASH4LLM_OPENSSL_HELPER" ]; then
       log_error "SEC" "Refusing to load unsafe or unreadable OpenSSL helper module: $_BASH4LLM_OPENSSL_HELPER"
@@ -2405,18 +2569,31 @@ unset _b4l_vault_extras_base
 
 ensure_config_dir() {
   if is_truthy "${DRY_RUN:-0}"; then return 0; fi
-  safe_mkdir "${BASH4LLM_CONFIG_DIR}" 700
-  if ! ( umask 077; : > "${BASH4LLM_CONFIG_DIR}/.bash4llm_tmp_check" ) 2>/dev/null; then
+  local _cfg_chk=""
+  safe_mkdir "${BASH4LLM_CONFIG_DIR}" 700 || return $?
+  _cfg_chk="${BASH4LLM_CONFIG_DIR%/}/.bash4llm_tmp_check"
+  if [ -L "${BASH4LLM_CONFIG_DIR%/}" ] || [ -L "$_cfg_chk" ] || { [ -e "$_cfg_chk" ] && [ ! -f "$_cfg_chk" ]; }; then
+    log_error "SEC" "Symbolic link or non-regular file detected on config probe path: $_cfg_chk"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if ! ( umask 077; : > "$_cfg_chk" ) 2>/dev/null; then
     log_error "CONFIG" "config dir not writable: ${BASH4LLM_CONFIG_DIR}"
     return 1
   else
-    rm -f "${BASH4LLM_CONFIG_DIR}/.bash4llm_tmp_check" 2>/dev/null || true
+    rm -f -- "$_cfg_chk" 2>/dev/null || true
   fi
   return 0
 }
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
-  ensure_config_dir || { log_error "CONFIG" "config dir unavailable; aborting."; exit "$BASH4LLM_ERR_TMP"; }
+  _ec_rc=0
+  ensure_config_dir || _ec_rc=$?
+  if [ "$_ec_rc" -ne 0 ]; then
+    [ "$_ec_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ] && exit "${BASH4LLM_ERR_SEC:-17}"
+    log_error "CONFIG" "config dir unavailable; aborting."
+    exit "$BASH4LLM_ERR_TMP"
+  fi
+  unset _ec_rc
 fi
 
 write_provider_url_if_missing() {
@@ -2426,7 +2603,11 @@ write_provider_url_if_missing() {
   [ -z "$url" ] && return 1
   file="$(canonical_provider_url_file)"
   dir="$(dirname "$file")"
-  safe_mkdir "$dir" 700
+  safe_mkdir "$dir" 700 || return $?
+  if [ -L "$dir" ] || [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; } || ! _verify_path_no_symlinks "$file" 1; then
+    log_error "SEC" "Symbolic link, unverifiable, or non-regular file detected on provider-url path: $file"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
   if [ -f "$file" ] && [ -s "$file" ]; then
     return 0
   fi
@@ -2441,13 +2622,24 @@ write_provider_url_if_missing() {
   tmp="$(_tmpf file "$target_tmpdir" provider-url 2>/dev/null || true)"
 
   if [ -n "$tmp" ]; then
-    printf '%s\n' "$url" > "$tmp"
-    mv -f "$tmp" "$file" 2>/dev/null || cp -f "$tmp" "$file" 2>/dev/null || { rm -f "$tmp" 2>/dev/null || true; return 1; }
-    chmod 600 "$file" 2>/dev/null || true
+    printf '%s\n' "$url" > "$tmp" || { rm -f -- "$tmp" 2>/dev/null || true; return 1; }
+    chmod 600 "$tmp" 2>/dev/null || { rm -f -- "$tmp" 2>/dev/null || true; return 1; }
+    if [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; then
+      rm -f -- "$tmp" 2>/dev/null || true
+      log_error "SEC" "Symbolic link or non-regular file detected on provider-url path: $file"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    mv -f -- "$tmp" "$file" 2>/dev/null || { rm -f -- "$tmp" 2>/dev/null || true; return 1; }
     return 0
   else
-    ( umask 077; printf '%s\n' "$url" > "$file" ) 2>/dev/null || return 1
-    chmod 600 "$file" 2>/dev/null || true
+    if [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; then
+      log_error "SEC" "Symbolic link or non-regular file detected on provider-url path: $file"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    if ! ( umask 077; printf '%s\n' "$url" > "$file" ) 2>/dev/null; then
+      return 1
+    fi
+    [ -L "$file" ] || chmod 600 "$file" 2>/dev/null || true
     return 0
   fi
 }
@@ -2761,10 +2953,31 @@ stage_b64() {
 _lockdir_try_recover_stale() {
   local lockdir="${1:-}" stale_secs="${2:-15}"
   local lock_pid="" lock_ts="" now=0 is_orphan=0 stale_mv=""
-  [ -L "$lockdir" ] && return 17
+  local sig_pre="" sig_now="" sig_post="" _rest="" pid_recheck="" ts_recheck=""
+  local pid_alive=0 restored=0
+
+  [ -n "$lockdir" ] || return 0
+  [ "$lockdir" = "/" ] && return "${BASH4LLM_ERR_SEC:-17}"
+  lockdir="${lockdir%/}"
+  [[ "$stale_secs" =~ ^[0-9]+$ ]] || stale_secs=15
+  [ -L "$lockdir" ] && return "${BASH4LLM_ERR_SEC:-17}"
   [ -d "$lockdir" ] || return 0
-  if [ -f "$lockdir/owner.pid" ]; then
-    lock_pid="$(cat "$lockdir/owner.pid" 2>/dev/null || true)"
+
+  # Pure-Bash lockdir limitation: without flock/openat2/O_NOFOLLOW, TOCTOU races
+  # remain possible against concurrent same-UID/root processes, as well as PID reuse
+  # or cross-UID kill -0 EPERM. dev|ino checks and post-mv verification reduce stale-steal risk.
+  if type _get_file_signature_tuple >/dev/null 2>&1; then
+    sig_pre="$(_get_file_signature_tuple "$lockdir" 2>/dev/null || true)"
+    if [ -z "$sig_pre" ]; then
+      [ -L "$lockdir" ] && return "${BASH4LLM_ERR_SEC:-17}"
+      return 0
+    fi
+    _rest="${sig_pre#*|}"
+    sig_pre="${sig_pre%%|*}|${_rest%%|*}"
+  fi
+
+  if [ ! -L "$lockdir/owner.pid" ] && [ -f "$lockdir/owner.pid" ]; then
+    lock_pid="$(cat -- "$lockdir/owner.pid" 2>/dev/null || true)"
     lock_pid="${lock_pid//[[:space:]]/}"
   fi
   if [[ "$lock_pid" =~ ^[1-9][0-9]*$ ]]; then
@@ -2773,8 +2986,8 @@ _lockdir_try_recover_stale() {
     fi
   else
     now="$(date +%s 2>/dev/null || echo 0)"
-    if [ -f "$lockdir/owner.ts" ]; then
-      lock_ts="$(cat "$lockdir/owner.ts" 2>/dev/null || true)"
+    if [ ! -L "$lockdir/owner.ts" ] && [ -f "$lockdir/owner.ts" ]; then
+      lock_ts="$(cat -- "$lockdir/owner.ts" 2>/dev/null || true)"
       lock_ts="${lock_ts//[[:space:]]/}"
     fi
     if ! [[ "$lock_ts" =~ ^[1-9][0-9]*$ ]]; then
@@ -2784,9 +2997,76 @@ _lockdir_try_recover_stale() {
       is_orphan=1
     fi
   fi
+
   if [ "$is_orphan" -eq 1 ]; then
-    stale_mv="${lockdir}.stale.${BASHPID:-$$}.${RANDOM}"
+    # Re-verify identity and owner liveness immediately before mv
+    [ -L "$lockdir" ] && return "${BASH4LLM_ERR_SEC:-17}"
+    [ -d "$lockdir" ] || return 0
+    if [ -n "$sig_pre" ]; then
+      sig_now="$(_get_file_signature_tuple "$lockdir" 2>/dev/null || true)"
+      if [ -z "$sig_now" ]; then
+        [ -L "$lockdir" ] && return "${BASH4LLM_ERR_SEC:-17}"
+        return 0
+      fi
+      _rest="${sig_now#*|}"
+      sig_now="${sig_now%%|*}|${_rest%%|*}"
+      [ "$sig_now" = "$sig_pre" ] || return 0
+    fi
+    if [ ! -L "$lockdir/owner.pid" ] && [ -f "$lockdir/owner.pid" ]; then
+      pid_recheck="$(cat -- "$lockdir/owner.pid" 2>/dev/null || true)"
+      pid_recheck="${pid_recheck//[[:space:]]/}"
+      if [[ "$pid_recheck" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid_recheck" 2>/dev/null; then
+        return 0
+      fi
+    fi
+
+    stale_mv="${lockdir}.stale.${BASHPID:-$$}.${RANDOM}.${RANDOM}"
+    if [ -e "$stale_mv" ] || [ -L "$stale_mv" ]; then
+      return 0
+    fi
     if mv -- "$lockdir" "$stale_mv" 2>/dev/null; then
+      # Post-mv verification: never delete if a concurrent live lockdir was moved
+      pid_alive=0
+      pid_recheck=""
+      ts_recheck=""
+      if [ -n "$sig_pre" ]; then
+        sig_post="$(_get_file_signature_tuple "$stale_mv" 2>/dev/null || true)"
+        if [ -n "$sig_post" ]; then
+          _rest="${sig_post#*|}"
+          sig_post="${sig_post%%|*}|${_rest%%|*}"
+        fi
+      fi
+      if [ ! -L "$stale_mv/owner.pid" ] && [ -f "$stale_mv/owner.pid" ]; then
+        pid_recheck="$(cat -- "$stale_mv/owner.pid" 2>/dev/null || true)"
+        pid_recheck="${pid_recheck//[[:space:]]/}"
+      fi
+      if [[ "$pid_recheck" =~ ^[1-9][0-9]*$ ]]; then
+        if kill -0 "$pid_recheck" 2>/dev/null; then
+          pid_alive=1
+        fi
+      else
+        if [ ! -L "$stale_mv/owner.ts" ] && [ -f "$stale_mv/owner.ts" ]; then
+          ts_recheck="$(cat -- "$stale_mv/owner.ts" 2>/dev/null || true)"
+          ts_recheck="${ts_recheck//[[:space:]]/}"
+        fi
+        if ! [[ "$ts_recheck" =~ ^[1-9][0-9]*$ ]]; then
+          ts_recheck="$(_file_mtime "$stale_mv" 2>/dev/null)" || ts_recheck=""
+        fi
+        now="$(date +%s 2>/dev/null || echo 0)"
+        if [[ "$now" =~ ^[1-9][0-9]*$ ]] && [[ "$ts_recheck" =~ ^[1-9][0-9]*$ ]] && [ $((now - ts_recheck)) -le "$stale_secs" ]; then
+          pid_alive=1
+        fi
+      fi
+      if { [ -n "$sig_pre" ] && [ "$sig_post" != "$sig_pre" ]; } || [ "$pid_alive" -eq 1 ]; then
+        restored=0
+        if [ ! -e "$lockdir" ] && [ ! -L "$lockdir" ] && mv -- "$stale_mv" "$lockdir" 2>/dev/null; then
+          restored=1
+        fi
+        if [ "$restored" -eq 0 ]; then
+          log_warn "SEC" "Concurrent lockdir race during stale recovery; leaving moved dir untouched: $stale_mv"
+        fi
+        return 0
+      fi
       rm -rf -- "$stale_mv" 2>/dev/null || true
     fi
   fi
@@ -2835,7 +3115,7 @@ lock_exec() {
     return "$rc"
   else
     local lockdir="${lockfile}.lockdir"
-    local start_time="" now="" acquired=0 my_pid="${BASHPID:-$$}" stale_rel=""
+    local start_time="" now="" acquired=0 my_pid="${BASHPID:-$$}" stale_rel="" _meta_ok=0 _lt=""
     start_time=$(date +%s 2>/dev/null || echo 0)
 
     while :; do
@@ -2843,12 +3123,26 @@ lock_exec() {
         log_error "SEC" "lockdir is a symlink: $lockdir. Aborting."
         return "${BASH4LLM_ERR_SEC:-17}"
       fi
-      if ( umask 077; mkdir "$lockdir" ) 2>/dev/null; then
-        (
+      if ( umask 077; mkdir -- "$lockdir" ) 2>/dev/null; then
+        _meta_ok=0
+        if (
           umask 077
-          printf '%s\012' "$my_pid" > "$lockdir/owner.pid"
-          printf '%s\012' "$(date +%s 2>/dev/null || echo 0)" > "$lockdir/owner.ts"
-        ) 2>/dev/null || true
+          _lt="$(date +%s)"
+          [[ "$_lt" =~ ^[1-9][0-9]*$ ]] || exit 1
+          printf '%s\012' "$_lt" > "$lockdir/owner.ts" || exit 1
+          printf '%s\012' "$my_pid" > "$lockdir/owner.pid" || exit 1
+        ); then
+          _meta_ok=1
+        fi
+        if [ "$_meta_ok" -ne 1 ]; then
+          rm -f -- "$lockdir/owner.pid" "$lockdir/owner.ts" 2>/dev/null || true
+          stale_rel="${lockdir}.fail.${my_pid}.${RANDOM}.${RANDOM}"
+          if [ ! -L "$lockdir" ] && [ ! -e "$stale_rel" ] && [ ! -L "$stale_rel" ] && mv -- "$lockdir" "$stale_rel" 2>/dev/null; then
+            rm -rf -- "$stale_rel" 2>/dev/null || true
+          fi
+          log_error "TMP" "failed to write lockdir metadata: $lockdir"
+          return "${BASH4LLM_ERR_TMP:-15}"
+        fi
         acquired=1
         break
       fi
@@ -2866,9 +3160,9 @@ lock_exec() {
         set -e
         "$@"
       ) || rc=$?
-      if [ -f "$lockdir/owner.pid" ] && [ "$(cat "$lockdir/owner.pid" 2>/dev/null || true)" = "$my_pid" ]; then
-        stale_rel="${lockdir}.rel.${my_pid}.${RANDOM}"
-        if mv -- "$lockdir" "$stale_rel" 2>/dev/null; then
+      if [ ! -L "$lockdir" ] && [ ! -L "$lockdir/owner.pid" ] && [ -f "$lockdir/owner.pid" ] && [ "$(cat -- "$lockdir/owner.pid" 2>/dev/null || true)" = "$my_pid" ]; then
+        stale_rel="${lockdir}.rel.${my_pid}.${RANDOM}.${RANDOM}"
+        if [ ! -e "$stale_rel" ] && [ ! -L "$stale_rel" ] && mv -- "$lockdir" "$stale_rel" 2>/dev/null; then
           rm -rf -- "$stale_rel" 2>/dev/null || true
         fi
       fi
@@ -2979,7 +3273,9 @@ extract_text_from_resp() {
   if [ -z "$resp_file" ]; then log_error "EXTRACT" "RESP path not set"; return 1; fi
   if [ -L "$resp_file" ]; then log_error "SEC" "Symbolic link detected on RESP path: $resp_file"; return "${BASH4LLM_ERR_SEC:-17}"; fi
   tmp_copy="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" resp_copy 2>/dev/null)" || return 1
-  if ! cp -f -P "$resp_file" "$tmp_copy" 2>/dev/null; then rm -f -- "$tmp_copy" 2>/dev/null || true; return 1; fi
+  local _sc_rc=0
+  _safe_copy_regular_file "$resp_file" "$tmp_copy" || _sc_rc=$?
+  if [ "$_sc_rc" -ne 0 ]; then rm -f -- "$tmp_copy" 2>/dev/null || true; return "$_sc_rc"; fi
   resp_file="$tmp_copy"
   if ! is_valid_json_file "$resp_file"; then rm -f -- "$tmp_copy" 2>/dev/null || true; log_warn "EXTRACT" "RESP missing, empty, or not valid JSON"; return 1; fi
   if _run_clean_env jq -e 'type=="object" and has("diagnostic") and .diagnostic==true' "$resp_file" >/dev/null 2>&1; then rm -f -- "$tmp_copy" 2>/dev/null || true; log_warn "EXTRACT" "RESP is diagnostic JSON; skipping text extraction"; return 2; fi
@@ -3393,16 +3689,37 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "$#" -gt 0 ]; then
           log_error "ARGS" "Usage: --print-model-file <provider>" 2
           exit 2
         fi
-        ;;  
+        ;;
       --print-model-file=*)
         prov="${arg#--print-model-file=}"
         printf '%s\n' "$(canonical_model_file "$prov")"
         exit 0
         ;;
-      --)
-        break
+      --delete-thread|--rename-thread|--title|--set-default|-m|--model|-f|--json-input|--template|--batch|--thread|--system|--ture|--temperature|--max|--out|--threshold|--validate-regex)
+        i=$((i+2))
+        continue
         ;;
-      --help|-h)
+      --thread-window)
+        _ni=$((i+1))
+        if [ "$_ni" -le "$#" ]; then
+          _next="${!_ni}"
+          if [ -n "$_next" ] && [ "${_next:0:1}" != "-" ]; then
+            i=$((i+2))
+            continue
+          fi
+        fi
+        ;;
+      --provider|--providers|--install-extras|--install-extra)
+        _ni=$((i+1))
+        if [ "$_ni" -le "$#" ]; then
+          _next="${!_ni}"
+          if [ "${_next:0:1}" != "-" ]; then
+            i=$((i+2))
+            continue
+          fi
+        fi
+        ;;
+      --|--help|-h|--version|--test|--run-all-test|--run-all-tests|--gui|--webapp)
         break
         ;;
       *)
@@ -3410,6 +3727,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "$#" -gt 0 ]; then
     esac
     i=$((i+1))
   done
+  unset _ni _next
 fi
 
 # umask 077 is applied in PRECORE_BOOT_DIR_PATH only when executed directly ($0).
@@ -3572,13 +3890,12 @@ EOF
     return "${BASH4LLM_ERR_TMP:-15}"
   fi
 
-  if ! cp -f -P "$PROVIDER_MODULE_PATH" "$staged_file" 2>/dev/null || [ -L "$staged_file" ] || [ ! -f "$staged_file" ]; then
-    rm -f "$staged_file" 2>/dev/null || true
+  if ! _safe_copy_regular_file "$PROVIDER_MODULE_PATH" "$staged_file" || [ -L "$staged_file" ] || [ ! -f "$staged_file" ]; then
+    rm -f -- "$staged_file" 2>/dev/null || true
     log_error "SEC" "Failed to create safe staging copy of provider module: $PROVIDER_MODULE_PATH"
     _provider_env_restore
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
-  chmod 600 "$staged_file" 2>/dev/null || true
 
   # Domain Integrity & Path Security Verification on the Staged Copy
   if ! verify_module_integrity "$staged_file" "$resolved_domain" "$logical_rel_path"; then
@@ -4121,12 +4438,11 @@ execute_isolated_hook() {
   # 2. Staging copy (reduces post-copy TOCTOU window; does not eliminate pre-copy kernel race without openat2) + Ed25519 manifest signature and SHA-256 check (D10 fail-closed)
   local staged_hook=""
   staged_hook="$(_tmpf file "$BASH4LLM_TMPDIR" "staged.hook.${module_name}" 2>/dev/null)" || return "${BASH4LLM_ERR_TMP:-15}"
-  if ! cp -f -P "$hook_file" "$staged_hook" 2>/dev/null || [ -L "$staged_hook" ] || [ ! -f "$staged_hook" ]; then
+  if ! _safe_copy_regular_file "$hook_file" "$staged_hook" || [ -L "$staged_hook" ] || [ ! -f "$staged_hook" ]; then
     rm -f -- "$staged_hook" 2>/dev/null || true
     log_error "SEC" "Failed to stage hook file safely: $hook_file"
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
-  chmod 600 "$staged_hook" 2>/dev/null || true
   if ! verify_module_integrity "$staged_hook" "vendor" "hooks/${module_name}.sh"; then
     rm -f -- "$staged_hook" 2>/dev/null || true
     log_error "SEC" "Cryptographic integrity validation failed for hook file: $hook_file. Aborting execution."
@@ -4809,18 +5125,32 @@ acquire_thread_lock() {
       return 15
     fi
   else
-    local lockdir="${thread_file}.concurrency.lockdir" my_pid="${BASHPID:-$$}"
+    local lockdir="${thread_file}.concurrency.lockdir" my_pid="${BASHPID:-$$}" _meta_ok=0 _lt="" stale_rel=""
     if [ -L "$lockdir" ]; then
       log_error "SEC" "thread lockdir is a symlink: $lockdir"
       return 15
     fi
     _lockdir_try_recover_stale "$lockdir" 15 || { log_error "SEC" "unsafe thread lockdir: $lockdir"; return 15; }
-    if ( umask 077; mkdir "$lockdir" ) 2>/dev/null; then
-      (
+    if ( umask 077; mkdir -- "$lockdir" ) 2>/dev/null; then
+      _meta_ok=0
+      if (
         umask 077
-        printf '%s\012' "$my_pid" > "$lockdir/owner.pid"
-        printf '%s\012' "$(date +%s 2>/dev/null || echo 0)" > "$lockdir/owner.ts"
-      ) 2>/dev/null || true
+        _lt="$(date +%s)"
+        [[ "$_lt" =~ ^[1-9][0-9]*$ ]] || exit 1
+        printf '%s\012' "$_lt" > "$lockdir/owner.ts" || exit 1
+        printf '%s\012' "$my_pid" > "$lockdir/owner.pid" || exit 1
+      ); then
+        _meta_ok=1
+      fi
+      if [ "$_meta_ok" -ne 1 ]; then
+        rm -f -- "$lockdir/owner.pid" "$lockdir/owner.ts" 2>/dev/null || true
+        stale_rel="${lockdir}.fail.${my_pid}.${RANDOM}.${RANDOM}"
+        if [ ! -L "$lockdir" ] && [ ! -e "$stale_rel" ] && [ ! -L "$stale_rel" ] && mv -- "$lockdir" "$stale_rel" 2>/dev/null; then
+          rm -rf -- "$stale_rel" 2>/dev/null || true
+        fi
+        log_error "THREAD" "failed to write thread lockdir metadata: $lockdir"
+        return 15
+      fi
       _B4L_HELD_THREAD_LOCKDIR="$lockdir"
       return 0
     else
@@ -4865,9 +5195,9 @@ release_thread_lock() {
     fi
     if [ -n "${_B4L_HELD_THREAD_LOCKDIR:-}" ] && [ "$_B4L_HELD_THREAD_LOCKDIR" = "$lockdir" ] && [ -d "$lockdir" ]; then
       local my_pid="${BASHPID:-$$}" stale_rel=""
-      if [ -f "$lockdir/owner.pid" ] && [ "$(cat "$lockdir/owner.pid" 2>/dev/null || true)" = "$my_pid" ]; then
-        stale_rel="${lockdir}.rel.${my_pid}.${RANDOM}"
-        if mv -- "$lockdir" "$stale_rel" 2>/dev/null; then
+      if [ ! -L "$lockdir/owner.pid" ] && [ -f "$lockdir/owner.pid" ] && [ "$(cat -- "$lockdir/owner.pid" 2>/dev/null || true)" = "$my_pid" ]; then
+        stale_rel="${lockdir}.rel.${my_pid}.${RANDOM}.${RANDOM}"
+        if [ ! -e "$stale_rel" ] && [ ! -L "$stale_rel" ] && mv -- "$lockdir" "$stale_rel" 2>/dev/null; then
           rm -rf -- "$stale_rel" 2>/dev/null || true
         fi
       fi
@@ -4882,10 +5212,14 @@ _thread_read_window_locked() {
   local tmpf="${3:-}"
   [ -n "$thread_file" ] || return 1
   [ -n "$tmpf" ] || return 1
+  if [ -L "$thread_file" ] || { [ -e "$thread_file" ] && [ ! -f "$thread_file" ]; } || [ -L "$tmpf" ]; then
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  [ -f "$thread_file" ] || return 1
 
   # Optimized O(1) tail read, bypassing redundant total scan
   if ! tail -n "$n" "$thread_file" 2>/dev/null > "$tmpf"; then
-    cp -f "$thread_file" "$tmpf" 2>/dev/null || true
+    _safe_copy_regular_file "$thread_file" "$tmpf" || return $?
   fi
 }
 
@@ -4893,9 +5227,9 @@ _thread_read_window_locked() {
 thread_read_window() {
   local tid="${1:-}" n="${2:-10}" out="${3:-}"
   local history_dir="${BASH4LLM_HISTORY_DIR:-$PWD/bash4llm.d/history}"
-  local thread_file="$history_dir/threads/${tid}.ndjson"
+  local thread_file="${history_dir%/}/threads/${tid}.ndjson"
   local tmpdir="${RUN_TMPDIR:-${BASH4LLM_TMPDIR:-$PWD/bash4llm.d/tmp}}"
-  local tmpf="" out_tmp="" line="" role="" content="" role_norm="" first="" msg_count=0 last_ts="" last_line="" meta_json=""
+  local tmpf="" out_tmp="" _trw_chk="" line="" role="" content="" role_norm="" first="" msg_count=0 last_ts="" last_line="" meta_json=""
 
   [ -n "$tid" ] || return 1
   [ -n "$out" ] || return 1
@@ -4905,32 +5239,55 @@ thread_read_window() {
     return 1
   fi
 
+  if [ -L "${history_dir%/}/threads" ] || { [ -e "${history_dir%/}/threads" ] && [ ! -d "${history_dir%/}/threads" ]; }; then
+    log_error "SEC" "Symbolic link or non-directory detected on threads dir: ${history_dir%/}/threads"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if [ -L "$thread_file" ] || { [ -e "$thread_file" ] && [ ! -f "$thread_file" ]; }; then
+    log_error "SEC" "Symbolic link or non-regular thread file detected: $thread_file"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if [ -L "$out" ] || { [ -e "$out" ] && [ ! -f "$out" ]; } || ! _verify_path_no_symlinks "$out" 1; then
+    log_error "SEC" "Symbolic link, unverifiable, or non-regular output path detected: $out"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+
   if ! is_truthy "${DRY_RUN:-0}"; then
-    safe_mkdir "${history_dir%/}/threads" 700
+    safe_mkdir "${history_dir%/}/threads" 700 || return $?
   fi
 
   if [[ ! "$n" =~ ^[0-9]+$ ]]; then n=10; fi
   if [ "$n" -le 0 ]; then n=10; fi
 
-  safe_mkdir "${tmpdir%/}" 700
+  safe_mkdir "${tmpdir%/}" 700 || return $?
   if ! is_truthy "${DRY_RUN:-0}"; then
-    if ! : > "${tmpdir%/}/.bash4llm_tmp_check" 2>/dev/null; then
+    _trw_chk="${tmpdir%/}/.bash4llm_tmp_check"
+    if [ -L "${tmpdir%/}" ] || [ -L "$_trw_chk" ] || { [ -e "$_trw_chk" ] && [ ! -f "$_trw_chk" ]; }; then
+      log_error "SEC" "Symbolic link or non-regular file detected on tmpdir probe path: $_trw_chk"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    if ! ( umask 077; : > "$_trw_chk" ) 2>/dev/null; then
       if [ "${DEBUG:-0}" -eq 1 ]; then
         dbg "thread_read_window: tmpdir not writable: $tmpdir"
       fi
       return 1
     else
-      rm -f "${tmpdir%/}/.bash4llm_tmp_check" 2>/dev/null || true
+      rm -f -- "$_trw_chk" 2>/dev/null || true
     fi
   fi
 
   tmpf="$(_tmpf file "$tmpdir" thread.read 2>/dev/null)" || { if [ "${DEBUG:-0}" -eq 1 ]; then dbg "thread_read_window: cannot create tmpf"; fi; return 1; }
 
   if [ -f "$thread_file" ]; then
+    local _trw_rc=0
     if is_truthy "${DRY_RUN:-0}"; then
-      _thread_read_window_locked "$thread_file" "$n" "$tmpf"
+      _thread_read_window_locked "$thread_file" "$n" "$tmpf" || _trw_rc=$?
     else
-      lock_exec "${thread_file}.lock" 5 -- _thread_read_window_locked "$thread_file" "$n" "$tmpf"
+      lock_exec "${thread_file}.lock" 5 -- _thread_read_window_locked "$thread_file" "$n" "$tmpf" || _trw_rc=$?
+    fi
+    if [ "$_trw_rc" -ne 0 ]; then
+      rm -f -- "$tmpf" 2>/dev/null || true
+      return "$_trw_rc"
     fi
   else
     if [ "${DEBUG:-0}" -eq 1 ]; then
@@ -4938,8 +5295,8 @@ thread_read_window() {
     fi
   fi
 
-  out_tmp="$(_tmpf file "$(dirname "$out")" out.tmp 2>/dev/null)" || { if [ "${DEBUG:-0}" -eq 1 ]; then dbg "thread_read_window: cannot create out_tmp"; fi; return 1; }
-  safe_mkdir "$(dirname "$out")" 700
+  safe_mkdir "$(dirname "$out")" 700 || { rm -f -- "$tmpf" 2>/dev/null || true; return $?; }
+  out_tmp="$(_tmpf file "$(dirname "$out")" out.tmp 2>/dev/null)" || { rm -f -- "$tmpf" 2>/dev/null || true; if [ "${DEBUG:-0}" -eq 1 ]; then dbg "thread_read_window: cannot create out_tmp"; fi; return 1; }
   : > "$out_tmp"
   chmod 600 "$out_tmp" 2>/dev/null || true
 
@@ -4958,15 +5315,18 @@ thread_read_window() {
     return 1
   fi
 
-  if mv -f "$out_tmp" "$out" 2>/dev/null; then
-    :
-  else
-    cp -f "$out_tmp" "$out" 2>/dev/null || true
-    rm -f "$out_tmp" 2>/dev/null || true
+  chmod 600 "$out_tmp" 2>/dev/null || { rm -f -- "$out_tmp" "$tmpf" 2>/dev/null || true; return 1; }
+  if [ -L "$out" ] || { [ -e "$out" ] && [ ! -f "$out" ]; }; then
+    rm -f -- "$out_tmp" "$tmpf" 2>/dev/null || true
+    log_error "SEC" "Symbolic link or non-regular output path detected: $out"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if ! mv -f -- "$out_tmp" "$out" 2>/dev/null; then
+    rm -f -- "$out_tmp" "$tmpf" 2>/dev/null || true
+    return 1
   fi
 
-  rm -f "$tmpf" 2>/dev/null || true
-  chmod 600 "$out" 2>/dev/null || true
+  rm -f -- "$tmpf" 2>/dev/null || true
 
   if [ -n "$tid" ] && ! is_truthy "${DRY_RUN:-0}"; then
     if ensure_run_tmpdir >/dev/null 2>&1; then
@@ -5046,30 +5406,74 @@ thread_append() {
     return 0
   fi
 
+  local _m_pid="${BASHPID:-$$}" _m_ts="" _m_ok=0 _m_fail=""
   if [ -n "${message_id:-}" ]; then
     marker_dir="${RUN_TMPDIR:-$BASH4LLM_TMPDIR}/thread-msg-${message_id}.lockdir"
-    if ( umask 077; mkdir "$marker_dir" ) 2>/dev/null; then
-      (
+    if [ -L "$marker_dir" ]; then
+      log_error "SEC" "Symbolic link detected on thread marker dir: $marker_dir"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    if ( umask 077; mkdir -- "$marker_dir" ) 2>/dev/null; then
+      _m_ok=0
+      if (
         umask 077
-        printf '%s\n' "$$" > "${marker_dir}/owner.pid"
-        printf '%s\n' "$(date +%s)" > "${marker_dir}/owner.ts"
-      ) 2>/dev/null || true
+        _m_ts="$(date +%s)"
+        [[ "$_m_ts" =~ ^[1-9][0-9]*$ ]] || exit 1
+        printf '%s\012' "$_m_ts" > "${marker_dir}/owner.ts" || exit 1
+        printf '%s\012' "$_m_pid" > "${marker_dir}/owner.pid" || exit 1
+      ); then
+        _m_ok=1
+      fi
+      if [ "$_m_ok" -ne 1 ]; then
+        rm -f -- "${marker_dir}/owner.pid" "${marker_dir}/owner.ts" 2>/dev/null || true
+        _m_fail="${marker_dir}.fail.${_m_pid}.${RANDOM}.${RANDOM}"
+        if [ ! -L "$marker_dir" ] && [ ! -e "$_m_fail" ] && [ ! -L "$_m_fail" ] && mv -- "$marker_dir" "$_m_fail" 2>/dev/null; then
+          rm -rf -- "$_m_fail" 2>/dev/null || true
+        fi
+        log_error "THREAD" "failed to write thread marker metadata: $marker_dir"
+        return "${BASH4LLM_ERR_TMP:-15}"
+      fi
       chmod 700 "$marker_dir" 2>/dev/null || true
       created_marker=1
     else
+      if [ -L "$marker_dir" ]; then
+        log_error "SEC" "Symbolic link detected on thread marker dir: $marker_dir"
+        return "${BASH4LLM_ERR_SEC:-17}"
+      fi
       if [ "${DEBUG:-0}" -eq 1 ]; then
         log_info "THREAD" "append skipped: marker exists for message_id $message_id"
       fi
       return 0
     fi
   else
-    marker_dir="${RUN_TMPDIR:-$BASH4LLM_TMPDIR}/run-$$-${RANDOM}.lockdir"
-    (
+    marker_dir="${RUN_TMPDIR:-$BASH4LLM_TMPDIR}/run-${_m_pid}-${RANDOM}-${RANDOM}.lockdir"
+    if [ -L "$marker_dir" ]; then
+      log_error "SEC" "Symbolic link detected on thread marker dir: $marker_dir"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    if ! ( umask 077; mkdir -- "$marker_dir" ) 2>/dev/null; then
+      log_error "THREAD" "failed to create thread marker dir: $marker_dir"
+      return "${BASH4LLM_ERR_TMP:-15}"
+    fi
+    _m_ok=0
+    if (
       umask 077
-      mkdir -p "$marker_dir"
-      printf '%s\n' "$$" > "${marker_dir}/owner.pid"
-      printf '%s\n' "$(date +%s)" > "${marker_dir}/owner.ts"
-    ) 2>/dev/null || true
+      _m_ts="$(date +%s)"
+      [[ "$_m_ts" =~ ^[1-9][0-9]*$ ]] || exit 1
+      printf '%s\012' "$_m_ts" > "${marker_dir}/owner.ts" || exit 1
+      printf '%s\012' "$_m_pid" > "${marker_dir}/owner.pid" || exit 1
+    ); then
+      _m_ok=1
+    fi
+    if [ "$_m_ok" -ne 1 ]; then
+      rm -f -- "${marker_dir}/owner.pid" "${marker_dir}/owner.ts" 2>/dev/null || true
+      _m_fail="${marker_dir}.fail.${_m_pid}.${RANDOM}.${RANDOM}"
+      if [ ! -L "$marker_dir" ] && [ ! -e "$_m_fail" ] && [ ! -L "$_m_fail" ] && mv -- "$marker_dir" "$_m_fail" 2>/dev/null; then
+        rm -rf -- "$_m_fail" 2>/dev/null || true
+      fi
+      log_error "THREAD" "failed to write thread marker metadata: $marker_dir"
+      return "${BASH4LLM_ERR_TMP:-15}"
+    fi
     chmod 700 "$marker_dir" 2>/dev/null || true
     created_marker=1
   fi
@@ -5119,15 +5523,40 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${BASH4LLM_SOURCE_ONLY:-0}" -ne 1 ] && !
 fi
 
 _thread_hash() {
-  local s="${1:-}" h=""
-  if command -v sha256sum >/dev/null 2>&1; then
-    h="$(printf '%s' "$s" | sha256sum 2>/dev/null | awk '{print $1}' || true)"
-  elif command -v openssl >/dev/null 2>&1; then
-    h="$(printf '%s' "$s" | openssl dgst -sha256 2>/dev/null | awk '{print $2}' || true)"
+  local s="${1:-}" h="" hash_bin=""
+  local -a _ps=()
+  if hash_bin="$(type -P sha256sum 2>/dev/null)" && [ -n "$hash_bin" ]; then
+    h="$(
+      if printf '%s' "$s" | _run_clean_env "$hash_bin" 2>/dev/null | _run_clean_env awk '{print $1}'; then
+        _ps=("${PIPESTATUS[@]}")
+      else
+        _ps=("${PIPESTATUS[@]}")
+      fi
+      [ "${#_ps[@]}" -eq 3 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ] && [ "${_ps[2]:-1}" -eq 0 ]
+    )" || return 1
+    [ -n "$h" ] || return 1
+  elif hash_bin="$(_resolve_openssl_bin "any" 2>/dev/null)" && [ -n "$hash_bin" ]; then
+    h="$(
+      if printf '%s' "$s" | _run_clean_env "$hash_bin" dgst -sha256 -r 2>/dev/null | _run_clean_env awk '{print $1}'; then
+        _ps=("${PIPESTATUS[@]}")
+      else
+        _ps=("${PIPESTATUS[@]}")
+      fi
+      [ "${#_ps[@]}" -eq 3 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ] && [ "${_ps[2]:-1}" -eq 0 ]
+    )" || return 1
+    [ -n "$h" ] || return 1
   else
-    h="$(printf '%s' "$s" | base64 | tr -d '\012' | cut -c1-64)"
+    h="$(
+      if printf '%s' "$s" | _run_clean_env base64 2>/dev/null | _run_clean_env tr -d '\012' | _run_clean_env cut -c1-64; then
+        _ps=("${PIPESTATUS[@]}")
+      else
+        _ps=("${PIPESTATUS[@]}")
+      fi
+      [ "${#_ps[@]}" -eq 4 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ] && [ "${_ps[2]:-1}" -eq 0 ] && [ "${_ps[3]:-1}" -eq 0 ]
+    )" || return 1
   fi
-  printf '%s' "${h:-}"
+  printf '%s' "$h"
+  return 0
 }
 
 thread_cache_key() {
@@ -5140,17 +5569,30 @@ thread_cache_key() {
 thread_cache_get() {
   local tid="${1:-}" params="${2:-}" out="${3:-}"
   local key="" file="" ts="" now="" ttl=""
+  [ -n "${THREAD_CACHE_DIR:-}" ] && [ -n "${THREAD_CACHE_DIR%/}" ] || return 1
+  if [ -L "${THREAD_CACHE_DIR%/}" ] || { [ -e "${THREAD_CACHE_DIR%/}" ] && [ ! -d "${THREAD_CACHE_DIR%/}" ]; } || ! _verify_path_no_symlinks "${THREAD_CACHE_DIR%/}" 1; then
+    log_error "SEC" "Symbolic link, unverifiable, or non-directory THREAD_CACHE_DIR: ${THREAD_CACHE_DIR}"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
   key="$(thread_cache_key "$tid" "$params")" || return 1
   file="${THREAD_CACHE_DIR%/}/${key}.cache"
+  if [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; then
+    log_error "SEC" "Symbolic link or non-regular thread cache file: $file"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
   if [ ! -f "$file" ]; then return 1; fi
   read -r ts < "$file" 2>/dev/null || ts=0
   now="$(date +%s)"
   if [ "$now" -ge "$ts" ]; then
-    rm -f "$file" 2>/dev/null || true
+    rm -f -- "$file" 2>/dev/null || true
     return 1
   fi
   if [ -n "$out" ]; then
-    tail -n +2 "$file" > "$out" 2>/dev/null || return 1
+    if [ -L "$out" ] || { [ -e "$out" ] && [ ! -f "$out" ]; } || ! _verify_path_no_symlinks "$out" 1; then
+      log_error "SEC" "Symbolic link, unverifiable, or non-regular thread cache output path: $out"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    ( umask 077; tail -n +2 "$file" > "$out" 2>/dev/null ) || return 1
   else
     tail -n +2 "$file" 2>/dev/null || return 0
   fi
@@ -5160,8 +5602,23 @@ thread_cache_get() {
 thread_cache_set() {
   local tid="${1:-}" params="${2:-}" ttl="${3:-300}" infile="${4:-}"
   local key="" file="" expiry="" now="" tmp_cache=""
+  [ -n "${THREAD_CACHE_DIR:-}" ] && [ -n "${THREAD_CACHE_DIR%/}" ] || return 1
+  if [ -L "${THREAD_CACHE_DIR%/}" ] || { [ -e "${THREAD_CACHE_DIR%/}" ] && [ ! -d "${THREAD_CACHE_DIR%/}" ]; } || ! _verify_path_no_symlinks "${THREAD_CACHE_DIR%/}" 1; then
+    log_error "SEC" "Symbolic link, unverifiable, or non-directory THREAD_CACHE_DIR: ${THREAD_CACHE_DIR}"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
   key="$(thread_cache_key "$tid" "$params")" || return 1
   file="${THREAD_CACHE_DIR%/}/${key}.cache"
+  if [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; then
+    log_error "SEC" "Symbolic link or non-regular thread cache file: $file"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if [ -n "$infile" ]; then
+    if [ -L "$infile" ] || { [ -e "$infile" ] && [ ! -f "$infile" ]; }; then
+      log_error "SEC" "Symbolic link or non-regular thread cache input file: $infile"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+  fi
   now="$(date +%s)"
   expiry=$((now + (ttl + 0)))
 
@@ -5170,21 +5627,25 @@ thread_cache_set() {
   if {
     printf '%s\n' "$expiry"
     if [ -n "$infile" ] && [ -f "$infile" ]; then
-      cat "$infile"
+      cat -- "$infile"
     else
       cat -
     fi
   } > "$tmp_cache" 2>/dev/null; then
-    chmod 600 "$tmp_cache" 2>/dev/null || true
-    if mv -f "$tmp_cache" "$file" 2>/dev/null; then
-      chmod 600 "$file" 2>/dev/null || true
+    chmod 600 "$tmp_cache" 2>/dev/null || { rm -f -- "$tmp_cache" 2>/dev/null || true; return 1; }
+    if [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; then
+      rm -f -- "$tmp_cache" 2>/dev/null || true
+      log_error "SEC" "Symbolic link or non-regular thread cache file: $file"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    if mv -f -- "$tmp_cache" "$file" 2>/dev/null; then
       return 0
     else
-      rm -f "$tmp_cache" 2>/dev/null || true
+      rm -f -- "$tmp_cache" 2>/dev/null || true
       return 1
     fi
   else
-    rm -f "$tmp_cache" 2>/dev/null || true
+    rm -f -- "$tmp_cache" 2>/dev/null || true
     return 1
   fi
 }
@@ -5192,11 +5653,25 @@ thread_cache_set() {
 thread_cache_invalidate() {
   local tid="${1:-}" params="${2:-}" key="" f=""
   if [ -z "$tid" ]; then return 1; fi
+  [ -n "${THREAD_CACHE_DIR:-}" ] && [ -n "${THREAD_CACHE_DIR%/}" ] || return 1
+  if [ -L "${THREAD_CACHE_DIR%/}" ] || { [ -e "${THREAD_CACHE_DIR%/}" ] && [ ! -d "${THREAD_CACHE_DIR%/}" ]; } || ! _verify_path_no_symlinks "${THREAD_CACHE_DIR%/}" 1; then
+    log_error "SEC" "Symbolic link, unverifiable, or non-directory THREAD_CACHE_DIR: ${THREAD_CACHE_DIR}"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
   if [ -n "$params" ]; then
     key="$(thread_cache_key "$tid" "$params")" || return 1
-    rm -f "${THREAD_CACHE_DIR%/}/${key}.cache" 2>/dev/null || true
+    f="${THREAD_CACHE_DIR%/}/${key}.cache"
+    if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then
+      log_error "SEC" "Symbolic link or non-regular thread cache file: $f"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    rm -f -- "$f" 2>/dev/null || true
   else
     for f in "${THREAD_CACHE_DIR%/}/${tid}|"*.cache; do
+      if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then
+        log_error "SEC" "Symbolic link or non-regular thread cache file: $f"
+        return "${BASH4LLM_ERR_SEC:-17}"
+      fi
       [ -e "$f" ] && rm -f -- "$f" 2>/dev/null || true
     done
   fi
@@ -5273,6 +5748,14 @@ _normalize_bool_env() {
 _normalize_bool_env
 
 _validate_runtime_params() {
+  case "${STREAM_MODE-0}" in
+    1|true|TRUE|True|yes|YES|Yes)    STREAM_MODE=1 ;;
+    ""|0|false|FALSE|False|no|NO|No) STREAM_MODE=0 ;;
+    *)
+      log_error "ARGS" "Invalid STREAM_MODE value (expected boolean 0/1/true/false/yes/no): ${STREAM_MODE}"
+      return "${BASH4LLM_ERR_TMP:-15}"
+      ;;
+  esac
   if [[ ! "${THRESHOLD:-}" =~ ^[0-9]{1,18}$ ]]; then
     log_error "ARGS" "Invalid THRESHOLD value (expected non-negative integer in bytes): ${THRESHOLD:-}"
     return "${BASH4LLM_ERR_TMP:-15}"
@@ -5495,6 +5978,14 @@ buildpayload_groq() {
     VALID_MESSAGES_JSON="${MESSAGES_JSON}"
   fi
   
+  if [ -n "${BUILD_MESSAGES_FILE:-}" ]; then
+    if [ -L "${BUILD_MESSAGES_FILE}" ] || { [ -e "${BUILD_MESSAGES_FILE}" ] && [ ! -f "${BUILD_MESSAGES_FILE}" ]; } || ! _verify_path_no_symlinks "${BUILD_MESSAGES_FILE}" 1; then
+      rm -f -- "$tmp_payload" 2>/dev/null || true
+      log_error "SEC" "Symbolic link, unverifiable, or non-regular BUILD_MESSAGES_FILE rejected: ${BUILD_MESSAGES_FILE}"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+  fi
+
   if [ -z "$VALID_MESSAGES_JSON" ] && [ -n "${BUILD_MESSAGES_FILE:-}" ] && is_valid_json_file "${BUILD_MESSAGES_FILE}"; then
     msgs_from_file="$(_run_clean_env jq -c '.messages // []' "$BUILD_MESSAGES_FILE" 2>/dev/null || true)"
     if printf '%s' "$msgs_from_file" | _run_clean_env jq -e 'type=="array" and (length>0)' >/dev/null 2>&1; then
@@ -5518,6 +6009,14 @@ buildpayload_groq() {
 
   if [ -n "${SYSTEM_PROMPT:-}" ]; then
     VALID_MESSAGES_JSON="$(_run_clean_env jq -c -n --argjson messages "$VALID_MESSAGES_JSON" --arg sys "$SYSTEM_PROMPT" '[{role:"system", content:$sys}] + $messages' 2>/dev/null)" || { rm -f -- "$tmp_payload" 2>/dev/null || true; log_error "PARSE" "Failed to prepend SYSTEM_PROMPT to messages"; return "${BASH4LLM_ERR_PARSE:-13}"; }
+  fi
+
+  if [ -z "${MODEL:-}" ] && [ -n "${BUILD_MESSAGES_FILE:-}" ]; then
+    if [ -L "${BUILD_MESSAGES_FILE}" ] || { [ -e "${BUILD_MESSAGES_FILE}" ] && [ ! -f "${BUILD_MESSAGES_FILE}" ]; }; then
+      rm -f -- "$tmp_payload" 2>/dev/null || true
+      log_error "SEC" "Symbolic link or non-regular BUILD_MESSAGES_FILE rejected: ${BUILD_MESSAGES_FILE}"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
   fi
 
   if [ -z "${MODEL:-}" ] && [ -n "${BUILD_MESSAGES_FILE:-}" ] && is_valid_json_file "${BUILD_MESSAGES_FILE}"; then
@@ -5643,11 +6142,23 @@ call_api_groq() {
   fi
 
   if [ -s "$tmp_resp" ]; then
-    mv -f "$tmp_resp" "$RESP" 2>/dev/null || cp -f "$tmp_resp" "$RESP" 2>/dev/null
-    chmod 600 "$RESP" 2>/dev/null || true
+    if [ -z "${RESP:-}" ]; then
+      rm -f -- "$tmp_resp" "$tmp_err" 2>/dev/null || true
+      return "$BASH4LLM_ERR_TMP"
+    fi
+    if [ -L "$RESP" ] || { [ -e "$RESP" ] && [ ! -f "$RESP" ]; } || ! _verify_path_no_symlinks "$RESP" 1; then
+      rm -f -- "$tmp_resp" "$tmp_err" 2>/dev/null || true
+      log_error "SEC" "Symbolic link, unverifiable, or non-regular RESP path detected: $RESP"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    chmod 600 "$tmp_resp" 2>/dev/null || { rm -f -- "$tmp_resp" "$tmp_err" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    if ! mv -f -- "$tmp_resp" "$RESP" 2>/dev/null; then
+      rm -f -- "$tmp_resp" "$tmp_err" 2>/dev/null || true
+      return "$BASH4LLM_ERR_TMP"
+    fi
   fi
 
-  rm -f "$tmp_resp" "$tmp_err" 2>/dev/null || true
+  rm -f -- "$tmp_resp" "$tmp_err" 2>/dev/null || true
 
   if [[ ! "$http_code" =~ ^[0-9]{3}$ ]] || [ "$((10#$http_code))" -lt 200 ] || [ "$((10#$http_code))" -ge 300 ]; then
     log_error "API" "HTTP Status code: ${http_code:-unknown}"
@@ -5696,8 +6207,13 @@ call_api_streaming_groq() {
   tmp_payload="${BASH4LLM_TMP_PAYLOAD:-${PAYLOAD:-}}"
   if [ -z "${tmp_payload:-}" ] || [ ! -s "$tmp_payload" ]; then
     log_error "CALL_STREAM" "Payload file missing or empty: ${tmp_payload:-<unset>}"
+    local _diag_resp="${RESP:-$RUN_TMPDIR/resp.json}"
+    if [ -L "$_diag_resp" ] || { [ -e "$_diag_resp" ] && [ ! -f "$_diag_resp" ]; } || ! _verify_path_no_symlinks "$_diag_resp" 1; then
+      log_error "SEC" "Symbolic link, unverifiable, or non-regular RESP path detected: $_diag_resp"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
     now_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    _run_clean_env jq -c -n --arg ts "$now_ts" --arg note "empty_payload" '{diagnostic:true, note:$note, time:$ts}' > "${RESP:-$RUN_TMPDIR/resp.json}" 2>/dev/null || true
+    ( umask 077; _run_clean_env jq -c -n --arg ts "$now_ts" --arg note "empty_payload" '{diagnostic:true, note:$note, time:$ts}' > "$_diag_resp" ) 2>/dev/null || true
     return 1
   fi
 
@@ -5823,14 +6339,27 @@ call_api_streaming_groq() {
       return "${BASH4LLM_ERR_PARSE:-13}"
     fi
     [ -z "${RESP:-}" ] && RESP="${RUN_TMPDIR%/}/resp.json"
-    safe_mkdir "$(dirname "$RESP")" 700
-    resp_json_tmp="$(_tmpf file "$RUN_TMPDIR" resp.json 2>/dev/null)" || { rm -f "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    if [ -L "$RESP" ] || { [ -e "$RESP" ] && [ ! -f "$RESP" ]; } || ! _verify_path_no_symlinks "$RESP" 1; then
+      rm -f -- "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
+      log_error "SEC" "Symbolic link, unverifiable, or non-regular RESP path detected: $RESP"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    safe_mkdir "$(dirname "$RESP")" 700 || { rm -f -- "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true; return $?; }
+    resp_json_tmp="$(_tmpf file "$RUN_TMPDIR" resp.json 2>/dev/null)" || { rm -f -- "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
     if ! _run_clean_env jq -c -n --rawfile content "$stream_buf" --arg model "${MODEL:-unknown}" '{id:"stream-mode-b", object:"chat.completion", created:0, model:$model, choices:[{index:0, message:{role:"assistant", content:$content}, finish_reason:"stop"}]}' > "$resp_json_tmp" 2>/dev/null; then
-      rm -f "$resp_json_tmp" "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
+      rm -f -- "$resp_json_tmp" "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
       return "${BASH4LLM_ERR_PARSE:-13}"
     fi
-    mv -f "$resp_json_tmp" "$RESP" 2>/dev/null || cp -f "$resp_json_tmp" "$RESP" 2>/dev/null
-    chmod 600 "$RESP" 2>/dev/null || true
+    chmod 600 "$resp_json_tmp" 2>/dev/null || { rm -f -- "$resp_json_tmp" "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    if [ -L "$RESP" ] || { [ -e "$RESP" ] && [ ! -f "$RESP" ]; }; then
+      rm -f -- "$resp_json_tmp" "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
+      log_error "SEC" "Symbolic link or non-regular RESP path detected: $RESP"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    if ! mv -f -- "$resp_json_tmp" "$RESP" 2>/dev/null; then
+      rm -f -- "$resp_json_tmp" "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
+      return "$BASH4LLM_ERR_TMP"
+    fi
     cat "$stream_buf"
     rm -f "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$resp_json_tmp" 2>/dev/null || true
     now_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -5954,9 +6483,15 @@ call_api_streaming_groq() {
       end
     ' "$resp_chunks" > "$resp_json_tmp" 2>/dev/null || true
   else
-    resp_json_tmp="$(_tmpf file "$RUN_TMPDIR" resp.json 2>/dev/null)"
+    resp_json_tmp="$(_tmpf file "$RUN_TMPDIR" resp.json 2>/dev/null)" || { rm -f -- "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
     if _run_clean_env jq -e . "$resp_raw" >/dev/null 2>&1; then
-      cp -f "$resp_raw" "$resp_json_tmp" 2>/dev/null || true
+      local _sr_rc=0
+      _safe_copy_regular_file "$resp_raw" "$resp_json_tmp" || _sr_rc=$?
+      if [ "$_sr_rc" -ne 0 ]; then
+        rm -f -- "$resp_json_tmp" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
+        [ "$_sr_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ] && return "${BASH4LLM_ERR_SEC:-17}"
+        return "$BASH4LLM_ERR_TMP"
+      fi
     fi
   fi
 
@@ -5964,16 +6499,29 @@ call_api_streaming_groq() {
 
   resp_tmp="$resp_json_tmp"
   [ -z "${RESP:-}" ] && RESP="${RUN_TMPDIR%/}/resp.json"
-  safe_mkdir "$(dirname "$RESP")" 700
+  if [ -L "${RESP}" ] || { [ -e "${RESP}" ] && [ ! -f "${RESP}" ]; } || ! _verify_path_no_symlinks "${RESP}" 1; then
+    rm -f -- "$resp_tmp" "$curl_err_log" 2>/dev/null || true
+    log_error "SEC" "Symbolic link, unverifiable, or non-regular RESP path detected: ${RESP}"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  safe_mkdir "$(dirname "$RESP")" 700 || { rm -f -- "$resp_tmp" "$curl_err_log" 2>/dev/null || true; return $?; }
 
-  : > "${RESP}" 2>/dev/null || true
+  ( umask 077; : > "${RESP}" ) 2>/dev/null || true
 
   if [ -s "$resp_tmp" ]; then
-    mv -f "$resp_tmp" "${RESP}" 2>/dev/null || cp -f "$resp_tmp" "${RESP}" 2>/dev/null
-    chmod 600 "${RESP}" 2>/dev/null || true
+    chmod 600 "$resp_tmp" 2>/dev/null || { rm -f -- "$resp_tmp" "$curl_err_log" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    if [ -L "${RESP}" ] || { [ -e "${RESP}" ] && [ ! -f "${RESP}" ]; }; then
+      rm -f -- "$resp_tmp" "$curl_err_log" 2>/dev/null || true
+      log_error "SEC" "Symbolic link or non-regular RESP path detected: ${RESP}"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    if ! mv -f -- "$resp_tmp" "${RESP}" 2>/dev/null; then
+      rm -f -- "$resp_tmp" "$curl_err_log" 2>/dev/null || true
+      return "$BASH4LLM_ERR_TMP"
+    fi
   fi
 
-  rm -f "$resp_tmp" "$curl_err_log" 2>/dev/null || true
+  rm -f -- "$resp_tmp" "$curl_err_log" 2>/dev/null || true
 
   if [ -s "${RESP}" ] && _run_clean_env jq -e '.error // empty' "${RESP}" >/dev/null 2>&1; then
     now_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -6456,7 +7004,8 @@ _lock_security_guards() {
               _b4l_is_tmpdir_readonly \
               _is_valid_b64_rfc4648 \
               _get_file_signature_tuple \
-              _get_file_signature 2>/dev/null || true
+              _get_file_signature \
+              _safe_copy_regular_file 2>/dev/null || true
   readonly BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT BASH4LLM_HEAD_C_BIN 2>/dev/null || true
 }
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
@@ -6618,7 +7167,7 @@ _copy_dir_no_symlinks_no_secrets() {
       mkdir -p "$dp" 2>/dev/null && chmod 700 "$dp" 2>/dev/null || true
     elif [ -f "$sp" ] && [ -r "$sp" ]; then
       mkdir -p "$(dirname "$dp")" 2>/dev/null && chmod 700 "$(dirname "$dp")" 2>/dev/null || true
-      cp -f -P "$sp" "$dp" 2>/dev/null && chmod 600 "$dp" 2>/dev/null || true
+      _safe_copy_regular_file "$sp" "$dp" || true
     fi
   done
 }
@@ -6641,7 +7190,14 @@ build_payload_from_vars() {
     _copy_dir_no_symlinks_no_secrets "${BASH4LLM_MODELS_DIR:-}" "$_dr_root/models" 0
     if [ -n "${BUILD_MESSAGES_FILE:-}" ] && [ ! -L "$BUILD_MESSAGES_FILE" ] && [ -f "$BUILD_MESSAGES_FILE" ] && [ -r "$BUILD_MESSAGES_FILE" ]; then
       _dr_bmf="$_dr_root/tmp/run/messages.json"
-      cp -f -P "$BUILD_MESSAGES_FILE" "$_dr_bmf" 2>/dev/null && chmod 600 "$_dr_bmf" 2>/dev/null || _dr_bmf=""
+      local _bmf_rc=0
+      _safe_copy_regular_file "$BUILD_MESSAGES_FILE" "$_dr_bmf" || _bmf_rc=$?
+      if [ "$_bmf_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+        rm -rf -- "$_dr_root" "$_dr_meta" 2>/dev/null || true
+        return "${BASH4LLM_ERR_SEC:-17}"
+      elif [ "$_bmf_rc" -ne 0 ]; then
+        _dr_bmf=""
+      fi
     fi
     (
       set +e
@@ -6756,12 +7312,14 @@ build_payload_from_vars() {
         mv -f "$_dest_payload" "${_dest_payload}${_ext}" 2>/dev/null || { rm -f "$_dest_payload" 2>/dev/null || true; rm -rf -- "$_dr_root" 2>/dev/null || true; return "${BASH4LLM_ERR_TMP:-15}"; }
         _dest_payload="${_dest_payload}${_ext}"
       fi
-      if ! cp -f -P "$_rp_c" "$_dest_payload" 2>/dev/null; then
-        rm -f "$_dest_payload" 2>/dev/null || true
+      local _dp_rc=0
+      _safe_copy_regular_file "$_rp_c" "$_dest_payload" || _dp_rc=$?
+      if [ "$_dp_rc" -ne 0 ]; then
+        rm -f -- "$_dest_payload" 2>/dev/null || true
         rm -rf -- "$_dr_root" 2>/dev/null || true
+        [ "$_dp_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ] && return "${BASH4LLM_ERR_SEC:-17}"
         return "${BASH4LLM_ERR_TMP:-15}"
       fi
-      chmod 600 "$_dest_payload" 2>/dev/null || true
       PAYLOAD="$_dest_payload"
       export PAYLOAD
     fi
@@ -6876,9 +7434,11 @@ detect_empty_edge_case() {
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
   tmp_copy="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" resp_copy 2>/dev/null)" || return 1
-  if ! cp -f -P "$resp" "$tmp_copy" 2>/dev/null; then
+  local _dc_rc=0
+  _safe_copy_regular_file "$resp" "$tmp_copy" || _dc_rc=$?
+  if [ "$_dc_rc" -ne 0 ]; then
     rm -f -- "$tmp_copy" 2>/dev/null || true
-    return 1
+    return "$_dc_rc"
   fi
   resp="$tmp_copy"
 
@@ -7110,12 +7670,16 @@ finalize_and_output() {
         fi
         local staged_san=""
         staged_san="$(_tmpf file "$BASH4LLM_TMPDIR" "staged.san" 2>/dev/null)" || return "${BASH4LLM_ERR_TMP:-15}"
-        if ! cp -f -P "$sanitizer_script" "$staged_san" 2>/dev/null || [ -L "$staged_san" ] || [ ! -f "$staged_san" ]; then
+        if ! _safe_copy_regular_file "$sanitizer_script" "$staged_san" || [ -L "$staged_san" ] || [ ! -f "$staged_san" ]; then
           rm -f -- "$staged_san" 2>/dev/null || true
           log_error "SEC" "Failed to stage output sanitizer safely: $sanitizer_script"
           return "${BASH4LLM_ERR_SEC:-17}"
         fi
-        chmod 700 "$staged_san" 2>/dev/null || true
+        chmod 700 "$staged_san" 2>/dev/null || {
+          rm -f -- "$staged_san" 2>/dev/null || true
+          log_error "SEC" "Failed to set executable permissions on staged output sanitizer: $staged_san"
+          return "${BASH4LLM_ERR_SEC:-17}"
+        }
         if ! verify_module_integrity "$staged_san" "vendor" "security/output-sanitizer.sh"; then
           rm -f -- "$staged_san" 2>/dev/null || true
           log_error "SEC" "Output sanitizer failed integrity or Ed25519 signature verification: $sanitizer_script"
@@ -7167,8 +7731,11 @@ finalize_and_output() {
     fi
     if [ -n "$resp_file" ] && [ -f "$resp_file" ]; then
       tmp_copy="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" resp_copy 2>/dev/null)" || return "$BASH4LLM_ERR_TMP"
-      if ! cp -f -P "$resp_file" "$tmp_copy" 2>/dev/null; then
+      local _rf_rc=0
+      _safe_copy_regular_file "$resp_file" "$tmp_copy" || _rf_rc=$?
+      if [ "$_rf_rc" -ne 0 ]; then
         rm -f -- "$tmp_copy" 2>/dev/null || true
+        [ "$_rf_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ] && return "${BASH4LLM_ERR_SEC:-17}"
         return "$BASH4LLM_ERR_TMP"
       fi
       resp_file="$tmp_copy"
@@ -7441,9 +8008,20 @@ perform_request_once() {
             return "${BASH4LLM_ERR_PARSE:-13}"
           fi
         else
-          cp -f "$val_raw" "$val_buf" 2>/dev/null || : > "$val_buf"
+          chmod 600 "$val_raw" 2>/dev/null || {
+            rm -f -- "$val_raw" "$val_buf" 2>/dev/null || true
+            log_error "SYNTAX_VAL" "Failed to secure validation buffer before move."
+            release_thread_lock
+            return "${BASH4LLM_ERR_PARSE:-13}"
+          }
+          if ! mv -f -- "$val_raw" "$val_buf" 2>/dev/null; then
+            rm -f -- "$val_raw" "$val_buf" 2>/dev/null || true
+            log_error "SYNTAX_VAL" "Failed to move validation buffer."
+            release_thread_lock
+            return "${BASH4LLM_ERR_PARSE:-13}"
+          fi
         fi
-        rm -f "$val_raw" 2>/dev/null || true
+        rm -f -- "$val_raw" 2>/dev/null || true
         if ! _validate_response_syntax_file "$val_buf"; then
           rm -f "$val_buf" 2>/dev/null || true
           log_error "SYNTAX_VAL" "Response failed syntax validation."
@@ -7918,7 +8496,7 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
                  _resolve_openssl_bin \
                  _get_file_signature_tuple \
                  _probe_head_c_candidate _init_head_subsystem _has_head_c_bin _b4l_is_tmpdir_readonly \
-                 _is_valid_b64_rfc4648 _locked_refresh_models_from_b64 \
+                 _is_valid_b64_rfc4648 _locked_refresh_models_from_b64 _safe_copy_regular_file \
                  diagnose_tls_connection emit_json_diagnostics _cleanup_sourced_env 2>/dev/null || true
     unset BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT BASH4LLM_HEAD_C_BIN _B4L_PATH_ERR_REASON 2>/dev/null || true
   }
@@ -8497,10 +9075,14 @@ fi
 
 # 3. Persist provider ONLY after successful module load (excluding list commands)
 if [ -n "${PROVIDER_CLI:-}" ] && [ "$PROVIDER_CLI" != "list" ] && [ "${PROVIDER_INTERACTIVE:-0}" -eq 0 ] && ! is_truthy "${DRY_RUN:-0}"; then
-  if ! ensure_config_dir; then
+  _ec_rc=0
+  ensure_config_dir || _ec_rc=$?
+  if [ "$_ec_rc" -ne 0 ]; then
+    [ "$_ec_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ] && exit "${BASH4LLM_ERR_SEC:-17}"
     log_error "PROVIDER" "cannot persist provider selection: config dir unavailable."
     exit "$BASH4LLM_ERR_TMP"
   fi
+  unset _ec_rc
   target_provider_file="$(canonical_provider_file)"
   printf '%s\012' "$PROVIDER_CLI" | atomic_write "$target_provider_file" 10 || {
     log_error "PROVIDER" "cannot persist provider selection to ${target_provider_file}."
@@ -8729,6 +9311,22 @@ if is_truthy "${INSTALL_EXTRAS:-0}"; then
     log_error "SEC" "Extras source, destination, or parent path must not be a symbolic link"
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
+  _src_vns=0
+  _verify_path_no_symlinks "$SRC_DIR" 0 || _src_vns=$?
+  if [ "$_src_vns" -eq 1 ]; then
+    log_error "SEC" "Extras source path contains a symbolic link or is unverifiable: ${SRC_DIR}"
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  elif [ "$_src_vns" -eq 2 ]; then
+    log_error "EXTRAS" "Source directory does not exist or is invalid: ${SRC_DIR}"
+    exit "$BASH4LLM_ERR_TMP"
+  elif [ "$_src_vns" -ne 0 ]; then
+    log_error "SEC" "Extras source path verification failed: ${SRC_DIR}"
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if ! _verify_path_no_symlinks "$DEST_PARENT" 1 || ! _verify_path_no_symlinks "$DEST_DIR" 1; then
+    log_error "SEC" "Extras destination or parent path contains a symbolic link or is unverifiable: ${DEST_DIR}"
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
   SRC_BASE=""
   DEST_BASE=""
   [ -d "$SRC_DIR" ] && SRC_BASE="$(cd "$SRC_DIR" >/dev/null 2>&1 && pwd -P || true)"
@@ -8788,10 +9386,6 @@ if is_truthy "${INSTALL_EXTRAS:-0}"; then
     log_error "SEC" "Unsafe symlink, special file, or scan failure in staged extras."
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
-  find "$stage_dir" -type d -exec chmod 700 {} + 2>/dev/null || true
-  find "$stage_dir" -type f -exec chmod 600 {} + 2>/dev/null || true
-  chmod 700 "$stage_dir/security/output-sanitizer.sh" "$stage_dir/chat/tui-repl.sh" "$stage_dir/gui-py/gui-py.sh" 2>/dev/null || true
-  find "$stage_dir/test" -type f -name "*.sh" -exec chmod 700 {} + 2>/dev/null || true
 
   # 3. Verify Ed25519 signature, manifest syntax, SHA-256 digests, and closed allowlist (D10/INT-14)
   if ! (
@@ -8849,19 +9443,72 @@ if is_truthy "${INSTALL_EXTRAS:-0}"; then
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
 
+  # 3b. Apply least-privilege permissions strictly AFTER verification succeeds (fail-closed)
+  # Limitation: shell-level TOCTOU remains against concurrent same-UID or root processes.
+  if ! find "$stage_dir" -type d -exec chmod 700 {} +; then
+    rm -rf -- "$stage_dir" 2>/dev/null || true
+    stage_dir=""
+    log_error "SEC" "Failed to apply directory permissions on verified staged extras."
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if ! find "$stage_dir" -type f -exec chmod 600 {} +; then
+    rm -rf -- "$stage_dir" 2>/dev/null || true
+    stage_dir=""
+    log_error "SEC" "Failed to apply file permissions on verified staged extras."
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  for _exec_rel in security/output-sanitizer.sh chat/tui-repl.sh gui-py/gui-py.sh; do
+    _exec_p="${stage_dir}/${_exec_rel}"
+    if [ -f "$_exec_p" ]; then
+      if [ -L "$_exec_p" ] || ! chmod 700 "$_exec_p"; then
+        rm -rf -- "$stage_dir" 2>/dev/null || true
+        stage_dir=""
+        log_error "SEC" "Failed to apply executable permissions to staged extra: ${_exec_rel}"
+        exit "${BASH4LLM_ERR_SEC:-17}"
+      fi
+    fi
+  done
+  if [ -d "${stage_dir}/test" ]; then
+    if [ -L "${stage_dir}/test" ] || ! find "${stage_dir}/test" -type f -name "*.sh" -exec chmod 700 {} +; then
+      rm -rf -- "$stage_dir" 2>/dev/null || true
+      stage_dir=""
+      log_error "SEC" "Failed to apply executable permissions to staged test scripts."
+      exit "${BASH4LLM_ERR_SEC:-17}"
+    fi
+  fi
+
   # 4. Atomic swap into DEST_BASE with rollback on failure
+  # Limitation: shell-level TOCTOU remains against concurrent same-UID or root
+  # processes between the pre-mv check and mv (pure Bash lacks renameat2/RENAME_NOREPLACE).
   backup_dir=""
+  if [ -L "$DEST_BASE" ]; then
+    rm -rf -- "$stage_dir" 2>/dev/null || true
+    stage_dir=""
+    log_error "SEC" "Destination path became a symbolic link before commit: ${DEST_BASE}"
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
   if [ -e "$DEST_BASE" ]; then
-    backup_dir="$(mktemp -d "${DEST_PARENT}/.extras-bak.XXXXXX" 2>/dev/null || true)"
-    [ -n "$backup_dir" ] || { rm -rf -- "$stage_dir" 2>/dev/null || true; log_error "TMP" "Failed to create backup directory"; exit "$BASH4LLM_ERR_TMP"; }
-    if ! mv "$DEST_BASE" "$backup_dir/prev" 2>/dev/null; then
+    backup_dir="$( ( umask 077; mktemp -d "${DEST_PARENT}/.extras-bak.XXXXXX" ) 2>/dev/null || true)"
+    [ -n "$backup_dir" ] || { rm -rf -- "$stage_dir" 2>/dev/null || true; stage_dir=""; log_error "TMP" "Failed to create backup directory"; exit "$BASH4LLM_ERR_TMP"; }
+    if ! mv -- "$DEST_BASE" "$backup_dir/prev" 2>/dev/null; then
       rm -rf -- "$stage_dir" "$backup_dir" 2>/dev/null || true
+      stage_dir=""
       log_error "EXTRAS" "Failed to prepare existing extras directory for atomic swap."
       exit "$BASH4LLM_ERR_TMP"
     fi
   fi
-  if ! mv "$stage_dir" "$DEST_BASE" 2>/dev/null; then
-    [ -n "$backup_dir" ] && [ -d "$backup_dir/prev" ] && mv "$backup_dir/prev" "$DEST_BASE" 2>/dev/null || true
+  if [ -e "$DEST_BASE" ] || [ -L "$DEST_BASE" ]; then
+    rm -rf -- "$stage_dir" 2>/dev/null || true
+    stage_dir=""
+    if [ -n "$backup_dir" ]; then
+      log_error "SEC" "Destination path appeared or became a symlink before commit (fail-closed): ${DEST_BASE} (previous backup preserved at ${backup_dir}/prev)"
+    else
+      log_error "SEC" "Destination path appeared or became a symlink before commit (fail-closed): ${DEST_BASE}"
+    fi
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if ! mv -- "$stage_dir" "$DEST_BASE" 2>/dev/null; then
+    [ -n "$backup_dir" ] && [ -d "$backup_dir/prev" ] && [ ! -e "$DEST_BASE" ] && [ ! -L "$DEST_BASE" ] && mv -- "$backup_dir/prev" "$DEST_BASE" 2>/dev/null || true
     rm -rf -- "$stage_dir" "$backup_dir" 2>/dev/null || true
     stage_dir=""
     log_error "EXTRAS" "Failed to commit verified extras directory."
@@ -8883,11 +9530,19 @@ if [ "${INIT_THREAD:-0}" -eq 1 ]; then
     exit "$BASH4LLM_ERR_TMP"
   fi
 
-  safe_mkdir "$BASH4LLM_HISTORY_DIR/threads" 700
-  thread_file="${BASH4LLM_HISTORY_DIR}/threads/${THREAD_ID}.ndjson"
+  if [ -L "${BASH4LLM_HISTORY_DIR%/}/threads" ] || { [ -e "${BASH4LLM_HISTORY_DIR%/}/threads" ] && [ ! -d "${BASH4LLM_HISTORY_DIR%/}/threads" ]; }; then
+    log_error "SEC" "Symbolic link or non-directory detected on threads dir: ${BASH4LLM_HISTORY_DIR%/}/threads"
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  safe_mkdir "${BASH4LLM_HISTORY_DIR%/}/threads" 700
+  thread_file="${BASH4LLM_HISTORY_DIR%/}/threads/${THREAD_ID}.ndjson"
+  if [ -L "$thread_file" ] || { [ -e "$thread_file" ] && [ ! -f "$thread_file" ]; }; then
+    log_error "SEC" "Symbolic link or non-regular thread file rejected: $thread_file"
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
   if [ ! -f "$thread_file" ]; then
-    ( umask 077; : > "$thread_file" )
-    chmod 600 "$thread_file"
+    ( umask 077; : > "$thread_file" ) || { log_error "THREAD" "failed to create thread file: $thread_file"; exit "${BASH4LLM_ERR_TMP:-15}"; }
+    chmod 600 "$thread_file" || { log_error "THREAD" "failed to set permissions on thread file: $thread_file"; exit "${BASH4LLM_ERR_TMP:-15}"; }
   fi
 
   lock_exec "$HISTORY_LOCK" 10 -- _thread_meta_and_index_locked "$THREAD_ID" "$thread_file" "true" "Thread ${THREAD_ID:0:8}" \
@@ -8960,10 +9615,14 @@ EOF
 
   prev_provider="$PROVIDER"
 
-  if ! ensure_config_dir; then
+  _ec_rc=0
+  ensure_config_dir || _ec_rc=$?
+  if [ "$_ec_rc" -ne 0 ]; then
+    [ "$_ec_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ] && exit "${BASH4LLM_ERR_SEC:-17}"
     log_error "PROVIDER" "cannot persist provider selection: config dir unavailable."
     exit "$BASH4LLM_ERR_TMP"
   fi
+  unset _ec_rc
 
   target_provider_file="$(canonical_provider_file)"
   if ! printf '%s\n' "$chosen" | atomic_write "$target_provider_file" 10; then
@@ -9588,17 +10247,41 @@ if [ -n "$BATCH_FILE" ]; then
 
       ensure_run_tmpdir || { log_error "THREAD" "cannot create run tmpdir"; exit "$BASH4LLM_ERR_TMP"; }
       BUILD_MESSAGES_FILE="${RUN_TMPDIR%/}/thread-${THREAD_ID}-messages.json"
+      if [ -L "${BUILD_MESSAGES_FILE}" ] || { [ -e "${BUILD_MESSAGES_FILE}" ] && [ ! -f "${BUILD_MESSAGES_FILE}" ]; } || ! _verify_path_no_symlinks "${BUILD_MESSAGES_FILE}" 1; then
+        log_error "SEC" "Symbolic link, unverifiable, or non-regular BUILD_MESSAGES_FILE rejected: ${BUILD_MESSAGES_FILE}"
+        exit "${BASH4LLM_ERR_SEC:-17}"
+      fi
       export BUILD_MESSAGES_FILE
 
       if [ "${_engine_available:-0}" -eq 1 ]; then
-        if ! session_engine_build_window "$THREAD_ID" "$THREAD_WINDOW" "${BASH4LLM_SESSION_TARGET_BYTES:-}" "$BUILD_MESSAGES_FILE" 2>/dev/null; then
+        _se_rc=0
+        session_engine_build_window "$THREAD_ID" "$THREAD_WINDOW" "${BASH4LLM_SESSION_TARGET_BYTES:-}" "$BUILD_MESSAGES_FILE" 2>/dev/null || _se_rc=$?
+        if [ "$_se_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+          exit "${BASH4LLM_ERR_SEC:-17}"
+        elif [ "$_se_rc" -ne 0 ]; then
           log_warn "THREAD" "session_engine_build_window failed; falling back to legacy thread_read_window"
-          thread_read_window "$THREAD_ID" "$THREAD_WINDOW" "$BUILD_MESSAGES_FILE" 2>/dev/null || log_warn "THREAD" "legacy thread_read_window also failed"
+          _trw_b_rc=0
+          thread_read_window "$THREAD_ID" "$THREAD_WINDOW" "$BUILD_MESSAGES_FILE" || _trw_b_rc=$?
+          if [ "$_trw_b_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+            exit "${BASH4LLM_ERR_SEC:-17}"
+          elif [ "$_trw_b_rc" -ne 0 ]; then
+            log_warn "THREAD" "legacy thread_read_window also failed"
+          fi
         fi
       else
-        thread_read_window "$THREAD_ID" "$THREAD_WINDOW" "$BUILD_MESSAGES_FILE" 2>/dev/null || log_warn "THREAD" "legacy thread_read_window failed"
+        _trw_b_rc=0
+        thread_read_window "$THREAD_ID" "$THREAD_WINDOW" "$BUILD_MESSAGES_FILE" || _trw_b_rc=$?
+        if [ "$_trw_b_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+          exit "${BASH4LLM_ERR_SEC:-17}"
+        elif [ "$_trw_b_rc" -ne 0 ]; then
+          log_warn "THREAD" "legacy thread_read_window failed"
+        fi
       fi
 
+      if [ -L "${BUILD_MESSAGES_FILE}" ] || { [ -e "${BUILD_MESSAGES_FILE}" ] && [ ! -f "${BUILD_MESSAGES_FILE}" ]; }; then
+        log_error "SEC" "Symbolic link or non-regular BUILD_MESSAGES_FILE rejected: ${BUILD_MESSAGES_FILE}"
+        exit "${BASH4LLM_ERR_SEC:-17}"
+      fi
       if [ ! -f "${BUILD_MESSAGES_FILE:-}" ] || [ "$(_run_clean_env jq -r '.messages | length' "$BUILD_MESSAGES_FILE" 2>/dev/null || echo 0)" -eq 0 ]; then
         ( umask 077; _run_clean_env jq -n --arg role "user" --arg content "${CONTENT:-}" '{messages:[{role:$role,content:$content}] }' > "${BUILD_MESSAGES_FILE}" )
       fi
@@ -9697,19 +10380,35 @@ if [ "$STREAM_MODE" -eq 1 ]; then
 
     ensure_run_tmpdir || { log_error "THREAD" "cannot create run tmpdir"; exit "$BASH4LLM_ERR_TMP"; }
     BUILD_MESSAGES_FILE="$RUN_TMPDIR/thread-${THREAD_ID}-messages.json"
+    if [ -L "$BUILD_MESSAGES_FILE" ] || { [ -e "$BUILD_MESSAGES_FILE" ] && [ ! -f "$BUILD_MESSAGES_FILE" ]; } || ! _verify_path_no_symlinks "$BUILD_MESSAGES_FILE" 1; then
+      log_error "SEC" "Symbolic link, unverifiable, or non-regular BUILD_MESSAGES_FILE rejected: $BUILD_MESSAGES_FILE"
+      exit "${BASH4LLM_ERR_SEC:-17}"
+    fi
 
     if [ "${_engine_available:-0}" -eq 1 ]; then
-      if ! session_engine_build_window "$THREAD_ID" "$THREAD_WINDOW" "${BASH4LLM_SESSION_TARGET_BYTES:-}" "$BUILD_MESSAGES_FILE"; then
+      _se_rc=0
+      session_engine_build_window "$THREAD_ID" "$THREAD_WINDOW" "${BASH4LLM_SESSION_TARGET_BYTES:-}" "$BUILD_MESSAGES_FILE" || _se_rc=$?
+      if [ "$_se_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+        exit "${BASH4LLM_ERR_SEC:-17}"
+      elif [ "$_se_rc" -ne 0 ]; then
         log_warn "THREAD" "session_engine_build_window failed; falling back to legacy thread_read_window"
-        if ! thread_read_window "$THREAD_ID" "$THREAD_WINDOW" "$BUILD_MESSAGES_FILE"; then
+        _trw_s_rc=0
+        thread_read_window "$THREAD_ID" "$THREAD_WINDOW" "$BUILD_MESSAGES_FILE" || _trw_s_rc=$?
+        if [ "$_trw_s_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+          exit "${BASH4LLM_ERR_SEC:-17}"
+        elif [ "$_trw_s_rc" -ne 0 ]; then
           log_warn "THREAD" "failed to read thread window for $THREAD_ID"
-          rm -f "$BUILD_MESSAGES_FILE" 2>/dev/null || true
+          rm -f -- "$BUILD_MESSAGES_FILE" 2>/dev/null || true
         fi
       fi
     else
-      if ! thread_read_window "$THREAD_ID" "$THREAD_WINDOW" "$BUILD_MESSAGES_FILE"; then
+      _trw_s_rc=0
+      thread_read_window "$THREAD_ID" "$THREAD_WINDOW" "$BUILD_MESSAGES_FILE" || _trw_s_rc=$?
+      if [ "$_trw_s_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+        exit "${BASH4LLM_ERR_SEC:-17}"
+      elif [ "$_trw_s_rc" -ne 0 ]; then
         log_warn "THREAD" "failed to read thread window for $THREAD_ID"
-        rm -f "$BUILD_MESSAGES_FILE" 2>/dev/null || true
+        rm -f -- "$BUILD_MESSAGES_FILE" 2>/dev/null || true
       fi
     fi
 
@@ -9792,22 +10491,38 @@ if [ -n "${THREAD_ID:-}" ]; then
 
   ensure_run_tmpdir || { log_error "THREAD" "cannot create run tmpdir"; exit "$BASH4LLM_ERR_TMP"; }
   BUILD_MESSAGES_FILE="$RUN_TMPDIR/thread-${THREAD_ID}-messages.json"
+  if [ -L "$BUILD_MESSAGES_FILE" ] || { [ -e "$BUILD_MESSAGES_FILE" ] && [ ! -f "$BUILD_MESSAGES_FILE" ]; } || ! _verify_path_no_symlinks "$BUILD_MESSAGES_FILE" 1; then
+    log_error "SEC" "Symbolic link, unverifiable, or non-regular BUILD_MESSAGES_FILE rejected: $BUILD_MESSAGES_FILE"
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
 
   if [ "${_engine_available:-0}" -eq 1 ]; then
-    if ! session_engine_build_window "$THREAD_ID" "$THREAD_WINDOW" "${BASH4LLM_SESSION_TARGET_BYTES:-}" "$BUILD_MESSAGES_FILE"; then
+    _se_rc=0
+    session_engine_build_window "$THREAD_ID" "$THREAD_WINDOW" "${BASH4LLM_SESSION_TARGET_BYTES:-}" "$BUILD_MESSAGES_FILE" || _se_rc=$?
+    if [ "$_se_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+      exit "${BASH4LLM_ERR_SEC:-17}"
+    elif [ "$_se_rc" -ne 0 ]; then
       log_warn "THREAD" "session_engine_build_window failed; falling back to legacy thread_read_window"
-      if ! thread_read_window "$THREAD_ID" "$THREAD_WINDOW" "$BUILD_MESSAGES_FILE"; then
+      _trw_n_rc=0
+      thread_read_window "$THREAD_ID" "$THREAD_WINDOW" "$BUILD_MESSAGES_FILE" || _trw_n_rc=$?
+      if [ "$_trw_n_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+        exit "${BASH4LLM_ERR_SEC:-17}"
+      elif [ "$_trw_n_rc" -ne 0 ]; then
         log_warn "THREAD" "failed to read thread window for $THREAD_ID"
-        rm -f "$BUILD_MESSAGES_FILE" 2>/dev/null || true
+        rm -f -- "$BUILD_MESSAGES_FILE" 2>/dev/null || true
       fi
     fi
   else
-    if ! thread_read_window "$THREAD_ID" "$THREAD_WINDOW" "$BUILD_MESSAGES_FILE"; then
+    _trw_n_rc=0
+    thread_read_window "$THREAD_ID" "$THREAD_WINDOW" "$BUILD_MESSAGES_FILE" || _trw_n_rc=$?
+    if [ "$_trw_n_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+      exit "${BASH4LLM_ERR_SEC:-17}"
+    elif [ "$_trw_n_rc" -ne 0 ]; then
       log_warn "THREAD" "failed to read thread window for $THREAD_ID"
-      rm -f "$BUILD_MESSAGES_FILE" 2>/dev/null || true
+      rm -f -- "$BUILD_MESSAGES_FILE" 2>/dev/null || true
     fi
   fi
-      
+
   export BUILD_MESSAGES_FILE
 fi
 
