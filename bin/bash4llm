@@ -720,11 +720,32 @@ emit_json_diagnostics() {
     return 0
   fi
   esc_status="${status_type//\\/\\\\}"; esc_status="${esc_status//\"/\\\"}"
+  esc_status="$(printf '%s' "$esc_status" | LC_ALL=C tr '\000-\037\177' ' ')"
   esc_reason="${reason_code//\\/\\\\}"; esc_reason="${esc_reason//\"/\\\"}"
+  esc_reason="$(printf '%s' "$esc_reason" | LC_ALL=C tr '\000-\037\177' ' ')"
   esc_msg="${msg//\\/\\\\}"; esc_msg="${esc_msg//\"/\\\"}"
-  esc_msg="${esc_msg//$'\015'/ }"; esc_msg="${esc_msg//$'\012'/ }"; esc_msg="${esc_msg//$'\011'/ }"
+  esc_msg="$(printf '%s' "$esc_msg" | LC_ALL=C tr '\000-\037\177' ' ')"
   printf '{"bash4llm_status":"%s","code":%d,"reason":"%s","message":"%s","timestamp":"%s"}\012' \
     "$esc_status" "$err_code" "$esc_reason" "$esc_msg" "$now_ts" >&2
+}
+
+_log_append() {
+  local level="${1:-INFO}" code="${2:-INFO}" msg="${3:-}"
+  local logf="${BASH4LLM_LOG:-}" clean_code="" clean_msg=""
+  [ -n "$logf" ] || return 0
+  if [ -L "$logf" ] || { [ -e "$logf" ] && [ ! -f "$logf" ]; }; then
+    return 1
+  fi
+  if type _verify_path_no_symlinks >/dev/null 2>&1; then
+    _verify_path_no_symlinks "$logf" 1 || return 1
+  fi
+  clean_code="$(printf '%s' "$code" | LC_ALL=C tr '\000-\037\177' ' ')"
+  clean_msg="$(printf '%s' "$msg" | LC_ALL=C tr '\000-\037\177' ' ')"
+  (
+    umask 077
+    printf '%s %s %s %s\012' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$level" "$clean_code" "$clean_msg" >> "$logf"
+  ) 2>/dev/null || return 1
+  return 0
 }
 
 log_prefix() { printf '%s: ' "$SCRIPT_NAME"; }
@@ -740,7 +761,7 @@ log_info() {
       printf '%s%sINFO%s: %s: %s\012' "$(log_prefix)" "${C_GREEN}" "${C_RST}" "$code" "$msg" >&2
     fi
   fi
-  if [ -n "$BASH4LLM_LOG" ]; then printf '%s INFO %s %s\012' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$code" "$msg" >>"$BASH4LLM_LOG" 2>/dev/null || true; fi
+  _log_append "INFO" "$code" "$msg" || true
 }
 
 log_warn() {
@@ -750,7 +771,7 @@ log_warn() {
   else
     printf '%s%sWARN%s: %s: %s\012' "$(log_prefix)" "${C_BYELLOW}" "${C_RST}" "$code" "$msg" >&2
   fi
-  if [ -n "$BASH4LLM_LOG" ]; then printf '%s WARN %s %s\012' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$code" "$msg" >>"$BASH4LLM_LOG" 2>/dev/null || true; fi
+  _log_append "WARN" "$code" "$msg" || true
 }
 
 log_error() {
@@ -775,7 +796,7 @@ log_error() {
   else
     printf '%s%sERROR%s: %s: %s\n' "$(log_prefix)" "${C_RED}" "${C_RST}" "$code" "$msg" >&2
   fi
-  if [ -n "$BASH4LLM_LOG" ]; then printf '%s ERROR %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$code" "$msg" >>"$BASH4LLM_LOG" 2>/dev/null || true; fi
+  _log_append "ERROR" "$code" "$msg" || true
 }
 
 log_info_user() {
@@ -789,9 +810,7 @@ log_info_user() {
       printf '%s%sINFO%s: %s: %s\012' "$(log_prefix)" "${C_GREEN}" "${C_RST}" "$code" "$msg" >&2
     fi
   fi
-  if [ -n "$BASH4LLM_LOG" ]; then
-    printf '%s INFO_USER %s %s\012' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$code" "$msg" >>"$BASH4LLM_LOG" 2>/dev/null || true
-  fi
+  _log_append "INFO_USER" "$code" "$msg" || true
 }
 
 dbg() {
@@ -1605,10 +1624,38 @@ _check_config_file_safe() {
 
 _is_protected_env_name() {
   case "${1:-}" in
-    PATH|HOME|IFS|PWD|TMPDIR|LANG|LC_ALL|LC_CTYPE|TERM|NO_COLOR|USER|LOGNAME|SHELL|BASH4LLM_DIR|BASH4LLM_TMPDIR|RUN_TMPDIR|BASH4LLM_EXTRAS_DIR|BASH4LLM_CONFIG_DIR|BASH4LLM_MODELS_DIR|BASH4LLM_HISTORY_DIR|MODELS_FILE|PROVIDER|MODEL)
+    PATH|HOME|IFS|PWD|TMPDIR|LANG|LC_ALL|LC_CTYPE|TERM|NO_COLOR|USER|LOGNAME|SHELL|\
+    BASH_ENV|ENV|CDPATH|GLOBIGNORE|SHELLOPTS|BASHOPTS|PS4|BASH_*|LD_*|DYLD_*|_*|\
+    BASH4LLM_DIR|BASH4LLM_TMPDIR|RUN_TMPDIR|BASH4LLM_EXTRAS_DIR|BASH4LLM_LOCAL_EXTRAS_DIR|\
+    BASH4LLM_CONFIG_DIR|BASH4LLM_MODELS_DIR|BASH4LLM_HISTORY_DIR|BASH4LLM_RUN_DIR|\
+    BASH4LLM_LOCKS_DIR|BASH4LLM_RATES_DIR|PROVIDERS_DIR|LOCAL_PROVIDERS_DIR|\
+    BASH4LLM_PROVIDER_URL|BASH4LLM_API_URL|BASH4LLM_API_KEY|\
+    BASH4LLM_DECRYPTED_VAULT_JSON|BASH4LLM_VAULT_PASS|\
+    MODELS_FILE|PROVIDER|MODEL)
       return 0 ;;
     *) return 1 ;;
   esac
+}
+
+# Resolves and validates PROVIDER_API_ENV_<prov> override (fail-closed rc=17 if invalid/protected).
+_resolve_provider_api_env_var() {
+  local prov="${1:-}" prov_id="" envvar="" custom_var="" custom_env=""
+  [ -n "$prov" ] || return 1
+  envvar="$(provider_api_env_var_name "$prov")"
+  prov_id="${prov//[!a-zA-Z0-9_]/_}"
+  custom_var="PROVIDER_API_ENV_${prov_id}"
+  if [[ "$custom_var" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] && declare -p "$custom_var" >/dev/null 2>&1; then
+    custom_env="${!custom_var:-}"
+  fi
+  if [ -n "${custom_env:-}" ]; then
+    if [[ ! "$custom_env" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] || _is_protected_env_name "$custom_env"; then
+      log_error "SEC" "Rejected disallowed variable name in ${custom_var}: ${custom_env}"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    envvar="$custom_env"
+  fi
+  printf '%s' "$envvar"
+  return 0
 }
 
 _strip_secret_vars() {
@@ -2076,23 +2123,16 @@ _verify_manifest_signature() {
 # --------------------------------------------------
 ensure_api_key_for_provider() {
   local prov="${1:-}"
-  local envvar="" current_key="" input_key="" custom_var="" custom_env="" prompt_msg="" read_success=0
+  local envvar="" current_key="" input_key="" custom_env="" _rpae_rc=0 prompt_msg="" read_success=0
   local key_source="none" env_key_found=""
   [ -n "$prov" ] || return 1
   envvar="$(provider_api_env_var_name "$prov")"
-  custom_var="PROVIDER_API_ENV_${prov}"
-  
-  if [ -n "${custom_var:-}" ] && declare -p "$custom_var" >/dev/null 2>&1; then
-    custom_env="${!custom_var:-}"
+  custom_env="$(_resolve_provider_api_env_var "$prov")" || _rpae_rc=$?
+  if [ "$_rpae_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+    return "${BASH4LLM_ERR_SEC:-17}"
   fi
-
-  if [ -n "${custom_env:-}" ]; then
-    custom_env="${custom_env//[!a-zA-Z0-9_]/}"
-    if [[ "$custom_env" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] && ! _is_protected_env_name "$custom_env"; then
-      if declare -p "$custom_env" >/dev/null 2>&1; then
-        envvar="$custom_env"
-      fi
-    fi
+  if [ "$_rpae_rc" -eq 0 ] && [ -n "$custom_env" ] && [ "$custom_env" != "$envvar" ] && declare -p "$custom_env" >/dev/null 2>&1; then
+    envvar="$custom_env"
   fi
   
   if declare -p "$envvar" >/dev/null 2>&1; then
@@ -2630,15 +2670,40 @@ if [ "$BASH4LLM_VAULT_ENABLED" -eq 1 ] && [ -n "$_b4l_vault_extras_base" ]; then
       log_error "SEC" "Refusing to load unsafe or unreadable OpenSSL helper module: $_BASH4LLM_OPENSSL_HELPER"
       if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_SEC:-17}"; else return "${BASH4LLM_ERR_SEC:-17}"; fi
     fi
-    # Verify module integrity (path security, Ed25519 manifest signature, SHA-256) before sourcing (D10/B-11 fail-closed)
-    if ! verify_module_integrity "$_BASH4LLM_OPENSSL_HELPER" "vendor" "security/openssl-helper.sh"; then
+    # Stage and verify module integrity (path security, Ed25519 manifest signature, SHA-256) before sourcing (D10/B-11 fail-closed)
+    if ! validate_path_security "$_BASH4LLM_OPENSSL_HELPER"; then
+      log_error "SEC" "Path security check failed for OpenSSL helper module: $_BASH4LLM_OPENSSL_HELPER"
+      if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_SEC:-17}"; else return "${BASH4LLM_ERR_SEC:-17}"; fi
+    fi
+    if [ -z "${BASH4LLM_TMPDIR:-}" ] || [ -L "${BASH4LLM_TMPDIR%/}" ] || [ ! -d "$BASH4LLM_TMPDIR" ] || [ ! -w "$BASH4LLM_TMPDIR" ]; then
+      log_error "SEC" "BASH4LLM_TMPDIR unavailable or unsafe for staging OpenSSL helper module"
+      if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_SEC:-17}"; else return "${BASH4LLM_ERR_SEC:-17}"; fi
+    fi
+    _b4l_ossl_staged="$( ( umask 077; mktemp "${BASH4LLM_TMPDIR%/}/.staged.ossl.XXXXXX" ) 2>/dev/null || true)"
+    if [ -z "$_b4l_ossl_staged" ] || ! _safe_copy_regular_file "$_BASH4LLM_OPENSSL_HELPER" "$_b4l_ossl_staged" || [ -L "$_b4l_ossl_staged" ] || [ ! -f "$_b4l_ossl_staged" ]; then
+      [ -n "$_b4l_ossl_staged" ] && [ ! -L "$_b4l_ossl_staged" ] && rm -f -- "$_b4l_ossl_staged" 2>/dev/null || true
+      unset _b4l_ossl_staged
+      log_error "SEC" "Failed to stage OpenSSL helper module safely: $_BASH4LLM_OPENSSL_HELPER"
+      if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_SEC:-17}"; else return "${BASH4LLM_ERR_SEC:-17}"; fi
+    fi
+    if ! verify_module_integrity "$_b4l_ossl_staged" "vendor" "security/openssl-helper.sh"; then
+      rm -f -- "$_b4l_ossl_staged" 2>/dev/null || true
+      unset _b4l_ossl_staged
       log_error "SEC" "Refusing to load untrusted OpenSSL helper module: $_BASH4LLM_OPENSSL_HELPER"
       if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_SEC:-17}"; else return "${BASH4LLM_ERR_SEC:-17}"; fi
     fi
-    if ! bash -n "$_BASH4LLM_OPENSSL_HELPER" >/dev/null 2>&1 || ! . "$_BASH4LLM_OPENSSL_HELPER" 2>/dev/null; then
+    _b4l_ossl_ok=1
+    if ! bash -n "$_b4l_ossl_staged" >/dev/null 2>&1 || ! . "$_b4l_ossl_staged" 2>/dev/null; then
+      _b4l_ossl_ok=0
+    fi
+    rm -f -- "$_b4l_ossl_staged" 2>/dev/null || true
+    unset _b4l_ossl_staged
+    if [ "$_b4l_ossl_ok" -ne 1 ]; then
+      unset _b4l_ossl_ok
       log_error "SEC" "Failed to validate or source verified OpenSSL helper module: $_BASH4LLM_OPENSSL_HELPER"
       if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_SEC:-17}"; else return "${BASH4LLM_ERR_SEC:-17}"; fi
     fi
+    unset _b4l_ossl_ok
     if [ "${BASH4LLM_OPENSSL_ACTIVE:-0}" -eq 1 ]; then
       export BASH4LLM_OPENSSL_ACTIVE
     fi
@@ -2996,11 +3061,12 @@ stage_b64() {
     return 1
   fi
 
-  tmp_b64="$(_tmpf file "$BASH4LLM_TMPDIR" .groq-b64 2>/dev/null)" || {
+  tmp_b64="$( ( umask 077; mktemp "${workdir%/}/.groq-b64.XXXXXX" ) 2>/dev/null || true)"
+  if [ -z "$tmp_b64" ]; then
     [ "$tmp_local_is_temp" -eq 1 ] && rm -f -- "$tmp_local" 2>/dev/null || true
     log_error "STAGE" "failed to allocate tmp_b64"
     return 1
-  }
+  fi
 
   if b64encode < "$tmp_local" > "$tmp_b64" && [ -s "$tmp_b64" ]; then
     :
@@ -3939,6 +4005,8 @@ _resolve_provider_module_path() {
     # Detect shadowing conflict and warn user
     if { [ -L "$vendor_path" ] || [ -e "$vendor_path" ]; } && { [ -L "$local_path" ] || [ -e "$local_path" ]; }; then
       log_warn "PROVIDER" "Local provider shadows vendor provider. Using vendor provider. Use '--provider local:${name}' or '--provider vendor:${name}' to disambiguate."
+    elif [ "$name" = "groq" ] && { [ -L "$vendor_path" ] || [ -e "$vendor_path" ] || [ -L "$local_path" ] || [ -e "$local_path" ]; }; then
+      log_warn "PROVIDER" "External provider module shadows builtin 'groq'. Use '--provider builtin:groq' to force builtin."
     fi
 
     # Fallback order for implicit syntax: 1. Vendor -> 2. Local -> 3. Builtin
@@ -3978,14 +4046,19 @@ load_provider_module() {
 $resolved
 EOF
 
-  if [ "${LOADED_PROVIDER_NAME:-}" = "$provider" ] && [ "${PROVIDER_MODULE_LOADED:-0}" -eq 1 ]; then
+  if [ "${LOADED_PROVIDER_NAME:-}" = "$provider" ] && [ "${LOADED_PROVIDER_DOMAIN:-}" = "$resolved_domain" ] && [ "${PROVIDER_MODULE_LOADED:-0}" -eq 1 ]; then
     PROVIDER="$provider"
     sync_models_file_path "$provider"
     _provider_env_restore
     return 0
   fi
 
+  if [ "$provider" = "groq" ] && [ "$resolved_domain" != "builtin" ]; then
+    log_warn "PROVIDER" "Loading ${resolved_domain} module for 'groq' instead of builtin (use '--provider builtin:groq' to force builtin)."
+  fi
+
   LOADED_PROVIDER_NAME="$provider"
+  LOADED_PROVIDER_DOMAIN="$resolved_domain"
   PROVIDER="$provider"
   PROVIDER_MODULE_LOADED=0
 
@@ -4011,12 +4084,12 @@ EOF
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
 
-  # Mandatory Ed25519 manifest signature for vendor domain (D10 fail-closed)
+  # Vendor domain requires BASH4LLM_EXTRAS_DIR; Ed25519 manifest signature is verified on snapshot in verify_module_integrity()
   if [ "$resolved_domain" = "vendor" ]; then
     local vendor_extras_base="${BASH4LLM_EXTRAS_DIR:-}"
     vendor_extras_base="${vendor_extras_base%/}"
-    if [ -z "$vendor_extras_base" ] || ! _verify_manifest_signature "${vendor_extras_base}/manifest.sha256"; then
-      log_error "SEC" "Manifest signature verification failed for vendor domain"
+    if [ -z "$vendor_extras_base" ]; then
+      log_error "SEC" "BASH4LLM_EXTRAS_DIR is empty for vendor provider domain"
       _provider_env_restore
       return "${BASH4LLM_ERR_SEC:-17}"
     fi
@@ -4061,26 +4134,11 @@ EOF
       set -e
       trap 'rm -f "$dump_file.before.$$" "$dump_file.after.$$" "$dump_file.funcs.$$" 2>/dev/null' EXIT
 
-      exec 3>&- 3<&- 2>/dev/null || true
-      _b4l_v="" _b4l_ref=""
-      while IFS= read -r _b4l_v; do
-        case "$_b4l_v" in
-          PROVIDER_API_ENV_*)
-            _b4l_ref="${!_b4l_v:-}"
-            if [[ "$_b4l_ref" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
-              case "$_b4l_ref" in
-                dump_file|staged_file|provider|PATH|HOME|IFS|PWD|BASH4LLM_TMPDIR|BASH4LLM_EXTRAS_DIR) ;;
-                *) unset "$_b4l_ref" 2>/dev/null || true ;;
-              esac
-            fi
-            unset "$_b4l_v" 2>/dev/null || true
-            ;;
-          *_API_KEY|*_KEY|*_TOKEN|*_SECRET|*_PASS|*_PASSWORD|GROQ_*|_B4L_RT_CTX|BASH4LLM_DECRYPTED_VAULT_JSON)
-            unset "$_b4l_v" 2>/dev/null || true
-            ;;
-        esac
-      done < <(compgen -v)
-      unset _b4l_v _b4l_ref 2>/dev/null || true
+      exec 3>&- 3<&- 8>&- 2>/dev/null || true
+      _strip_secret_vars
+      unset -f "buildpayload_${provider}" "call_api_${provider}" "call_api_streaming_${provider}" \
+               "refresh_models_${provider}" "validate_model_${provider}" "validate_key_${provider}" \
+               "auto_select_model_${provider}" "normalize_model_${provider}" 2>/dev/null || true
       declare -F | awk '{print $3}' | sort > "$dump_file.before.$$" 2>/dev/null || true
       . "$staged_file"
       declare -F | awk '{print $3}' | sort > "$dump_file.after.$$" 2>/dev/null || true
@@ -4090,10 +4148,8 @@ EOF
       req2="call_api_${provider}"
       for f in "$req1" "$req2"; do
         if ! grep -xq -- "$f" "$dump_file.funcs.$$" 2>/dev/null; then
-          if ! type "$f" >/dev/null 2>&1; then
-            log_error "PROVIDER" "Provider '$provider' missing required function: $f"
-            exit 99
-          fi
+          log_error "PROVIDER" "Provider '$provider' missing required function: $f"
+          exit 99
         fi
       done
 
@@ -4341,12 +4397,22 @@ rotate_history() {
 
 save_to_history() {
   local content="${1:-}"
-  local filename="" tmpf="" dest="" lockfile="" rc=""
-  filename="$(date +%Y%m%d-%H%M%S)-groq-output-$$.txt"
+  local filename="" tmpf="" dest="" lockfile="" rc="" _sh_ts="" _sh_seq=0
+  safe_mkdir "$BASH4LLM_HISTORY_DIR" 700 || return $?
+  if [ -L "${BASH4LLM_HISTORY_DIR%/}" ]; then
+    log_error "SEC" "Symbolic link detected on history dir: $BASH4LLM_HISTORY_DIR"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  _sh_ts="$(date +%Y%m%d-%H%M%S)"
+  filename="${_sh_ts}-groq-output-$$-${RANDOM}.txt"
+  dest="${BASH4LLM_HISTORY_DIR%/}/$filename"
+  while [ -e "$dest" ] || [ -L "$dest" ]; do
+    _sh_seq=$((_sh_seq + 1))
+    filename="${_sh_ts}-groq-output-$$-${RANDOM}-${_sh_seq}.txt"
+    dest="${BASH4LLM_HISTORY_DIR%/}/$filename"
+  done
 
-  safe_mkdir "$BASH4LLM_HISTORY_DIR" 700
-
-  tmpf="$(_tmpf file "$BASH4LLM_HISTORY_DIR" groq-out 2>/dev/null)"
+  tmpf="$( ( umask 077; mktemp "${BASH4LLM_HISTORY_DIR%/}/.groq-out.XXXXXX" ) 2>/dev/null || true)"
   if [ -z "$tmpf" ]; then
     log_error "HISTORYFAIL" "save_to_history: cannot allocate tmp file in $BASH4LLM_HISTORY_DIR"
     return "$BASH4LLM_ERR_TMP"
@@ -4358,7 +4424,6 @@ save_to_history() {
     return "$BASH4LLM_ERR_TMP"
   fi
 
-  dest="$BASH4LLM_HISTORY_DIR/$filename"
   lockfile="$HISTORY_LOCK"
 
   chmod 600 "$tmpf" 2>/dev/null || {
@@ -5082,7 +5147,8 @@ _thread_state_write_unlocked() {
     log_error "SEC" "Symbolic link detected on thread ui_state file: $target"
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
-  tmp="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" tstate 2>/dev/null)" || return "${BASH4LLM_ERR_TMP:-15}"
+  tmp="$( ( umask 077; mktemp "${dir%/}/.tstate.XXXXXX" ) 2>/dev/null || true)"
+  [ -n "$tmp" ] || return "${BASH4LLM_ERR_TMP:-15}"
   if ! printf '%s' "$content" > "$tmp" 2>/dev/null; then
     rm -f -- "$tmp" 2>/dev/null || true
     return "${BASH4LLM_ERR_TMP:-15}"
@@ -5191,7 +5257,14 @@ thread_delete_core() {
   local idx_file="${BASH4LLM_CONFIG_DIR%/}/ui_state/threads/index.json"
   local tmp_idx="" del_rc=0
 
-  tmp_idx="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" idx_del 2>/dev/null)" || return "$BASH4LLM_ERR_TMP"
+  local _td_idx_dir=""
+  _td_idx_dir="$(dirname -- "$idx_file")"
+  if [ -d "$_td_idx_dir" ] && [ ! -L "$_td_idx_dir" ]; then
+    tmp_idx="$( ( umask 077; mktemp "${_td_idx_dir%/}/.idx-del.XXXXXX" ) 2>/dev/null || true)"
+  else
+    tmp_idx="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" idx_del 2>/dev/null || true)"
+  fi
+  [ -n "$tmp_idx" ] || return "$BASH4LLM_ERR_TMP"
 
   lock_exec "$HISTORY_LOCK" 10 -- _thread_delete_locked "$tid" "$thread_file" "$meta_file" "$idx_file" "$tmp_idx" || del_rc=$?
   rm -f -- "$tmp_idx" 2>/dev/null || true
@@ -5255,7 +5328,8 @@ thread_rename_core() {
   local tmp_meta="" msg_count=0 last_ts="" last_line=""
   local thread_file="${THREAD_DIR:-${BASH4LLM_HISTORY_DIR:-.}/threads}/${tid}.ndjson"
 
-  tmp_meta="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" meta_ren 2>/dev/null)" || return "$BASH4LLM_ERR_TMP"
+  tmp_meta="$( ( umask 077; mktemp "$(dirname -- "$meta_file")/.meta-ren.XXXXXX" ) 2>/dev/null || true)"
+  [ -n "$tmp_meta" ] || return "$BASH4LLM_ERR_TMP"
 
   msg_count=0
   last_ts=""
@@ -5490,7 +5564,12 @@ thread_read_window() {
   fi
 
   safe_mkdir "$(dirname "$out")" 700 || { rm -f -- "$tmpf" 2>/dev/null || true; return $?; }
-  out_tmp="$(_tmpf file "$(dirname "$out")" out.tmp 2>/dev/null)" || { rm -f -- "$tmpf" 2>/dev/null || true; if [ "${DEBUG:-0}" -eq 1 ]; then dbg "thread_read_window: cannot create out_tmp"; fi; return 1; }
+  out_tmp="$( ( umask 077; mktemp "$(dirname -- "$out")/.out.tmp.XXXXXX" ) 2>/dev/null || true)"
+  if [ -z "$out_tmp" ]; then
+    rm -f -- "$tmpf" 2>/dev/null || true
+    if [ "${DEBUG:-0}" -eq 1 ]; then dbg "thread_read_window: cannot create out_tmp"; fi
+    return 1
+  fi
   : > "$out_tmp"
   chmod 600 "$out_tmp" 2>/dev/null || true
 
@@ -5739,15 +5818,29 @@ _thread_hash() {
       [ "${#_ps[@]}" -eq 3 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ] && [ "${_ps[2]:-1}" -eq 0 ]
     )" || return 1
     [ -n "$h" ] || return 1
-  else
+  elif hash_bin="$(type -P shasum 2>/dev/null)" && [ -n "$hash_bin" ]; then
     h="$(
-      if printf '%s' "$s" | _run_clean_env base64 2>/dev/null | _run_clean_env tr -d '\012' | _run_clean_env cut -c1-64; then
+      if printf '%s' "$s" | _run_clean_env "$hash_bin" -a 256 2>/dev/null | _run_clean_env awk '{print $1}'; then
         _ps=("${PIPESTATUS[@]}")
       else
         _ps=("${PIPESTATUS[@]}")
       fi
-      [ "${#_ps[@]}" -eq 4 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ] && [ "${_ps[2]:-1}" -eq 0 ] && [ "${_ps[3]:-1}" -eq 0 ]
+      [ "${#_ps[@]}" -eq 3 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ] && [ "${_ps[2]:-1}" -eq 0 ]
     )" || return 1
+    [ -n "$h" ] || return 1
+  else
+    h="$(
+      if printf '%s' "$s" | _run_clean_env base64 2>/dev/null | _run_clean_env tr -d '\012'; then
+        _ps=("${PIPESTATUS[@]}")
+      else
+        _ps=("${PIPESTATUS[@]}")
+      fi
+      [ "${#_ps[@]}" -eq 3 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ] && [ "${_ps[2]:-1}" -eq 0 ]
+    )" || return 1
+    # Fail closed instead of truncating (avoids 48-byte collision and keeps filename <= 255B with 128B tid).
+    if [ "${#h}" -gt 112 ]; then
+      return 1
+    fi
     h="${h//\//_}"
     h="${h//+/-}"
   fi
@@ -5756,21 +5849,32 @@ _thread_hash() {
 }
 
 thread_cache_key() {
-  local tid="${1:-}" params="${2:-}"
+  local tid="${1:-}" params="${2:-}" h=""
   [ -n "$tid" ] || return 1
+  if ! thread_validate_id "$tid"; then
+    log_error "THREAD" "invalid thread id in cache key: $tid"
+    return 1
+  fi
   params="${params:-}"
-  printf '%s|%s' "$tid" "$(_thread_hash "$params")"
+  h="$(_thread_hash "$params")" || return 1
+  [ -n "$h" ] || return 1
+  printf '%s@%s' "$tid" "$h"
 }
 
 thread_cache_get() {
   local tid="${1:-}" params="${2:-}" out="${3:-}"
   local key="" file="" ts="" now="" ttl=""
+  if ! thread_validate_id "$tid"; then
+    log_error "THREAD" "invalid thread id in thread_cache_get: $tid"
+    return 1
+  fi
   [ -n "${THREAD_CACHE_DIR:-}" ] && [ -n "${THREAD_CACHE_DIR%/}" ] || return 1
   if [ -L "${THREAD_CACHE_DIR%/}" ] || { [ -e "${THREAD_CACHE_DIR%/}" ] && [ ! -d "${THREAD_CACHE_DIR%/}" ]; } || ! _verify_path_no_symlinks "${THREAD_CACHE_DIR%/}" 1; then
     log_error "SEC" "Symbolic link, unverifiable, or non-directory THREAD_CACHE_DIR: ${THREAD_CACHE_DIR}"
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
   key="$(thread_cache_key "$tid" "$params")" || return 1
+  [ -n "$key" ] || return 1
   file="${THREAD_CACHE_DIR%/}/${key}.cache"
   if [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; then
     log_error "SEC" "Symbolic link or non-regular thread cache file: $file"
@@ -5803,12 +5907,17 @@ thread_cache_get() {
 thread_cache_set() {
   local tid="${1:-}" params="${2:-}" ttl="${3:-300}" infile="${4:-}"
   local key="" file="" expiry="" now="" tmp_cache=""
+  if ! thread_validate_id "$tid"; then
+    log_error "THREAD" "invalid thread id in thread_cache_set: $tid"
+    return 1
+  fi
   [ -n "${THREAD_CACHE_DIR:-}" ] && [ -n "${THREAD_CACHE_DIR%/}" ] || return 1
   if [ -L "${THREAD_CACHE_DIR%/}" ] || { [ -e "${THREAD_CACHE_DIR%/}" ] && [ ! -d "${THREAD_CACHE_DIR%/}" ]; } || ! _verify_path_no_symlinks "${THREAD_CACHE_DIR%/}" 1; then
     log_error "SEC" "Symbolic link, unverifiable, or non-directory THREAD_CACHE_DIR: ${THREAD_CACHE_DIR}"
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
   key="$(thread_cache_key "$tid" "$params")" || return 1
+  [ -n "$key" ] || return 1
   file="${THREAD_CACHE_DIR%/}/${key}.cache"
   if [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; then
     log_error "SEC" "Symbolic link or non-regular thread cache file: $file"
@@ -5857,7 +5966,10 @@ thread_cache_set() {
 
 thread_cache_invalidate() {
   local tid="${1:-}" params="${2:-}" key="" f=""
-  if [ -z "$tid" ]; then return 1; fi
+  if [ -z "$tid" ] || ! thread_validate_id "$tid"; then
+    log_error "THREAD" "invalid thread id in thread_cache_invalidate: $tid"
+    return 1
+  fi
   [ -n "${THREAD_CACHE_DIR:-}" ] && [ -n "${THREAD_CACHE_DIR%/}" ] || return 1
   if [ -L "${THREAD_CACHE_DIR%/}" ] || { [ -e "${THREAD_CACHE_DIR%/}" ] && [ ! -d "${THREAD_CACHE_DIR%/}" ]; } || ! _verify_path_no_symlinks "${THREAD_CACHE_DIR%/}" 1; then
     log_error "SEC" "Symbolic link, unverifiable, or non-directory THREAD_CACHE_DIR: ${THREAD_CACHE_DIR}"
@@ -5865,6 +5977,7 @@ thread_cache_invalidate() {
   fi
   if [ -n "$params" ]; then
     key="$(thread_cache_key "$tid" "$params")" || return 1
+    [ -n "$key" ] || return 1
     f="${THREAD_CACHE_DIR%/}/${key}.cache"
     if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then
       log_error "SEC" "Symbolic link or non-regular thread cache file: $f"
@@ -5872,7 +5985,7 @@ thread_cache_invalidate() {
     fi
     rm -f -- "$f" 2>/dev/null || true
   else
-    for f in "${THREAD_CACHE_DIR%/}/${tid}|"*.cache; do
+    for f in "${THREAD_CACHE_DIR%/}/${tid}@"*.cache; do
       if [ -L "$f" ] || { [ -e "$f" ] && [ ! -f "$f" ]; }; then
         log_error "SEC" "Symbolic link or non-regular thread cache file: $f"
         return "${BASH4LLM_ERR_SEC:-17}"
@@ -5979,7 +6092,22 @@ _validate_runtime_params() {
     return "${BASH4LLM_ERR_TMP:-15}"
   fi
   if [[ ! "${MAX_RETRIES:-}" =~ ^[1-9][0-9]{0,8}$ ]]; then
-    log_error "ARGS" "Invalid MAX_RETRIES value (expected positive integer): ${MAX_RETRIES:-}"
+    log_error "ARGS" "Invalid MAX_RETRIES value: ${MAX_RETRIES:-}"
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+  if [[ ! "${MAX_MODELS:-}" =~ ^[1-9][0-9]{0,6}$ ]]; then
+    log_error "ARGS" "Invalid MAX_MODELS value (expected positive integer): ${MAX_MODELS:-}"
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+  case "${OUTPUT_MODE:-text}" in
+    text|raw|json|pretty) ;;
+    *)
+      log_error "ARGS" "Invalid OUTPUT_MODE value (expected text|raw|json|pretty): ${OUTPUT_MODE:-}"
+      return "${BASH4LLM_ERR_TMP:-15}"
+      ;;
+  esac
+  if [ -n "${BASH4LLM_MAX_INPUT_BYTES:-}" ] && [[ ! "${BASH4LLM_MAX_INPUT_BYTES}" =~ ^[1-9][0-9]{0,11}$ ]]; then
+    log_error "ARGS" "Invalid BASH4LLM_MAX_INPUT_BYTES value (expected positive integer): ${BASH4LLM_MAX_INPUT_BYTES}"
     return "${BASH4LLM_ERR_TMP:-15}"
   fi
   return 0
@@ -6088,9 +6216,17 @@ fi
 ########################################
 # Provider embedded: groq (full implementations)
 GROQ_API_KEY="${GROQ_API_KEY:-}"
-if [ -n "${PROVIDER_API_ENV_groq:-}" ] && declare -p "${PROVIDER_API_ENV_groq}" >/dev/null 2>&1; then
-  custom_key_var="${PROVIDER_API_ENV_groq}"
-  GROQ_API_KEY="${!custom_key_var:-}"
+if [ -n "${PROVIDER_API_ENV_groq:-}" ]; then
+  _g_env_rc=0
+  _g_env_var="$(_resolve_provider_api_env_var "groq")" || _g_env_rc=$?
+  if [ "$_g_env_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+    unset _g_env_rc _g_env_var 2>/dev/null || true
+    if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_SEC:-17}"; else return "${BASH4LLM_ERR_SEC:-17}"; fi
+  fi
+  if [ "$_g_env_rc" -eq 0 ] && [ -n "$_g_env_var" ] && declare -p "$_g_env_var" >/dev/null 2>&1; then
+    GROQ_API_KEY="${!_g_env_var:-}"
+  fi
+  unset _g_env_rc _g_env_var 2>/dev/null || true
 fi
 
 buildpayload_groq() {
@@ -6429,14 +6565,20 @@ call_api_streaming_groq() {
     return "$BASH4LLM_ERR_CURL_FAILED"
   fi
 
-  if [ -n "${PROVIDER_API_ENV_groq:-}" ] && declare -p "${PROVIDER_API_ENV_groq}" >/dev/null 2>&1; then
-    custom_key_var="${PROVIDER_API_ENV_groq}"
-    GROQ_API_KEY="${!custom_key_var:-}"
+  if [ -n "${PROVIDER_API_ENV_groq:-}" ]; then
+    local _cs_var="" _cs_rc=0
+    _cs_var="$(_resolve_provider_api_env_var "groq")" || _cs_rc=$?
+    if [ "$_cs_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    if [ "$_cs_rc" -eq 0 ] && [ -n "$_cs_var" ] && declare -p "$_cs_var" >/dev/null 2>&1; then
+      GROQ_API_KEY="${!_cs_var:-}"
+    fi
   fi
   
-  api_key="${GROQ_API_KEY:-${BASH4LLM_API_KEY:-}}"
+  api_key="${GROQ_API_KEY:-}"
   if [ -z "$api_key" ]; then
-    log_error "APIKEY" "GROQ_API_KEY (or BASH4LLM_API_KEY) is not set."
+    log_error "APIKEY" "GROQ_API_KEY is not set."
     return "$BASH4LLM_ERR_NO_API_KEY"
   fi
 
@@ -6471,14 +6613,17 @@ call_api_streaming_groq() {
   curl_err_log="$(_tmpf file "$RUN_TMPDIR" curl_stream.err 2>/dev/null)"
   local hdr_dump="" http_num=0 rc_tee=0 rc_jq=0 rc_san=0 rc_dm=0 rc_head=0
   local mode_b=0 mode_b_limit=10485760 stream_buf="" err_flag="" buf_size=0
+  local raw_stream_limit="${BASH4LLM_MAX_STREAM_RAW_BYTES:-20971520}" raw_cap=""
+  [[ "$raw_stream_limit" =~ ^[1-9][0-9]*$ ]] || raw_stream_limit=20971520
   local -a pipe_rc=() hdr_opts=()
   if is_truthy "${VALIDATE_SML:-0}" || [ -n "${VALIDATE_REGEX:-}" ]; then
     mode_b=1
   fi
   hdr_dump="$(_tmpf file "$RUN_TMPDIR" curl_stream.hdr 2>/dev/null)"
+  raw_cap="$(_tmpf file "$RUN_TMPDIR" resp.rawcap 2>/dev/null)" || { rm -f "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
   if [ "$mode_b" -eq 1 ]; then
-    stream_buf="$(_tmpf file "$RUN_TMPDIR" resp.buf 2>/dev/null)" || { rm -f "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
-    err_flag="$(_tmpf file "$RUN_TMPDIR" resp.errflag 2>/dev/null)" || { rm -f "$stream_buf" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    stream_buf="$(_tmpf file "$RUN_TMPDIR" resp.buf 2>/dev/null)" || { rm -f "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    err_flag="$(_tmpf file "$RUN_TMPDIR" resp.errflag 2>/dev/null)" || { rm -f "$stream_buf" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
   fi
 
   decoded_payload="$(_tmpf file "$RUN_TMPDIR" payload.dec 2>/dev/null)" || true
@@ -6512,17 +6657,22 @@ call_api_streaming_groq() {
         sub("^data:[[:space:]]*"; "") |
         select(. != "[DONE]") |
         try (fromjson |
-          if .error.message then ("E " + (("API Error: " + .error.message) | @base64))
-          elif (.error != null and .error != false) then ("E " + (("API Error: " + (.error | tostring)) | @base64))
-          else (.choices[0] | (.delta.content // .message.content // empty) | select(type == "string") | ("C " + @base64))
-          end
+          if type == "object" then
+            if (.error != null and .error != false) then
+              ("E " + (("API Error: " + (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end)) | @base64))
+            elif ((.choices | type) == "array") and (.choices | length > 0) then
+              (.choices[0] | if type == "object" then ((.delta.content // .message.content // empty) | select(type == "string") | ("C " + @base64)) else empty end)
+            else empty end
+          else empty end
         ) catch empty
       else
-        try (
-          fromjson |
-          if .error.message then ("E " + (("API Error: " + .error.message) | @base64))
-          elif (.error != null and .error != false) then ("E " + (("API Error: " + (.error | tostring)) | @base64))
-          elif .message then ("E " + (("API Error: " + .message) | @base64))
+        try (fromjson |
+          if type == "object" then
+            if (.error != null and .error != false) then
+              ("E " + (("API Error: " + (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end)) | @base64))
+            elif (.message | type) == "string" then
+              ("E " + (("API Error: " + .message) | @base64))
+            else empty end
           else empty end
         ) catch empty
       end
@@ -6556,7 +6706,10 @@ call_api_streaming_groq() {
     fi
     if [ "$rc" -ne 0 ]; then
       log_error "CURL" "Streaming network call failed with code $rc"
-      rm -f "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
+      if [ -n "${ERRF:-}" ] && [ ! -L "$ERRF" ] && [ -s "$curl_err_log" ]; then
+        cat -- "$curl_err_log" >> "$ERRF" 2>/dev/null || true
+      fi
+      rm -f "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
       return "$BASH4LLM_ERR_CURL_FAILED"
     fi
     http_code="$(LC_ALL=C _run_clean_env awk 'BEGIN{cr=sprintf("%c",13)} {sub(cr "$",""); if ($1 ~ /^HTTP\/[0-9.]+$/ && $2 ~ /^[0-9][0-9][0-9]$/) code=$2} END{print code}' "$hdr_dump" 2>/dev/null || true)"
@@ -6603,32 +6756,47 @@ call_api_streaming_groq() {
       return "$BASH4LLM_ERR_TMP"
     fi
     cat "$stream_buf"
-    rm -f "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$resp_json_tmp" 2>/dev/null || true
+    rm -f "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$resp_json_tmp" 2>/dev/null || true
     now_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     api_json="$(_run_clean_env jq -c -n --argjson http "$http_num" --arg fr "stop" --argjson edge 0 --arg id "stream-mode-b" --arg ts "$now_ts" '{last_http_status:$http, last_finish_reason:$fr, last_edgecase_detected:$edge, last_req_id:$id, last_time_utc:$ts}')"
     ui_state_write "last_api.json" "$api_json" || true
     return 0
   fi
+  local _b4l_tee_awk='
+    BEGIN { lim = ENVIRON["B4L_RAW_LIM"] + 0; out = ENVIRON["B4L_RAW_FILE"]; cap = ENVIRON["B4L_RAW_CAP"]; sz = 0; opened = 0 }
+    {
+      sz += length($0) + 1
+      if (sz > lim) { print "1" > cap; close(cap); if (opened) { close(out); opened = 0 }; exit 2 }
+      print >> out; opened = 1; fflush(out)
+      print; fflush()
+    }
+    END { if (opened) close(out) }
+  '
   if is_truthy "${SANITIZE_OUTPUT:-0}"; then
     _exec_curl_secure "POST" "$provider_url" "$api_key" "$send_payload" "" "$curl_err_log" 1 "${hdr_opts[@]}" | \
-    _run_clean_env tee "$resp_raw" | \
+    B4L_RAW_FILE="$resp_raw" B4L_RAW_CAP="$raw_cap" B4L_RAW_LIM="$raw_stream_limit" LC_ALL=C _run_clean_env awk "$_b4l_tee_awk" | \
     _run_clean_env jq --unbuffered -r -R '
       sub(([13]|implode) + "$"; "") |
       if startswith("data:") then
         sub("^data:[[:space:]]*"; "") |
         select(. != "[DONE]") |
         try (fromjson |
-          if .error.message then (("API Error: " + .error.message) | @base64)
-          elif (.error != null and .error != false) then (("API Error: " + (.error | tostring)) | @base64)
-          else (.choices[0] | (.delta.content // .message.content // empty) | select(type == "string") | @base64)
-          end
+          if type == "object" then
+            if (.error != null and .error != false) then
+              (("API Error: " + (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end)) | @base64)
+            elif ((.choices | type) == "array") and (.choices | length > 0) then
+              (.choices[0] | if type == "object" then ((.delta.content // .message.content // empty) | select(type == "string") | @base64) else empty end)
+            else empty end
+          else empty end
         ) catch empty
       else
-        try (
-          fromjson |
-          if .error.message then (("API Error: " + .error.message) | @base64)
-          elif (.error != null and .error != false) then (("API Error: " + (.error | tostring)) | @base64)
-          elif .message then (("API Error: " + .message) | @base64)
+        try (fromjson |
+          if type == "object" then
+            if (.error != null and .error != false) then
+              (("API Error: " + (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end)) | @base64)
+            elif (.message | type) == "string" then
+              (("API Error: " + .message) | @base64)
+            else empty end
           else empty end
         ) catch empty
       end
@@ -6638,24 +6806,29 @@ call_api_streaming_groq() {
     rc_san="${pipe_rc[3]:-0}"
   else
     _exec_curl_secure "POST" "$provider_url" "$api_key" "$send_payload" "" "$curl_err_log" 1 "${hdr_opts[@]}" | \
-    _run_clean_env tee "$resp_raw" | \
+    B4L_RAW_FILE="$resp_raw" B4L_RAW_CAP="$raw_cap" B4L_RAW_LIM="$raw_stream_limit" LC_ALL=C _run_clean_env awk "$_b4l_tee_awk" | \
     _run_clean_env jq --unbuffered -j -R '
       sub(([13]|implode) + "$"; "") |
       if startswith("data:") then
         sub("^data:[[:space:]]*"; "") |
         select(. != "[DONE]") |
         try (fromjson |
-          if .error.message then ("API Error: " + .error.message)
-          elif (.error != null and .error != false) then ("API Error: " + (.error | tostring))
-          else (.choices[0] | (.delta.content // .message.content // empty))
-          end
+          if type == "object" then
+            if (.error != null and .error != false) then
+              ("API Error: " + (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end))
+            elif ((.choices | type) == "array") and (.choices | length > 0) then
+              (.choices[0] | if type == "object" then ((.delta.content // .message.content // empty) | select(type == "string")) else empty end)
+            else empty end
+          else empty end
         ) catch empty
       else
-        try (
-          fromjson |
-          if .error.message then ("API Error: " + .error.message)
-          elif (.error != null and .error != false) then ("API Error: " + (.error | tostring))
-          elif .message then ("API Error: " + .message)
+        try (fromjson |
+          if type == "object" then
+            if (.error != null and .error != false) then
+              ("API Error: " + (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end))
+            elif (.message | type) == "string" then
+              ("API Error: " + .message)
+            else empty end
           else empty end
         ) catch empty
       end
@@ -6667,16 +6840,25 @@ call_api_streaming_groq() {
   rc_tee="${pipe_rc[1]:-0}"
   rc_jq="${pipe_rc[2]:-0}"
   if [ "$rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
-    rm -f "$decoded_payload" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
+    rm -f "$decoded_payload" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
 
   rm -f "$decoded_payload" 2>/dev/null || true
 
+  if [ -s "$raw_cap" ]; then
+    log_error "TMP" "Streaming raw buffer exceeded ${raw_stream_limit} bytes limit"
+    rm -f "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+
   # Ensure network errors (including broken pipe 141) return BASH4LLM_ERR_CURL_FAILED (12)
   if [ "$rc" -ne 0 ]; then
     log_error "CURL" "Streaming network call failed with code $rc"
-    rm -f "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
+    if [ -n "${ERRF:-}" ] && [ ! -L "$ERRF" ] && [ -s "$curl_err_log" ]; then
+      cat -- "$curl_err_log" >> "$ERRF" 2>/dev/null || true
+    fi
+    rm -f "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
     return "$BASH4LLM_ERR_CURL_FAILED"
   fi
 
@@ -6688,12 +6870,12 @@ call_api_streaming_groq() {
     now_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     api_json="$(_run_clean_env jq -c -n --argjson http "$http_num" --arg fr "error" --argjson edge 0 --arg id "" --arg ts "$now_ts" '{last_http_status:$http, last_finish_reason:$fr, last_edgecase_detected:$edge, last_req_id:$id, last_time_utc:$ts}')"
     ui_state_write "last_api.json" "$api_json" || true
-    rm -f "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
+    rm -f "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
     return "$BASH4LLM_ERR_API"
   fi
   if [ "$rc_tee" -ne 0 ] || [ "$rc_jq" -ne 0 ] || [ "$rc_san" -ne 0 ]; then
     log_error "CURL" "Streaming pipeline failed (tee=${rc_tee}, jq=${rc_jq}, san=${rc_san})"
-    rm -f "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
+    rm -f "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
     return "$BASH4LLM_ERR_CURL_FAILED"
   fi
 
@@ -6703,7 +6885,15 @@ call_api_streaming_groq() {
       sub(([13]|implode) + "$"; "") |
       if startswith("data:") then sub("^data:[[:space:]]*"; "") else . end |
       select(. != "" and . != "[DONE]") |
-      try (fromjson | select(type == "object" and has("error") and .error != null and .error != false) | (.error.message // (.error | tostring))) catch empty
+      try (fromjson |
+        if type == "object" then
+          if (.error != null and .error != false) then
+            (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end)
+          elif (.message | type) == "string" and ((.choices | type) != "array") then
+            .message
+          else empty end
+        else empty end
+      ) catch empty
     ' "$resp_raw" 2>/dev/null | _run_clean_env head -n1 || true)"
   fi
   if [ -n "$_sse_err_msg" ]; then
@@ -6711,7 +6901,7 @@ call_api_streaming_groq() {
     now_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     api_json="$(_run_clean_env jq -c -n --argjson http "$http_num" --arg fr "error" --argjson edge 0 --arg id "" --arg ts "$now_ts" '{last_http_status:$http, last_finish_reason:$fr, last_edgecase_detected:$edge, last_req_id:$id, last_time_utc:$ts}')"
     ui_state_write "last_api.json" "$api_json" || true
-    rm -f -- "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
+    rm -f -- "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
     return "$BASH4LLM_ERR_API"
   fi
 
@@ -6721,11 +6911,7 @@ call_api_streaming_groq() {
 
   : > "$resp_valid" 2>/dev/null || true
   if [ -f "$resp_lines" ] && [ -s "$resp_lines" ]; then
-    while IFS= read -r _line; do
-      if printf '%s' "$_line" | _run_clean_env jq -e . >/dev/null 2>&1; then
-        printf '%s\n' "$_line" >> "$resp_valid"
-      fi
-    done < "$resp_lines"
+    _run_clean_env jq -R -c 'try (fromjson | select(type == "object")) catch empty' "$resp_lines" > "$resp_valid" 2>/dev/null || true
   fi
 
   if [ -s "$resp_valid" ]; then
@@ -6760,14 +6946,14 @@ call_api_streaming_groq() {
       local _sr_rc=0
       _safe_copy_regular_file "$resp_raw" "$resp_json_tmp" || _sr_rc=$?
       if [ "$_sr_rc" -ne 0 ]; then
-        rm -f -- "$resp_json_tmp" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
+        rm -f -- "$resp_json_tmp" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
         [ "$_sr_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ] && return "${BASH4LLM_ERR_SEC:-17}"
         return "$BASH4LLM_ERR_TMP"
       fi
     fi
   fi
 
-  rm -f "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" 2>/dev/null || true
+  rm -f "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" 2>/dev/null || true
 
   resp_tmp="$resp_json_tmp"
   [ -z "${RESP:-}" ] && RESP="${RUN_TMPDIR%/}/resp.json"
@@ -6867,9 +7053,15 @@ refresh_models_groq() {
     log_error "NETWORK" "Network calls disabled; aborting model refresh."
     return "$BASH4LLM_ERR_CURL_FAILED"
   fi
-  if [ -n "${PROVIDER_API_ENV_groq:-}" ] && declare -p "${PROVIDER_API_ENV_groq}" >/dev/null 2>&1; then
-    custom_key_var="${PROVIDER_API_ENV_groq}"
-    GROQ_API_KEY="${!custom_key_var:-}"
+  if [ -n "${PROVIDER_API_ENV_groq:-}" ]; then
+    local _rm_var="" _rm_rc=0
+    _rm_var="$(_resolve_provider_api_env_var "groq")" || _rm_rc=$?
+    if [ "$_rm_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    if [ "$_rm_rc" -eq 0 ] && [ -n "$_rm_var" ] && declare -p "$_rm_var" >/dev/null 2>&1; then
+      GROQ_API_KEY="${!_rm_var:-}"
+    fi
   fi
   if [ -z "${GROQ_API_KEY:-}" ]; then
     log_error "APIKEY" "GROQ_API_KEY is required to refresh models."
@@ -7133,15 +7325,14 @@ call_provider() {
 }
 
 _with_scoped_provider_key_export() {
-  local prov="${PROVIDER:-groq}" envvar="" custom_var="" custom_env="" rc=0
+  local prov="${PROVIDER:-groq}" envvar="" custom_env="" _rpae_rc=0 rc=0
   envvar="$(provider_api_env_var_name "$prov")"
-  custom_var="PROVIDER_API_ENV_${prov}"
-  if [ -n "${custom_var:-}" ] && declare -p "$custom_var" >/dev/null 2>&1; then
-    custom_env="${!custom_var:-}"
-    custom_env="${custom_env//[!a-zA-Z0-9_]/}"
-    if [[ "$custom_env" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] && ! _is_protected_env_name "$custom_env" && declare -p "$custom_env" >/dev/null 2>&1; then
-      envvar="$custom_env"
-    fi
+  custom_env="$(_resolve_provider_api_env_var "$prov")" || _rpae_rc=$?
+  if [ "$_rpae_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if [ "$_rpae_rc" -eq 0 ] && [ -n "$custom_env" ] && [ "$custom_env" != "$envvar" ] && declare -p "$custom_env" >/dev/null 2>&1; then
+    envvar="$custom_env"
   fi
   if [[ "$envvar" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]] && ! _is_protected_env_name "$envvar" && declare -p "$envvar" >/dev/null 2>&1; then
     export "$envvar"
@@ -7257,6 +7448,8 @@ _lock_security_guards() {
               enforce_network_policy \
               execute_isolated_hook \
               _is_protected_env_name \
+              _resolve_provider_api_env_var \
+              _log_append \
               _strip_secret_vars \
               _run_clean_env \
               _check_config_file_safe \
@@ -7499,26 +7692,8 @@ build_payload_from_vars() {
     fi
     (
       set +e
-      exec 3>&- 3<&- 2>/dev/null || true
-      _b4l_v="" _b4l_ref=""
-      while IFS= read -r _b4l_v; do
-        case "$_b4l_v" in
-          PROVIDER_API_ENV_*)
-            _b4l_ref="${!_b4l_v:-}"
-            if [[ "$_b4l_ref" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
-              case "$_b4l_ref" in
-                PATH|HOME|IFS|PWD|BASH4LLM_DIR|BASH4LLM_TMPDIR|RUN_TMPDIR|TMPDIR|BASH4LLM_CONFIG_DIR|BASH4LLM_MODELS_DIR|MODELS_FILE|PROVIDER|MODEL|PAYLOAD|CONTENT|JSON_INPUT|MESSAGES_JSON|BUILD_MESSAGES_FILE|SYSTEM_PROMPT|TEMPERATURE|TURE|MAX_TOKENS|STREAM_MODE|DRY_RUN) ;;
-                *) unset "$_b4l_ref" 2>/dev/null || true ;;
-              esac
-            fi
-            unset "$_b4l_v" 2>/dev/null || true
-            ;;
-          *_KEY|*_TOKEN|*_SECRET|*_PASS*|GROQ_*|_B4L_RT_CTX|BASH4LLM_DECRYPTED_VAULT_JSON)
-            unset "$_b4l_v" 2>/dev/null || true
-            ;;
-        esac
-      done < <(compgen -v)
-      unset _b4l_v _b4l_ref 2>/dev/null || true
+      exec 3>&- 3<&- 8>&- 2>/dev/null || true
+      _strip_secret_vars
       BASH4LLM_DIR="$_dr_root"
       BASH4LLM_CONFIG_DIR="$_dr_root/config"
       BASH4LLM_MODELS_DIR="$_dr_root/models"
@@ -7704,10 +7879,16 @@ extract_api_error() {
   if [ ! -s "${RESP:-}" ]; then return 0; fi
   if _run_clean_env jq -e . "$RESP" >/dev/null 2>&1; then
     _run_clean_env jq -r '
-      ( [ .error?.message // empty ] 
-        + [ .choices[]? | (.message?.content // .delta?.content // empty) ] )
-      | map(select(length > 0))
-      | .[0] // empty
+      if type == "object" then
+        ( [ (if (.error != null and .error != false) then
+               (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message
+                elif (.error | type) == "string" then .error
+                else (.error | tostring) end)
+             else empty end) ]
+          + [ (.choices[]? | (.message?.content // .delta?.content // empty) | select(type == "string")) ] )
+        | map(select(length > 0))
+        | .[0] // empty
+      else empty end
     ' "$RESP" 2>/dev/null | _run_clean_env head -n1 || true
   else
     _run_clean_env awk 'NF{print; exit}' "$RESP" 2>/dev/null || true
@@ -7819,6 +8000,7 @@ function ansi_feed(cp, s) {
   if (cp == 155) { st = 3; return }
   if (cp == 144 || cp == 152 || cp == 157 || cp == 158 || cp == 159) { st = 4; return }
   if (cp == 9 || cp == 10 || cp == 13 || (cp >= 32 && cp <= 126)) { printf "%c", cp; return }
+  if (cp == 1564 || cp == 8206 || cp == 8207 || (cp >= 8234 && cp <= 8238) || (cp >= 8294 && cp <= 8297)) return
   if (cp >= 160) printf "%s", s
 }
 '
@@ -8032,41 +8214,40 @@ finalize_and_output() {
       fi
     fi
     if [ "$do_save" -eq 1 ]; then
-      if [ -n "$OUT_PATH" ]; then
+      if [ -z "$OUT_PATH" ]; then
+        save_to_history "$text" || return $?
+      else
         if [ -d "$OUT_PATH" ]; then
-          dest_dir="$OUT_PATH"
-          dest_path="$dest_dir/$(date +%Y%m%d-%H%M%S)-groq-output-$$.txt"
+          dest_dir="${OUT_PATH%/}"
+          [ -n "$dest_dir" ] || dest_dir="/"
+          local _fo_ts="" _fo_seq=0
+          _fo_ts="$(date +%Y%m%d-%H%M%S)"
+          dest_path="${dest_dir%/}/${_fo_ts}-groq-output-$$-${RANDOM}.txt"
+          while [ -e "$dest_path" ] || [ -L "$dest_path" ]; do
+            _fo_seq=$((_fo_seq + 1))
+            dest_path="${dest_dir%/}/${_fo_ts}-groq-output-$$-${RANDOM}-${_fo_seq}.txt"
+          done
         else
           dest_path="$OUT_PATH"
-          dest_dir="$(dirname "$dest_path")"
+          dest_dir="$(dirname -- "$dest_path")"
         fi
-      else
-        dest_dir="$BASH4LLM_HISTORY_DIR"
-        dest_path="$dest_dir/$(date +%Y%m%d-%H%M%S)-groq-output-$$.txt"
-      fi
-      if ! _verify_path_no_symlinks "$dest_dir" 1; then
-        log_error "SEC" "Symbolic link or unverifiable output directory: $dest_dir"
-        return "${BASH4LLM_ERR_SEC:-17}"
-      fi
-      safe_mkdir "$dest_dir" 700
-      if [ -z "$OUT_PATH" ]; then
-        chmod 700 "$dest_dir" 2>/dev/null || true
-      fi
-      if ! _verify_path_no_symlinks "$dest_path" 1 || [ -L "$dest_path" ] || { [ -e "$dest_path" ] && [ ! -f "$dest_path" ]; }; then
-        log_error "SEC" "Symbolic link, unverifiable, or non-regular output path: $dest_path"
-        return "${BASH4LLM_ERR_SEC:-17}"
-      fi
+        if ! _verify_path_no_symlinks "$dest_dir" 1; then
+          log_error "SEC" "Symbolic link or unverifiable output directory: $dest_dir"
+          return "${BASH4LLM_ERR_SEC:-17}"
+        fi
+        safe_mkdir "$dest_dir" 700 || return $?
+        if ! _verify_path_no_symlinks "$dest_path" 1 || [ -L "$dest_path" ] || { [ -e "$dest_path" ] && [ ! -f "$dest_path" ]; }; then
+          log_error "SEC" "Symbolic link, unverifiable, or non-regular output path: $dest_path"
+          return "${BASH4LLM_ERR_SEC:-17}"
+        fi
 
-      if [ -z "${RUN_TMPDIR:-}" ] || [ ! -d "$RUN_TMPDIR" ]; then
-        log_error "TMP" "cannot create or access RUN_TMPDIR ($BASH4LLM_TMPDIR). Aborting."
-        return "$BASH4LLM_ERR_TMP"
+        tmp_save="$( ( umask 077; mktemp "${dest_dir%/}/.save.tmp.XXXXXX" ) 2>/dev/null || true)"
+        [ -n "$tmp_save" ] || return "$BASH4LLM_ERR_TMP"
+        printf '%s\n' "$text" > "$tmp_save" 2>/dev/null || { rm -f -- "$tmp_save" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+        chmod 600 "$tmp_save" 2>/dev/null || { rm -f -- "$tmp_save" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+
+        lock_exec "$HISTORY_LOCK" 10 -- mv -f -- "$tmp_save" "$dest_path" || { rm -f -- "$tmp_save" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
       fi
-
-      tmp_save="$(_tmpf file "$RUN_TMPDIR" save.tmp 2>/dev/null)" || return "$BASH4LLM_ERR_TMP"
-      printf '%s\n' "$text" > "$tmp_save" 2>/dev/null || { rm -f "$tmp_save" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
-      chmod 600 "$tmp_save" 2>/dev/null || { rm -f -- "$tmp_save" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
-
-      lock_exec "$HISTORY_LOCK" 10 -- mv -f -- "$tmp_save" "$dest_path" || { rm -f -- "$tmp_save" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
     fi
   fi
 }
@@ -8479,7 +8660,8 @@ perform_request_once() {
 
 #--3<---[ SECTION: CORE_SETUP_INPUT_HELPERS ]--->3--
 collect_input_from_files() {
-  local out="" first=1 f="" _vns_rc=0
+  local out="" first=1 f="" _vns_rc=0 max_in="${BASH4LLM_MAX_INPUT_BYTES:-10485760}" total_in=0 f_sz=0
+  [[ "$max_in" =~ ^[1-9][0-9]*$ ]] || max_in=10485760
   for f in "$@"; do
     _vns_rc=0
     _verify_path_no_symlinks "$f" 0 || _vns_rc=$?
@@ -8488,6 +8670,15 @@ collect_input_from_files() {
       exit "${BASH4LLM_ERR_SEC:-17}"
     fi
     if file_readable "$f"; then
+      if ! f_sz="$(file_size "$f" 2>/dev/null)"; then
+        log_error "FILE" "cannot stat file: $f"
+        exit "${BASH4LLM_ERR_TMP:-15}"
+      fi
+      total_in=$((total_in + f_sz))
+      if [ "$total_in" -gt "$max_in" ]; then
+        log_error "TMP" "Input file(s) exceed maximum allowed size (${total_in} > ${max_in} bytes)"
+        exit "${BASH4LLM_ERR_TMP:-15}"
+      fi
       if ! validate_file_input "$f"; then
         log_error "SECURITY" "File '$f' failed safety check (binary or unsafe data detected). Execution aborted."
         exit "${BASH4LLM_ERR_SEC:-17}"
@@ -8687,7 +8878,7 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
              canonical_provider_file canonical_model_file canonical_provider_url_file \
              trim_space sync_models_file_path validate_file_input _normalize_model_name \
              ensure_api_key_for_provider enforce_network_policy _extract_notes_section \
-             log_prefix log_info log_warn log_error log_info_user dbg ensure_config_dir \
+             _log_append log_prefix log_info log_warn log_error log_info_user dbg ensure_config_dir \
              write_provider_url_if_missing resolve_provider_url provider_api_env_var_name \
              print_persistence_reminder is_valid_json_string b64encode b64decode is_truthy \
              file_size is_valid_json_file stage_b64 lock_exec _mktemp_in_dir show_payload_head \
@@ -8723,7 +8914,7 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
                  _sanitize_ecma48_utf8 _b64lines_decode _validate_sml_file \
                  _validate_response_syntax_file validate_response_syntax \
                  _copy_dir_no_symlinks_no_secrets _check_local_rate_limit_locked \
-                 _is_protected_env_name _strip_secret_vars _run_clean_env \
+                 _is_protected_env_name _resolve_provider_api_env_var _strip_secret_vars _run_clean_env \
                  _redact_payload_summary _with_scoped_provider_key_export \
                  _check_config_file_safe _lockdir_try_recover_stale \
                  _thread_state_write_unlocked _thread_meta_upsert_locked \
@@ -9101,8 +9292,16 @@ while [ $# -gt 0 ]; do
       ;;
     --version) printf '%s %s (%s)\n' "$SCRIPT_NAME" "$SCRIPT_VERSION" "$SCRIPT_DATE"; exit 0 ;;
     -h|--help)
-      help_file="$BASH4LLM_EXTRAS_DIR/docs/help.txt"
+      help_file="${BASH4LLM_EXTRAS_DIR%/}/docs/help.txt"
+      if [ -L "$help_file" ] || { [ -e "$help_file" ] && [ ! -f "$help_file" ]; }; then
+        log_error "SEC" "Symbolic link or non-regular help file rejected: $help_file"
+        exit "${BASH4LLM_ERR_SEC:-17}"
+      fi
       if [ -f "$help_file" ]; then
+        if [ ! -r "$help_file" ] || ! validate_path_security "$help_file"; then
+          log_error "SEC" "Help file failed security or readability check: $help_file"
+          exit "${BASH4LLM_ERR_SEC:-17}"
+        fi
         if [ -z "${C_BCYAN:-}" ]; then
           cat "$help_file"
         else
@@ -9304,8 +9503,8 @@ else
 fi
 unset _b4l_pf
 
-# 2. Immediately load the corresponding provider module before persisting
-if [ "${PROVIDER_INTERACTIVE:-0}" -eq 0 ]; then
+# 2. Immediately load the corresponding provider module before persisting (skip for interactive list)
+if [ "${PROVIDER_INTERACTIVE:-0}" -eq 0 ] && [ "${PROVIDER_CLI:-}" != "list" ]; then
   prov_rc=0
   load_provider_module "$PROVIDER" || prov_rc=$?
   if [ "$prov_rc" -ne 0 ]; then
@@ -9324,13 +9523,18 @@ if [ -n "${PROVIDER_CLI:-}" ] && [ "$PROVIDER_CLI" != "list" ] && [ "${PROVIDER_
     exit "$BASH4LLM_ERR_TMP"
   fi
   unset _ec_rc
+  _purl_rm="$(canonical_provider_url_file)"
+  if [ -L "$_purl_rm" ] || { [ -e "$_purl_rm" ] && [ ! -f "$_purl_rm" ]; }; then
+    log_error "SEC" "Symbolic link or non-regular provider-url file rejected: $_purl_rm"
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
   target_provider_file="$(canonical_provider_file)"
   printf '%s\012' "$PROVIDER_CLI" | atomic_write "$target_provider_file" 10 || {
     log_error "PROVIDER" "cannot persist provider selection to ${target_provider_file}."
     exit "$BASH4LLM_ERR_TMP"
   }
-  chmod 600 "$target_provider_file" 2>/dev/null || true
-  rm -f "$(canonical_provider_url_file)" 2>/dev/null || true
+  rm -f -- "$_purl_rm" 2>/dev/null || true
+  unset _purl_rm
 fi
 
 # 4. Early synchronization of the models file path
@@ -9386,8 +9590,9 @@ _supported_providers_arr+=("groq")
 # Scan official vendor domain
 if [ -d "${PROVIDERS_DIR:-}" ]; then
   for pf in "${PROVIDERS_DIR}"/*.sh; do
-    [ -e "$pf" ] || continue
+    [ ! -L "$pf" ] && [ -f "$pf" ] || continue
     base="$(basename "$pf" .sh)"
+    [[ "$base" =~ ^[a-zA-Z0-9_-]+$ ]] || continue
     [ "$base" = "groq" ] && continue
     _supported_providers_arr+=("$base")
   done
@@ -9396,8 +9601,9 @@ fi
 # Scan local user domain
 if [ -d "${LOCAL_PROVIDERS_DIR:-}" ]; then
   for pf in "${LOCAL_PROVIDERS_DIR}"/*.sh; do
-    [ -e "$pf" ] || continue
+    [ ! -L "$pf" ] && [ -f "$pf" ] || continue
     base="$(basename "$pf" .sh)"
+    [[ "$base" =~ ^[a-zA-Z0-9_-]+$ ]] || continue
     # Avoid duplicates in array if already present in vendor
     already_present=0
     for existing in ${_supported_providers_arr[@]+"${_supported_providers_arr[@]}"}; do
@@ -9468,16 +9674,18 @@ if [ "$LIST_PROVIDERS" -eq 1 ]; then
   printf '  - groq (builtin)\n' >&2
   if [ -d "$PROVIDERS_DIR" ]; then
     for f in "$PROVIDERS_DIR"/*.sh; do
-      [ -e "$f" ] || continue
+      [ ! -L "$f" ] && [ -f "$f" ] || continue
       base="$(basename "$f" .sh)"
+      [[ "$base" =~ ^[a-zA-Z0-9_-]+$ ]] || continue
       [ "$base" = "groq" ] && continue
       printf '  - %s (vendor)\n' "$base" >&2
     done
   fi
   if [ -d "$LOCAL_PROVIDERS_DIR" ]; then
     for f in "$LOCAL_PROVIDERS_DIR"/*.sh; do
-      [ -e "$f" ] || continue
+      [ ! -L "$f" ] && [ -f "$f" ] || continue
       base="$(basename "$f" .sh)"
+      [[ "$base" =~ ^[a-zA-Z0-9_-]+$ ]] || continue
       printf '  - %s (local)\n' "$base" >&2
     done
   fi
@@ -9930,7 +10138,13 @@ EOF
 
   [ -n "$chosen" ] || { log_error "PROVIDER" "Selection out of range or unknown provider."; exit "$BASH4LLM_ERR_TMP"; }
 
-  prev_provider="$PROVIDER"
+  # Validate and load selected provider module BEFORE persisting config or removing provider-url
+  prov_rc=0
+  load_provider_module "$chosen" || prov_rc=$?
+  if [ "$prov_rc" -ne 0 ]; then
+    log_error "PROVIDER" "failed to load provider module: $chosen" "$prov_rc"
+    exit "$prov_rc"
+  fi
 
   _ec_rc=0
   ensure_config_dir || _ec_rc=$?
@@ -9941,26 +10155,32 @@ EOF
   fi
   unset _ec_rc
 
+  _purl_rm="$(canonical_provider_url_file)"
+  if [ -L "$_purl_rm" ] || { [ -e "$_purl_rm" ] && [ ! -f "$_purl_rm" ]; }; then
+    log_error "SEC" "Symbolic link or non-regular provider-url file rejected: $_purl_rm"
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
+
   target_provider_file="$(canonical_provider_file)"
   if ! printf '%s\n' "$chosen" | atomic_write "$target_provider_file" 10; then
     log_error "PROVIDER" "cannot persist provider selection to $target_provider_file."
     exit "$BASH4LLM_ERR_TMP"
   fi
-  chmod 600 "$target_provider_file" 2>/dev/null || true
-  rm -f "$(canonical_provider_url_file)" 2>/dev/null || true
+  rm -f -- "$_purl_rm" 2>/dev/null || true
+  unset _purl_rm
 
   PROVIDER="$chosen"
   resolve_provider_url "${PROVIDER:-}" >/dev/null 2>&1 || true
   PROVIDER_INTERACTIVE_SELECTED=1
 
-  prov_rc=0
-  load_provider_module "$PROVIDER" || prov_rc=$?
-  if [ "$prov_rc" -ne 0 ]; then
-    log_error "PROVIDER" "failed to load provider module: $PROVIDER" "$prov_rc"
-    exit "$prov_rc"
-  fi
-
-  if [ -n "${PROVIDER_INTERACTIVE_SELECTED:-}" ] && [ "$#" -eq 0 ]; then
+  if [ "${#ARGS[@]}" -eq 0 ] && [ "${#FILE_INPUTS[@]}" -eq 0 ] && \
+     [ -z "${JSON_INPUT:-}" ] && [ "${JSON_INPUT_FROM_STDIN:-0}" -eq 0 ] && \
+     [ -z "${CONTENT:-}" ] && [ -z "${TEMPLATE:-}" ] && [ -z "${BATCH_FILE:-}" ] && \
+     [ "${CHAT_MODE:-0}" -ne 1 ] && [ "${REFRESH_MODELS:-0}" -ne 1 ] && \
+     [ "${LIST_MODELS:-0}" -ne 1 ] && [ "${LIST_MODELS_RAW:-0}" -ne 1 ] && \
+     [ "${LIST_PROVIDERS:-0}" -ne 1 ] && [ "${LIST_PROVIDERS_RAW:-0}" -ne 1 ] && \
+     [ "${SHOW_CONFIG:-0}" -ne 1 ] && [ "${DIAGNOSTICS:-0}" -ne 1 ] && \
+     [ "${BOOTSTRAP_ONLY:-0}" -ne 1 ]; then
     log_info_user "PROVIDER" "Provider set to: ${PROVIDER:-}"
     exit 0
   fi
@@ -10041,8 +10261,11 @@ if [ "${DIAGNOSTICS:-0}" -eq 1 ]; then
   printf '  - Allowed Models Count: %d\n' "$allowed_count"
   # --- Extras Manifest Diagnostics ---
   manifest_path="${BASH4LLM_EXTRAS_DIR:-}/manifest.sha256"
-  if [ -f "$manifest_path" ] && [ -r "$manifest_path" ]; then
-    total_entries="$(grep -vE '^[[:space:]]*#' "$manifest_path" | grep -c -v '^[[:space:]]*$' || echo 0)"
+  if [ -L "$manifest_path" ] || { [ -e "$manifest_path" ] && [ ! -f "$manifest_path" ]; }; then
+    printf '  - Extras Integrity Manifest: %b[UNSAFE: SYMLINK/NON-REGULAR]%b\n' "${C_RED:-}" "${C_RST:-}"
+  elif [ -f "$manifest_path" ] && [ -r "$manifest_path" ]; then
+    total_entries="$(grep -vE '^[[:space:]]*#' "$manifest_path" | grep -c -v '^[[:space:]]*$' || true)"
+    [[ "${total_entries:-}" =~ ^[0-9]+$ ]] || total_entries=0
     printf '  - Extras Integrity Manifest: %b[PRESENT]%b (%d entries registered)\n' "${C_GREEN:-}" "${C_RST:-}" "$total_entries"
   else
     printf '  - Extras Integrity Manifest: %b[NOT FOUND]%b (Optional/Development mode)\n' "${C_YELLOW:-}" "${C_RST:-}"
@@ -10066,7 +10289,7 @@ if [ "${DIAGNOSTICS:-0}" -eq 1 ]; then
     
     # TLS handshake verification to the active endpoint
     resolve_provider_url "${PROVIDER:-}" >/dev/null 2>&1 || true
-    if [ -n "${BASH4LLM_PROVIDER_URL:-}" ] && [ "${BASH4LLM_SKIP_NETWORK:-0}" -ne 1 ]; then
+    if [ -n "${BASH4LLM_PROVIDER_URL:-}" ] && enforce_network_policy >/dev/null 2>&1; then
       current_host=""
       current_host="$(printf '%s' "${BASH4LLM_PROVIDER_URL}" | sed -E 's#https?://([^:/]+).*#\1#')"
       printf '    * TLS Handshake (%s): ' "$current_host"
@@ -10223,6 +10446,7 @@ fi
 
 MODEL="$FINAL_MODEL"
 
+_b4l_max_in="${BASH4LLM_MAX_INPUT_BYTES:-10485760}"
 STDIN_CONTENT=""
 if [ "${JSON_INPUT_FROM_STDIN:-0}" -eq 1 ]; then
   if [ -t 0 ]; then
@@ -10230,9 +10454,15 @@ if [ "${JSON_INPUT_FROM_STDIN:-0}" -eq 1 ]; then
     exit "${BASH4LLM_ERR_PARSE:-13}"
   fi
   _b4l_json_file="$(_tmpf file "$RUN_TMPDIR" json_stdin 2>/dev/null)" || exit "${BASH4LLM_ERR_TMP:-15}"
-  if ! cat - > "$_b4l_json_file" 2>/dev/null; then
+  if ! ( if _has_head_c_bin; then "$BASH4LLM_HEAD_C_BIN" -c "$((_b4l_max_in + 1))"; else cat -; fi ) > "$_b4l_json_file" 2>/dev/null; then
     rm -f -- "$_b4l_json_file" 2>/dev/null || true
     log_error "TMP" "Failed to read JSON input from stdin"
+    exit "${BASH4LLM_ERR_TMP:-15}"
+  fi
+  _b4l_in_sz="$(file_size "$_b4l_json_file" 2>/dev/null || echo 0)"
+  if [ "${_b4l_in_sz:-0}" -gt "$_b4l_max_in" ]; then
+    rm -f -- "$_b4l_json_file" 2>/dev/null || true
+    log_error "TMP" "JSON input from stdin exceeds maximum allowed size (${_b4l_max_in} bytes)"
     exit "${BASH4LLM_ERR_TMP:-15}"
   fi
   _b4l_vfi_rc=0
@@ -10246,24 +10476,30 @@ if [ "${JSON_INPUT_FROM_STDIN:-0}" -eq 1 ]; then
     log_error "SEC" "JSON input from stdin rejected (binary or unsafe control bytes detected)"
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
-  if ! jq -s -e 'length == 1 and (.[0] | type == "object")' "$_b4l_json_file" >/dev/null 2>&1; then
+  if ! _run_clean_env jq -s -e 'length == 1 and (.[0] | type == "object")' "$_b4l_json_file" >/dev/null 2>&1; then
     rm -f -- "$_b4l_json_file" 2>/dev/null || true
     log_error "PARSE" "Malformed or non-object JSON input from stdin"
     exit "${BASH4LLM_ERR_PARSE:-13}"
   fi
-  if jq -e 'type == "object" and ([keys[] | ascii_downcase] | index("api_key") != null)' "$_b4l_json_file" >/dev/null 2>&1; then
+  if _run_clean_env jq -e 'type == "object" and ([keys[] | ascii_downcase] | index("api_key") != null)' "$_b4l_json_file" >/dev/null 2>&1; then
     rm -f -- "$_b4l_json_file" 2>/dev/null || true
     log_error "SEC" "Rejected JSON input containing forbidden top-level api_key field"
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
-  JSON_INPUT="$(cat "$_b4l_json_file")"
+  JSON_INPUT="$(cat -- "$_b4l_json_file")"
   rm -f -- "$_b4l_json_file" 2>/dev/null || true
-  unset _b4l_json_file _b4l_vfi_rc 2>/dev/null || true
-elif [ ! -t 0 ]; then
+  unset _b4l_json_file _b4l_vfi_rc _b4l_in_sz 2>/dev/null || true
+elif [ ! -t 0 ] && [ "${JSON_INPUT_CLI_SET:-0}" -ne 1 ] && [ "${#FILE_INPUTS[@]}" -eq 0 ] && [ -z "${BATCH_FILE:-}" ]; then
   _b4l_stdin_file="$(_tmpf file "$RUN_TMPDIR" stdin_raw 2>/dev/null)" || exit "${BASH4LLM_ERR_TMP:-15}"
-  if ! cat - > "$_b4l_stdin_file" 2>/dev/null; then
+  if ! ( if _has_head_c_bin; then "$BASH4LLM_HEAD_C_BIN" -c "$((_b4l_max_in + 1))"; else cat -; fi ) > "$_b4l_stdin_file" 2>/dev/null; then
     rm -f -- "$_b4l_stdin_file" 2>/dev/null || true
     log_error "TMP" "Failed to read input from stdin"
+    exit "${BASH4LLM_ERR_TMP:-15}"
+  fi
+  _b4l_in_sz="$(file_size "$_b4l_stdin_file" 2>/dev/null || echo 0)"
+  if [ "${_b4l_in_sz:-0}" -gt "$_b4l_max_in" ]; then
+    rm -f -- "$_b4l_stdin_file" 2>/dev/null || true
+    log_error "TMP" "Stdin exceeds maximum allowed size (${_b4l_max_in} bytes)"
     exit "${BASH4LLM_ERR_TMP:-15}"
   fi
   _b4l_vfi_rc=0
@@ -10281,13 +10517,17 @@ elif [ ! -t 0 ]; then
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
   rm -f -- "$_b4l_stdin_file" 2>/dev/null || true
-  unset _b4l_stdin_file _b4l_vfi_rc 2>/dev/null || true
+  unset _b4l_stdin_file _b4l_vfi_rc _b4l_in_sz 2>/dev/null || true
 fi
 
 if [ "${JSON_INPUT_FROM_STDIN:-0}" -eq 0 ] && { [ "${JSON_INPUT_CLI_SET:-0}" -eq 1 ] || [ -n "${JSON_INPUT:-}" ]; }; then
   if [ -z "${JSON_INPUT:-}" ]; then
     log_error "PARSE" "JSON input is empty"
     exit "${BASH4LLM_ERR_PARSE:-13}"
+  fi
+  if [ "${#JSON_INPUT}" -gt "$_b4l_max_in" ]; then
+    log_error "TMP" "JSON input exceeds maximum allowed size (${_b4l_max_in} bytes)"
+    exit "${BASH4LLM_ERR_TMP:-15}"
   fi
   _b4l_json_file="$(_tmpf file "$RUN_TMPDIR" json_arg 2>/dev/null)" || exit "${BASH4LLM_ERR_TMP:-15}"
   printf '%s' "$JSON_INPUT" > "$_b4l_json_file"
@@ -10302,12 +10542,12 @@ if [ "${JSON_INPUT_FROM_STDIN:-0}" -eq 0 ] && { [ "${JSON_INPUT_CLI_SET:-0}" -eq
     log_error "SEC" "JSON input rejected (binary or unsafe control bytes detected)"
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
-  if ! jq -s -e 'length == 1 and (.[0] | type == "object")' "$_b4l_json_file" >/dev/null 2>&1; then
+  if ! _run_clean_env jq -s -e 'length == 1 and (.[0] | type == "object")' "$_b4l_json_file" >/dev/null 2>&1; then
     rm -f -- "$_b4l_json_file" 2>/dev/null || true
     log_error "PARSE" "Malformed or non-object JSON input"
     exit "${BASH4LLM_ERR_PARSE:-13}"
   fi
-  if jq -e 'type == "object" and ([keys[] | ascii_downcase] | index("api_key") != null)' "$_b4l_json_file" >/dev/null 2>&1; then
+  if _run_clean_env jq -e 'type == "object" and ([keys[] | ascii_downcase] | index("api_key") != null)' "$_b4l_json_file" >/dev/null 2>&1; then
     rm -f -- "$_b4l_json_file" 2>/dev/null || true
     log_error "SEC" "Rejected JSON input containing forbidden top-level api_key field"
     exit "${BASH4LLM_ERR_SEC:-17}"
@@ -10315,6 +10555,7 @@ if [ "${JSON_INPUT_FROM_STDIN:-0}" -eq 0 ] && { [ "${JSON_INPUT_CLI_SET:-0}" -eq
   rm -f -- "$_b4l_json_file" 2>/dev/null || true
   unset _b4l_json_file _b4l_vfi_rc 2>/dev/null || true
 fi
+unset _b4l_max_in 2>/dev/null || true
 
 assemble_content() {
   if [ -n "${CONTENT:-}" ]; then
@@ -10388,23 +10629,39 @@ assemble_content() {
     repl_f="$(_tmpf file "$RUN_TMPDIR" tmpl_repl 2>/dev/null)" || { log_error "TMP" "Failed to allocate template repl file"; exit "${BASH4LLM_ERR_TMP:-15}"; }
     printf '%s' "$CONTENT" > "$repl_f" || { rm -f -- "$repl_f" 2>/dev/null || true; log_error "TMP" "Failed to write template repl file"; exit "${BASH4LLM_ERR_TMP:-15}"; }
     tmp_tmpl="$(_tmpf file "$RUN_TMPDIR" tmpl_out 2>/dev/null)" || { rm -f -- "$repl_f" 2>/dev/null || true; log_error "TMP" "Failed to allocate template output file"; exit "${BASH4LLM_ERR_TMP:-15}"; }
-    if ! B4L_RF="$repl_f" _run_clean_env awk '
+    local _t_max="${BASH4LLM_MAX_INPUT_BYTES:-10485760}" _t_sz=0
+    [[ "$_t_max" =~ ^[1-9][0-9]*$ ]] || _t_max=10485760
+    if ! _t_sz="$(file_size "$_tmpl_c" 2>/dev/null)" || [ "$_t_sz" -gt "$_t_max" ]; then
+      rm -f -- "$repl_f" "$tmp_tmpl" 2>/dev/null || true
+      log_error "TMP" "Template file exceeds max allowed size or unreadable: $_tmpl_path"
+      exit "${BASH4LLM_ERR_TMP:-15}"
+    fi
+    if ! B4L_RF="$repl_f" B4L_TMAX="$_t_max" LC_ALL=C _run_clean_env awk '
       BEGIN {
-        rf = ENVIRON["B4L_RF"]; tok = "{{CONTENT}}"; tlen = length(tok); repl = ""; sep = ""
-        while ((getline rline < rf) > 0) { repl = repl sep rline; sep = sprintf("%c", 10) }
+        rf = ENVIRON["B4L_RF"]; lim = ENVIRON["B4L_TMAX"] + 0
+        tok = "{{CONTENT}}"; tlen = length(tok); repl = ""; sep = ""; out_sz = 0
+        while ((getline rline < rf) > 0) {
+          if (length(repl) + length(sep) + length(rline) > lim) exit 3
+          repl = repl sep rline; sep = sprintf("%c", 10)
+        }
         close(rf)
+        rlen = length(repl)
       }
       {
         line = $0
         while ((idx = index(line, tok)) > 0) {
+          out_sz += (idx - 1) + rlen
+          if (out_sz > lim) exit 3
           printf "%s%s", substr(line, 1, idx - 1), repl
           line = substr(line, idx + tlen)
         }
+        out_sz += length(line) + 1
+        if (out_sz > lim) exit 3
         print line
       }
     ' "$_tmpl_c" > "$tmp_tmpl"; then
       rm -f -- "$repl_f" "$tmp_tmpl" 2>/dev/null || true
-      log_error "TMP" "Template expansion failed: $_tmpl_path"
+      log_error "TMP" "Template expansion failed or exceeded ${_t_max} bytes limit: $_tmpl_path"
       exit "${BASH4LLM_ERR_TMP:-15}"
     fi
     rm -f -- "$repl_f" 2>/dev/null || true
@@ -10494,26 +10751,39 @@ _batch_log_error() {
 
 _save_thread_turn() {
   [ "${DRY_RUN:-0}" -ne 1 ] && [ -n "${THREAD_ID:-}" ] || return 0
-  local ms="" mc="" mj="" atxt=""
+  local ms="" mc="" mj="" atxt="" _sea_rc=0
   if [ -n "${CONTENT:-}" ]; then
     ms="cli"; mc="$(thread_sanitize_cmd "$0 ${ARGS[*]:-}")"
     mj="$(_run_clean_env jq -c -n --arg source "$ms" --arg cmd "$mc" --arg id "" '{source:$source, cmd:$cmd, id:$id}')"
     if [ "${_engine_available:-0}" -eq 1 ]; then
-      session_engine_append "$THREAD_ID" "user" "$CONTENT" "$mj" >/dev/null 2>&1 \
-        || thread_append "$THREAD_ID" "user" "$CONTENT" "$mj" || log_warn "THREAD" "failed to append user message"
+      _sea_rc=0
+      session_engine_append "$THREAD_ID" "user" "$CONTENT" "$mj" >/dev/null 2>&1 || _sea_rc=$?
+      if [ "$_sea_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+        log_error "SEC" "session_engine_append rejected user message (rc=17)"
+        return "${BASH4LLM_ERR_SEC:-17}"
+      elif [ "$_sea_rc" -ne 0 ]; then
+        thread_append "$THREAD_ID" "user" "$CONTENT" "$mj" || log_warn "THREAD" "failed to append user message"
+      fi
     else
       thread_append "$THREAD_ID" "user" "$CONTENT" "$mj" || log_warn "THREAD" "failed to append user message"
     fi
   fi
   if [ -s "${RESP:-}" ]; then
     atxt="$(extract_text_from_resp 2>/dev/null || true)"
-    atxt="$(printf '%s' "$atxt" | tr -d '\015' | sed -e '/^[[:space:]]*$/d' || true)"
-    if [ -n "${atxt:-}" ]; then
+    atxt="$(printf '%s' "$atxt" | tr -d '\015' || true)"
+    if [[ "$atxt" =~ [^[:space:]] ]]; then
       ms="provider"
       mj="$(_run_clean_env jq -c -n --arg source "$ms" --arg model "${MODEL:-}" --arg id "" '{source:$source, model:$model, id:$id}')"
       if [ "${_engine_available:-0}" -eq 1 ]; then
-        session_engine_append "$THREAD_ID" "assistant" "$atxt" "$mj" \
-          || { log_warn "THREAD" "session_engine_append failed; fallback"; thread_append "$THREAD_ID" "assistant" "$atxt" "$mj" || log_warn "THREAD" "failed to append assistant message"; }
+        _sea_rc=0
+        session_engine_append "$THREAD_ID" "assistant" "$atxt" "$mj" || _sea_rc=$?
+        if [ "$_sea_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+          log_error "SEC" "session_engine_append rejected assistant message (rc=17)"
+          return "${BASH4LLM_ERR_SEC:-17}"
+        elif [ "$_sea_rc" -ne 0 ]; then
+          log_warn "THREAD" "session_engine_append failed; fallback"
+          thread_append "$THREAD_ID" "assistant" "$atxt" "$mj" || log_warn "THREAD" "failed to append assistant message"
+        fi
       else
         thread_append "$THREAD_ID" "assistant" "$atxt" "$mj" || log_warn "THREAD" "failed to append assistant message"
       fi
@@ -10544,7 +10814,10 @@ if [ -n "$BATCH_FILE" ]; then
   _batch_max_rc=0
   _batch_item_idx=0
   while IFS= read -r line || [ -n "$line" ]; do
-    case "$line" in ''|\#*) continue ;; esac
+    line="${line%$'\015'}"
+    _b_trim="${line#"${line%%[![:space:]]*}"}"
+    case "$_b_trim" in ''|\#*) continue ;; esac
+    unset FALLBACK_PAYLOAD TRANSFORMED_PAYLOAD 2>/dev/null || true
     _batch_item_idx=$((_batch_item_idx + 1))
     CONTENT="$line"
     if ensure_run_tmpdir; then
