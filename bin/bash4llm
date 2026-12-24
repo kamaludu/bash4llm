@@ -805,23 +805,48 @@ dbg() {
 # --------------------------------------------------
 # Terminal Color Theme Initialization (conforms to NO_COLOR standard)
 # --------------------------------------------------
-# Pre-parse arguments to intercept early flags
+# Pre-parse arguments to intercept early flags (argument-aware)
 BOOTSTRAP_ONLY="${BOOTSTRAP_ONLY:-0}"
 if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "$#" -gt 0 ]; then
-  for _arg in "$@"; do
-    if [ "$_arg" = "--no-color" ]; then
-      export NO_COLOR=1
-    elif [ "$_arg" = "--" ]; then
-      break
-    elif [ "$_arg" = "--dry-run" ]; then
-      DRY_RUN=1
-    elif [ "$_arg" = "--bootstrap-only" ]; then
-      BOOTSTRAP_ONLY=1
-    elif [ "$_arg" = "--json-diagnostics" ]; then
-      JSON_DIAGNOSTICS=1
-    fi
+  _pi=1
+  while [ "$_pi" -le "$#" ]; do
+    _parg="${!_pi}"
+    case "$_parg" in
+      --no-color)          export NO_COLOR=1 ;;
+      --dry-run)           DRY_RUN=1 ;;
+      --bootstrap-only)    BOOTSTRAP_ONLY=1 ;;
+      --json-diagnostics)  JSON_DIAGNOSTICS=1 ;;
+      --delete-thread|--rename-thread|--title|--set-default|-m|--model|-f|--json-input|--template|--batch|--thread|--system|--ture|--temperature|--max|--out|--threshold|--validate-regex|--explain-error|--print-model-file)
+        _pi=$((_pi+2))
+        continue
+        ;;
+      --thread-window)
+        _pni=$((_pi+1))
+        if [ "$_pni" -le "$#" ]; then
+          _pnext="${!_pni}"
+          if [ -n "$_pnext" ] && [ "${_pnext:0:1}" != "-" ]; then
+            _pi=$((_pi+2))
+            continue
+          fi
+        fi
+        ;;
+      --provider|--providers|--install-extras|--install-extra)
+        _pni=$((_pi+1))
+        if [ "$_pni" -le "$#" ]; then
+          _pnext="${!_pni}"
+          if [ "${_pnext:0:1}" != "-" ]; then
+            _pi=$((_pi+2))
+            continue
+          fi
+        fi
+        ;;
+      --|--help|-h|--version|--test|--run-all-test|--run-all-tests|--gui|--webapp)
+        break
+        ;;
+    esac
+    _pi=$((_pi+1))
   done
-  unset _arg
+  unset _pi _parg _pni _pnext
 fi
 
 # The color check remains extremely clean, with only the safe 'dumb' terminal check added
@@ -2880,9 +2905,13 @@ stage_b64() {
 
   max_bytes="${MAX_STAGE_BYTES:-10485760}"
   [ -n "$dst" ] || return 1
+  if [ -L "$dst" ] || { [ -e "$dst" ] && [ ! -f "$dst" ]; } || ! _verify_path_no_symlinks "$dst" 1; then
+    log_error "SEC" "Symbolic link, unverifiable, or non-regular staging destination: $dst"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
 
   workdir="$(dirname "$dst")"
-  safe_mkdir "$workdir" 700
+  safe_mkdir "$workdir" 700 || return $?
 
   if [ -n "$src" ]; then
     if [ ! -f "$src" ] || [ ! -s "$src" ]; then
@@ -2929,14 +2958,23 @@ stage_b64() {
     return 1
   fi
 
-  chmod 600 "$tmp_b64" 2>/dev/null || true
+  chmod 600 "$tmp_b64" 2>/dev/null || {
+    rm -f -- "$tmp_b64" 2>/dev/null || true
+    [ "$tmp_local_is_temp" -eq 1 ] && rm -f -- "$tmp_local" 2>/dev/null || true
+    return 1
+  }
+  if [ -L "$dst" ] || { [ -e "$dst" ] && [ ! -f "$dst" ]; }; then
+    rm -f -- "$tmp_b64" 2>/dev/null || true
+    [ "$tmp_local_is_temp" -eq 1 ] && rm -f -- "$tmp_local" 2>/dev/null || true
+    log_error "SEC" "Symbolic link or non-regular staging destination: $dst"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
 
   lockfile="${workdir%/}/.bash4llm.lock"
   lock_exec "$lockfile" 10 -- _run_clean_env mv -f -- "$tmp_b64" "$dst" || {
     rm -f -- "$tmp_local" "$tmp_b64" 2>/dev/null || true
     return 1
   }
-  chmod 600 "$dst" 2>/dev/null || true
 
   [ "$tmp_local_is_temp" -eq 1 ] && rm -f -- "$tmp_local" 2>/dev/null || true
 
@@ -3087,7 +3125,7 @@ lock_exec() {
 
   if [ -L "$lockfile" ]; then
     log_error "SEC" "lockfile is a symlink: $lockfile. Aborting."
-    if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit 15; else return 15; fi
+    if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_SEC:-17}"; else return "${BASH4LLM_ERR_SEC:-17}"; fi
   fi
 
   safe_mkdir "$(dirname "$lockfile")" 700
@@ -3240,8 +3278,13 @@ atomic_write() {
   [ -n "$dest" ] || return "$BASH4LLM_ERR_TMP"
   local destdir="" tmp="" lockfile="" rc=""
 
+  if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -f "$dest" ]; } || ! _verify_path_no_symlinks "$dest" 1; then
+    log_error "SEC" "Symbolic link, unverifiable, or non-regular destination path: $dest"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+
   destdir="$(dirname -- "$dest")"
-  safe_mkdir "$destdir" 700
+  safe_mkdir "$destdir" 700 || return $?
   lockfile="${destdir}/.bash4llm.lock"
 
   tmp="$( ( umask 077; mktemp "${destdir}/.groq-atomic.XXXXXX" 2>/dev/null || mktemp "${BASH4LLM_TMPDIR:-$destdir}/.groq-atomic.XXXXXX" 2>/dev/null ) || true)"
@@ -3255,14 +3298,22 @@ atomic_write() {
     log_error "ATOMICFAIL" "writing to temp failed"
     return "$BASH4LLM_ERR_TMP"
   fi
-  chmod 600 "$tmp" 2>/dev/null || true
+  chmod 600 "$tmp" 2>/dev/null || {
+    rm -f -- "$tmp" 2>/dev/null || true
+    log_error "ATOMICFAIL" "chmod failed on temp file"
+    return "$BASH4LLM_ERR_TMP"
+  }
+  if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -f "$dest" ]; }; then
+    rm -f -- "$tmp" 2>/dev/null || true
+    log_error "SEC" "Symbolic link or non-regular destination path: $dest"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
 
   lock_exec "$lockfile" "$timeout" -- mv -f -- "$tmp" "$dest" || {
     rc=$?
     rm -f -- "$tmp" 2>/dev/null || true
     return "$rc"
   }
-  chmod 600 "$dest" 2>/dev/null || true
 
   return 0
 }
@@ -3377,8 +3428,8 @@ ensure_run_tmpdir() {
           ERRF="$RUN_TMPDIR/err.log"
 
           if [ "$print_only" -eq 0 ] && [ "$subshell" -eq 0 ]; then
-            if [ -L "$RESP" ] || [ -L "$ERRF" ]; then
-              log_error "SEC" "Symbolic link detected on runtime RESP or ERRF path"
+            if [ -L "$RESP" ] || { [ -e "$RESP" ] && [ ! -f "$RESP" ]; } || [ -L "$ERRF" ] || { [ -e "$ERRF" ] && [ ! -f "$ERRF" ]; }; then
+              log_error "SEC" "Symbolic link or non-regular file detected on runtime RESP or ERRF path"
               return "${BASH4LLM_ERR_SEC:-17}"
             fi
             if [ ! -e "$RESP" ]; then ( umask 077; : > "$RESP" ) 2>/dev/null || true; fi
@@ -3498,7 +3549,6 @@ ui_state_write() {
   target="$dir/$name"
 
   printf '%s' "$content" | atomic_write "$target" 10 || { log_warn "UI_STATE" "atomic write failed for $target"; return 1; }
-  chmod 600 "$target" 2>/dev/null || true
   if [ "${DEBUG:-0}" -eq 1 ]; then
     log_info "UI_STATE" "wrote $target (size $(wc -c < "$target" 2>/dev/null)B)"
   fi
@@ -3958,7 +4008,11 @@ EOF
 
       # Check Provider API Version Contract if declared by provider
       if [ -n "${BASH4LLM_PROVIDER_API_VERSION:-}" ]; then
-        if [ "$BASH4LLM_PROVIDER_API_VERSION" -gt "${BASH4LLM_SUPPORTED_PROVIDER_API:-1}" ]; then
+        if [[ ! "$BASH4LLM_PROVIDER_API_VERSION" =~ ^[1-9][0-9]*$ ]]; then
+          log_error "PROVIDER" "Provider '$provider' declared invalid API version: $BASH4LLM_PROVIDER_API_VERSION"
+          exit 98
+        fi
+        if [ "$((10#$BASH4LLM_PROVIDER_API_VERSION))" -gt "${BASH4LLM_SUPPORTED_PROVIDER_API:-1}" ]; then
           log_error "PROVIDER" "Provider '$provider' requires unsupported API version $BASH4LLM_PROVIDER_API_VERSION (Core supports max ${BASH4LLM_SUPPORTED_PROVIDER_API:-1})"
           exit 98
         fi
@@ -4202,11 +4256,18 @@ save_to_history() {
   dest="$BASH4LLM_HISTORY_DIR/$filename"
   lockfile="$HISTORY_LOCK"
 
-  if ! lock_exec "$lockfile" "$BASH4LLM_LOCK_TIMEOUT_HISTORY" -- bash -c '
-      set -e
-      mv -f -- "$1" "$2"
-      chmod 600 "$2" 2>/dev/null || true
-    ' _ "$tmpf" "$dest"
+  chmod 600 "$tmpf" 2>/dev/null || {
+    rm -f -- "$tmpf" 2>/dev/null || true
+    log_error "HISTORYFAIL" "save_to_history: failed to secure tmp file $tmpf"
+    return "$BASH4LLM_ERR_TMP"
+  }
+  if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -f "$dest" ]; }; then
+    rm -f -- "$tmpf" 2>/dev/null || true
+    log_error "SEC" "Symbolic link or non-regular history destination: $dest"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+
+  if ! lock_exec "$lockfile" "$BASH4LLM_LOCK_TIMEOUT_HISTORY" -- mv -f -- "$tmpf" "$dest"
   then
     rc=$?
     rm -f -- "$tmpf" 2>/dev/null || true
@@ -4299,8 +4360,13 @@ manifest_add_part() {
     return 1
   fi
 
+  chmod 600 "$tmp_part" 2>/dev/null || { rm -f -- "$tmp_part" 2>/dev/null || true; log_error "MANIFESTFAIL" "cannot secure staged part $tmp_part"; return 1; }
+  if [ -L "$part_b64" ] || { [ -e "$part_b64" ] && [ ! -f "$part_b64" ]; }; then
+    rm -f -- "$tmp_part" 2>/dev/null || true
+    log_error "SEC" "Unsafe part destination path: $part_b64"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
   mv -f -- "$tmp_part" "$part_b64" 2>/dev/null || { rm -f -- "$tmp_part" 2>/dev/null || true; log_error "MANIFESTFAIL" "cannot move staged part to $part_b64"; return 1; }
-  chmod 600 "$part_b64" 2>/dev/null || true
 
   if ! lock_exec "$lockfile" "$timeout" -- _locked_manifest_add_part "$manifest" "$part_b64" "$name" "$mime"; then
     rm -f -- "$part_b64" 2>/dev/null || true
@@ -4626,7 +4692,7 @@ _locked_manifest_create() {
     if ! b64encode < "$tmp_json" > "$tmp_b64" || [ ! -s "$tmp_b64" ]; then
       exit 1
     fi
-    chmod 600 "$tmp_json" "$tmp_b64" 2>/dev/null || true
+    chmod 600 "$tmp_json" "$tmp_b64" 2>/dev/null || exit 1
     if ! mv -f -- "$tmp_b64" "${manifest}.b64" 2>/dev/null; then
       exit 1
     fi
@@ -4635,7 +4701,6 @@ _locked_manifest_create() {
       exit 1
     fi
     tmp_json=""
-    chmod 600 "$manifest" "${manifest}.b64" 2>/dev/null || true
     exit 0
   )
 }
@@ -4687,7 +4752,7 @@ _locked_manifest_add_part() {
     if ! b64encode < "$tmp_new" > "$tmp_b64" || [ ! -s "$tmp_b64" ]; then
       exit 1
     fi
-    chmod 600 "$tmp_new" "$tmp_b64" 2>/dev/null || true
+    chmod 600 "$tmp_new" "$tmp_b64" 2>/dev/null || exit 1
     if ! mv -f -- "$tmp_b64" "${manifest}.b64" 2>/dev/null; then
       exit 1
     fi
@@ -4696,7 +4761,6 @@ _locked_manifest_add_part() {
       exit 1
     fi
     tmp_new=""
-    chmod 600 "$manifest" "${manifest}.b64" 2>/dev/null || true
     exit 0
   )
 }
@@ -4918,9 +4982,13 @@ _thread_state_write_unlocked() {
     rm -f -- "$tmp" 2>/dev/null || true
     return "${BASH4LLM_ERR_TMP:-15}"
   fi
-  chmod 600 "$tmp" 2>/dev/null || true
+  chmod 600 "$tmp" 2>/dev/null || { rm -f -- "$tmp" 2>/dev/null || true; return "${BASH4LLM_ERR_TMP:-15}"; }
+  if [ -L "$target" ] || { [ -e "$target" ] && [ ! -f "$target" ]; }; then
+    rm -f -- "$tmp" 2>/dev/null || true
+    log_error "SEC" "Symbolic link or non-regular thread ui_state file: $target"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
   mv -f -- "$tmp" "$target" 2>/dev/null || { rm -f -- "$tmp" 2>/dev/null || true; return "${BASH4LLM_ERR_TMP:-15}"; }
-  chmod 600 "$target" 2>/dev/null || true
 }
 
 _thread_meta_upsert_locked() {
@@ -4992,9 +5060,13 @@ _thread_delete_locked() {
   fi
   if [ -f "$ifile" ]; then
     if _run_clean_env jq --arg tid "$tid" '.threads = ((.threads // []) - [$tid])' "$ifile" > "$t_idx" 2>/dev/null; then
-      chmod 600 "$t_idx" 2>/dev/null || true
-      mv -f -- "$t_idx" "$ifile" 2>/dev/null
-      chmod 600 "$ifile" 2>/dev/null || true
+      chmod 600 "$t_idx" 2>/dev/null || { rm -f -- "$t_idx" 2>/dev/null || true; return 1; }
+      if [ -L "$ifile" ]; then
+        rm -f -- "$t_idx" 2>/dev/null || true
+        log_error "SEC" "Thread index file is a symlink: $ifile"
+        return "${BASH4LLM_ERR_SEC:-17}"
+      fi
+      mv -f -- "$t_idx" "$ifile" 2>/dev/null || { rm -f -- "$t_idx" 2>/dev/null || true; return 1; }
     else
       rm -f -- "$t_idx" 2>/dev/null || true
     fi
@@ -5043,9 +5115,13 @@ _thread_rename_locked() {
     _run_clean_env jq -c -n --arg id "$tid" --arg title "$title" --argjson msg_count "$m_count" --arg last_ts "$l_ts" \
       '{id:$id, title:$title, active:true, msg_count:$msg_count, last_ts:$last_ts}' > "$t_meta"
   fi
-  chmod 600 "$t_meta" 2>/dev/null || true
-  mv -f -- "$t_meta" "$mfile"
-  chmod 600 "$mfile" 2>/dev/null || true
+  chmod 600 "$t_meta" 2>/dev/null || { rm -f -- "$t_meta" 2>/dev/null || true; return 1; }
+  if [ -L "$mfile" ]; then
+    rm -f -- "$t_meta" 2>/dev/null || true
+    log_error "SEC" "Symbolic link detected during thread rename: $mfile"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  mv -f -- "$t_meta" "$mfile" || { rm -f -- "$t_meta" 2>/dev/null || true; return 1; }
 }
 
 thread_rename_core() {
@@ -5554,6 +5630,8 @@ _thread_hash() {
       fi
       [ "${#_ps[@]}" -eq 4 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ] && [ "${_ps[2]:-1}" -eq 0 ] && [ "${_ps[3]:-1}" -eq 0 ]
     )" || return 1
+    h="${h//\//_}"
+    h="${h//+/-}"
   fi
   printf '%s' "$h"
   return 0
@@ -5582,8 +5660,13 @@ thread_cache_get() {
   fi
   if [ ! -f "$file" ]; then return 1; fi
   read -r ts < "$file" 2>/dev/null || ts=0
-  now="$(date +%s)"
-  if [ "$now" -ge "$ts" ]; then
+  if [[ ! "${ts:-}" =~ ^[0-9]+$ ]]; then
+    rm -f -- "$file" 2>/dev/null || true
+    return 1
+  fi
+  now="$(date +%s 2>/dev/null || echo 0)"
+  [[ "$now" =~ ^[1-9][0-9]*$ ]] || return 1
+  if [ "$now" -ge "$((10#$ts))" ]; then
     rm -f -- "$file" 2>/dev/null || true
     return 1
   fi
@@ -5714,7 +5797,10 @@ MAX_RETRIES="${MAX_RETRIES:-1}"
 
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   if type ensure_config_dir >/dev/null 2>&1; then
-    ensure_config_dir >/dev/null 2>&1 || true
+    _ec_r_rc=0
+    ensure_config_dir >/dev/null 2>&1 || _ec_r_rc=$?
+    [ "$_ec_r_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ] && exit "${BASH4LLM_ERR_SEC:-17}"
+    unset _ec_r_rc
   else
     safe_mkdir "${BASH4LLM_CONFIG_DIR}" 700
   fi
@@ -6569,14 +6655,18 @@ _locked_refresh_models_from_b64() {
     tmp_dec=""
     return 1
   fi
-  chmod 600 "$tmp_dec" 2>/dev/null || true
+  chmod 600 "$tmp_dec" 2>/dev/null || { rm -f -- "$tmp_dec" 2>/dev/null || true; tmp_dec=""; return 1; }
+  if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -f "$dest" ]; }; then
+    rm -f -- "$tmp_dec" 2>/dev/null || true
+    tmp_dec=""
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
   if ! mv -f -- "$tmp_dec" "$dest" 2>/dev/null; then
     rm -f -- "$tmp_dec" 2>/dev/null || true
     tmp_dec=""
     return 1
   fi
   tmp_dec=""
-  chmod 600 "$dest" 2>/dev/null || true
   return 0
 }
 
@@ -7188,15 +7278,22 @@ build_payload_from_vars() {
     chmod 700 "$_dr_root" "$_dr_root/config" "$_dr_root/models" "$_dr_root/templates" "$_dr_root/history" "$_dr_root/tmp" "$_dr_root/tmp/run" "$_dr_root/tmp/rates" "$_dr_root/var" "$_dr_root/var/run" "$_dr_root/var/run/locks" "$_dr_root/extras" "$_dr_root/extras/providers" "$_dr_root/local-extras" "$_dr_root/local-extras/providers" 2>/dev/null || true
     _copy_dir_no_symlinks_no_secrets "${BASH4LLM_CONFIG_DIR:-}" "$_dr_root/config" 1
     _copy_dir_no_symlinks_no_secrets "${BASH4LLM_MODELS_DIR:-}" "$_dr_root/models" 0
-    if [ -n "${BUILD_MESSAGES_FILE:-}" ] && [ ! -L "$BUILD_MESSAGES_FILE" ] && [ -f "$BUILD_MESSAGES_FILE" ] && [ -r "$BUILD_MESSAGES_FILE" ]; then
-      _dr_bmf="$_dr_root/tmp/run/messages.json"
-      local _bmf_rc=0
-      _safe_copy_regular_file "$BUILD_MESSAGES_FILE" "$_dr_bmf" || _bmf_rc=$?
-      if [ "$_bmf_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+    if [ -n "${BUILD_MESSAGES_FILE:-}" ]; then
+      if [ -L "$BUILD_MESSAGES_FILE" ] || { [ -e "$BUILD_MESSAGES_FILE" ] && [ ! -f "$BUILD_MESSAGES_FILE" ]; } || ! _verify_path_no_symlinks "$BUILD_MESSAGES_FILE" 1; then
         rm -rf -- "$_dr_root" "$_dr_meta" 2>/dev/null || true
+        log_error "SEC" "Symbolic link, unverifiable, or non-regular BUILD_MESSAGES_FILE rejected in dry-run: $BUILD_MESSAGES_FILE"
         return "${BASH4LLM_ERR_SEC:-17}"
-      elif [ "$_bmf_rc" -ne 0 ]; then
-        _dr_bmf=""
+      fi
+      if [ -f "$BUILD_MESSAGES_FILE" ] && [ -r "$BUILD_MESSAGES_FILE" ]; then
+        _dr_bmf="$_dr_root/tmp/run/messages.json"
+        local _bmf_rc=0
+        _safe_copy_regular_file "$BUILD_MESSAGES_FILE" "$_dr_bmf" || _bmf_rc=$?
+        if [ "$_bmf_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+          rm -rf -- "$_dr_root" "$_dr_meta" 2>/dev/null || true
+          return "${BASH4LLM_ERR_SEC:-17}"
+        elif [ "$_bmf_rc" -ne 0 ]; then
+          _dr_bmf=""
+        fi
       fi
     fi
     (
@@ -9651,9 +9748,16 @@ fi
 
 if [ "${PROVIDER:-}" = "groq" ] && ! is_truthy "${DRY_RUN:-0}"; then
   prov_file="$(canonical_provider_url_file)"
+  if [ -L "$prov_file" ] || { [ -e "$prov_file" ] && [ ! -f "$prov_file" ]; }; then
+    log_error "SEC" "Symbolic link or non-regular provider-url file: $prov_file"
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
   if [ ! -f "$prov_file" ] || [ ! -s "$prov_file" ]; then
     embedded_url="https://api.groq.com/openai/v1/chat/completions"
-    write_provider_url_if_missing "groq" "$embedded_url" >/dev/null 2>&1 || true
+    _wpu_rc=0
+    write_provider_url_if_missing "groq" "$embedded_url" >/dev/null 2>&1 || _wpu_rc=$?
+    [ "$_wpu_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ] && exit "${BASH4LLM_ERR_SEC:-17}"
+    unset _wpu_rc
   fi
 fi
 
