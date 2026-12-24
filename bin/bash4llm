@@ -66,11 +66,13 @@ fi
 # Only set strict shell options if executed directly,
 # preventing pollution of the calling interactive shell when sourced.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  set +x +v
   set -euo pipefail
+  IFS=$' \t\n'
 fi
 
 # Environment Sanitization - Unset high-risk environment variables to prevent injection or environment hijacking
-unset BASH_ENV ENV CDPATH GLOBIGNORE BASH4LLM_AUTH_TOKEN
+unset BASH_ENV ENV CDPATH GLOBIGNORE BASH4LLM_AUTH_TOKEN PS4 BASH_XTRACEFD BASH_LOADABLES_PATH
 
 # Disable writing of core dumps to prevent leaking API keys in RAM to disk on crash
 ulimit -c 0 2>/dev/null || true
@@ -1632,10 +1634,18 @@ _run_clean_env() {
     return "${BASH4LLM_ERR_TMP:-15}"
   fi
   (
-    local _b4l_ev=""
+    set +x +v
+    local _b4l_ev="" _b4l_fl="" _b4l_fn=""
+    while IFS= read -r _b4l_fn; do
+      _b4l_fl="${_b4l_fn##* }"
+      if [ -n "$_b4l_fl" ]; then
+        export -fn "$_b4l_fl" 2>/dev/null || true
+        unset -f "$_b4l_fl" 2>/dev/null || true
+      fi
+    done < <(declare -Fx 2>/dev/null || true)
     while IFS= read -r _b4l_ev; do
       case "$_b4l_ev" in
-        PATH|HOME|TMPDIR|IFS|PWD|USER|LOGNAME|SHELL|TERM|COLORTERM|NO_COLOR|TZ|\
+        PATH|HOME|TMPDIR|PWD|USER|LOGNAME|SHELL|TERM|COLORTERM|NO_COLOR|TZ|\
         LANG|LC_ALL|LC_CTYPE|LC_MESSAGES|LC_NUMERIC|LC_TIME|\
         PREFIX|ANDROID_DATA|ANDROID_ROOT|\
         SSL_CERT_FILE|SSL_CERT_DIR|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|\
@@ -1643,13 +1653,15 @@ _run_clean_env() {
         B4L_*|BASH4LLM_DIR|BASH4LLM_TMPDIR|RUN_TMPDIR|BASH4LLM_EXTRAS_DIR|\
         BASH4LLM_CONFIG_DIR|BASH4LLM_MODELS_DIR|BASH4LLM_HISTORY_DIR|\
         BASH4LLM_PLAT_*|DEBUG|QUIET|DRY_RUN|\
-        BASH_*|UID|EUID|PPID|BASHPID|RANDOM|SECONDS|LINENO|OPTIND|SHLVL|_)
+        BASH_VERSION|BASH_VERSINFO|UID|EUID|PPID|BASHPID|RANDOM|SECONDS|LINENO|OPTIND|SHLVL|_)
           ;;
         *)
           unset "$_b4l_ev" 2>/dev/null || true
           ;;
       esac
     done < <(compgen -v)
+    unset BASH_ENV ENV CDPATH GLOBIGNORE PS4 BASH_XTRACEFD BASH_LOADABLES_PATH 2>/dev/null || true
+    IFS=$' \t\n'
     if [ -n "${BASH4LLM_TMPDIR:-}" ] && [ -d "$BASH4LLM_TMPDIR" ]; then
       unset TMPDIR
       export TMPDIR="$BASH4LLM_TMPDIR"
@@ -1829,24 +1841,38 @@ verify_module_integrity() {
     log_error "SEC" "POLICY VIOLATION: Path security validation failed for manifest, signature, or public key"
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
-  if [ -n "${BASH4LLM_TMPDIR:-}" ] && [ -d "$BASH4LLM_TMPDIR" ] && [ ! -L "${BASH4LLM_TMPDIR%/}" ] && [ -w "$BASH4LLM_TMPDIR" ]; then
-    _mf_snap="$( ( umask 077; mktemp -d "${BASH4LLM_TMPDIR%/}/.mf-snap.XXXXXX" ) 2>/dev/null || true)"
-    if [ -n "$_mf_snap" ] && [ -d "$_mf_snap" ]; then
-      chmod 700 "$_mf_snap" 2>/dev/null || true
-      if _safe_copy_regular_file "$manifest_file" "$_mf_snap/manifest.sha256" \
-         && _safe_copy_regular_file "$_mf_sig" "$_mf_snap/manifest.sha256.sig" \
-         && _safe_copy_regular_file "$_mf_pub" "$_mf_snap/official-ed25519.pub" \
-         && [ ! -L "$_mf_snap/manifest.sha256" ] && [ ! -L "$_mf_snap/manifest.sha256.sig" ] && [ ! -L "$_mf_snap/official-ed25519.pub" ]; then
-        _mf_use="$_mf_snap/manifest.sha256"
-      else
-        rm -rf -- "$_mf_snap" 2>/dev/null || true
-        log_error "SEC" "Failed to snapshot manifest metadata safely"
-        return "${BASH4LLM_ERR_SEC:-17}"
-      fi
-    fi
+  local _vmi_mktemp="" _vmi_chmod=""
+  if [ -z "${BASH4LLM_TMPDIR:-}" ] || [ -L "${BASH4LLM_TMPDIR%/}" ] || [ ! -d "$BASH4LLM_TMPDIR" ] || [ ! -w "$BASH4LLM_TMPDIR" ]; then
+    log_error "SEC" "POLICY VIOLATION: BASH4LLM_TMPDIR unavailable or unsafe for manifest snapshot (fail-closed)"
+    return "${BASH4LLM_ERR_SEC:-17}"
   fi
-  if ! ( [ -n "$_mf_snap" ] && BASH4LLM_EXTRAS_DIR="$_mf_snap"; _verify_manifest_signature "$_mf_use" ); then
-    [ -n "$_mf_snap" ] && rm -rf -- "$_mf_snap" 2>/dev/null || true
+  if ! _vmi_mktemp="$(type -P mktemp 2>/dev/null)" || [ -z "$_vmi_mktemp" ] || ! _vmi_chmod="$(type -P chmod 2>/dev/null)" || [ -z "$_vmi_chmod" ]; then
+    log_error "SEC" "Unable to resolve mktemp/chmod binaries for manifest snapshot"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  _mf_snap="$( ( umask 077; "$_vmi_mktemp" -d "${BASH4LLM_TMPDIR%/}/.mf-snap.XXXXXX" ) 2>/dev/null || true)"
+  if [ -z "$_mf_snap" ] || [ -L "$_mf_snap" ] || [ ! -d "$_mf_snap" ]; then
+    [ -n "$_mf_snap" ] && [ ! -L "$_mf_snap" ] && rm -rf -- "$_mf_snap" 2>/dev/null || true
+    log_error "SEC" "POLICY VIOLATION: Failed to allocate manifest snapshot directory (fail-closed)"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if ! "$_vmi_chmod" 700 "$_mf_snap" 2>/dev/null; then
+    rm -rf -- "$_mf_snap" 2>/dev/null || true
+    log_error "SEC" "POLICY VIOLATION: Failed to secure manifest snapshot directory"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if _safe_copy_regular_file "$manifest_file" "$_mf_snap/manifest.sha256" \
+     && _safe_copy_regular_file "$_mf_sig" "$_mf_snap/manifest.sha256.sig" \
+     && _safe_copy_regular_file "$_mf_pub" "$_mf_snap/official-ed25519.pub" \
+     && [ ! -L "$_mf_snap/manifest.sha256" ] && [ ! -L "$_mf_snap/manifest.sha256.sig" ] && [ ! -L "$_mf_snap/official-ed25519.pub" ]; then
+    _mf_use="$_mf_snap/manifest.sha256"
+  else
+    rm -rf -- "$_mf_snap" 2>/dev/null || true
+    log_error "SEC" "Failed to snapshot manifest metadata safely"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if ! ( BASH4LLM_EXTRAS_DIR="$_mf_snap"; _verify_manifest_signature "$_mf_use" ); then
+    rm -rf -- "$_mf_snap" 2>/dev/null || true
     log_error "SEC" "POLICY VIOLATION: Ed25519 manifest signature verification failed: $manifest_file"
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
@@ -1884,8 +1910,14 @@ verify_module_integrity() {
     fi
   fi
 
-# 4. Lookup unique expected SHA-256 hash in manifest (Fail-Closed if missing, duplicated, or malformed)
-  expected_hash="$(B4L_REL="$rel_path" awk '
+  # 4. Lookup unique expected SHA-256 hash in manifest (Fail-Closed if missing, duplicated, or malformed)
+  local _vmi_awk=""
+  if ! _vmi_awk="$(type -P awk 2>/dev/null)" || [ -z "$_vmi_awk" ]; then
+    rm -rf -- "$_mf_snap" 2>/dev/null || true
+    log_error "SEC" "Unable to resolve awk binary for manifest lookup"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  expected_hash="$(LC_ALL=C B4L_REL="$rel_path" "$_vmi_awk" '
     BEGIN { rel = ENVIRON["B4L_REL"] }
     { sub(/\r$/, "") }
     /^[[:space:]]*($|#)/ { next }
@@ -1898,7 +1930,7 @@ verify_module_integrity() {
     }
     END { if (c == 1) print h }
   ' "$_mf_use" 2>/dev/null || true)"
-  [ -n "$_mf_snap" ] && rm -rf -- "$_mf_snap" 2>/dev/null || true
+  rm -rf -- "$_mf_snap" 2>/dev/null || true
 
   if [ -z "$expected_hash" ]; then
     log_error "SEC" "POLICY VIOLATION: Vendor module not uniquely registered in manifest: $rel_path"
@@ -3145,24 +3177,28 @@ lock_exec() {
   fi
   shift
 
-  if [ -L "$lockfile" ]; then
-    log_error "SEC" "lockfile is a symlink: $lockfile. Aborting."
+  if [ -L "$lockfile" ] || { [ -e "$lockfile" ] && [ ! -f "$lockfile" ]; } || ! _verify_path_no_symlinks "$lockfile" 1; then
+    log_error "SEC" "lockfile is a symlink, non-regular, or unverifiable: $lockfile. Aborting."
     if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_SEC:-17}"; else return "${BASH4LLM_ERR_SEC:-17}"; fi
   fi
 
-  safe_mkdir "$(dirname "$lockfile")" 700
+  safe_mkdir "$(dirname "$lockfile")" 700 || return $?
 
-  local use_flock=0
-  if command -v flock >/dev/null 2>&1 && [ "${BASH4LLM_PLAT_ANDROID:-0}" -eq 0 ] && [ "${BASH4LLM_PLAT_MACOS:-0}" -eq 0 ] && [ "${BASH4LLM_PLAT_BSD:-0}" -eq 0 ]; then
+  local use_flock=0 _flock_bin=""
+  if _flock_bin="$(type -P flock 2>/dev/null)" && [ -n "$_flock_bin" ] && [ "${BASH4LLM_PLAT_ANDROID:-0}" -eq 0 ] && [ "${BASH4LLM_PLAT_MACOS:-0}" -eq 0 ] && [ "${BASH4LLM_PLAT_BSD:-0}" -eq 0 ]; then
     use_flock=1
   fi
 
   if [ "$use_flock" -eq 1 ]; then
+    if [ -L "$lockfile" ] || { [ -e "$lockfile" ] && [ ! -f "$lockfile" ]; }; then
+      log_error "SEC" "lockfile is a symlink or non-regular: $lockfile. Aborting."
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
     if [ ! -e "$lockfile" ] && [ ! -L "$lockfile" ]; then
-      ( umask 077; : >> "$lockfile" ) 2>/dev/null || true
+      ( umask 077; : >> "$lockfile" ) 2>/dev/null || return "${BASH4LLM_ERR_TMP:-15}"
     fi
     (
-      if flock -x -w "$timeout" 200 2>/dev/null; then
+      if "$_flock_bin" -x -w "$timeout" 200 2>/dev/null; then
         umask 077
         set -e
         "$@"
@@ -3214,18 +3250,29 @@ lock_exec() {
     done
 
     if [ "$acquired" -eq 1 ]; then
+      local _le_prev_int="" _le_prev_term="" _le_rel_rel=""
+      _le_prev_int="$(trap -p INT || true)"
+      _le_prev_term="$(trap -p TERM || true)"
+      _le_release() {
+        if [ ! -L "$lockdir" ] && [ ! -L "$lockdir/owner.pid" ] && [ -f "$lockdir/owner.pid" ] && [ "$(cat -- "$lockdir/owner.pid" 2>/dev/null || true)" = "$my_pid" ]; then
+          _le_rel_rel="${lockdir}.rel.${my_pid}.${RANDOM}.${RANDOM}"
+          if [ ! -e "$_le_rel_rel" ] && [ ! -L "$_le_rel_rel" ] && mv -- "$lockdir" "$_le_rel_rel" 2>/dev/null; then
+            rm -rf -- "$_le_rel_rel" 2>/dev/null || true
+          fi
+        fi
+      }
+      trap '_le_release; _restore_trap_no_eval INT "$_le_prev_int"; _restore_trap_no_eval TERM "$_le_prev_term"; unset -f _le_release 2>/dev/null || true; return 130' INT
+      trap '_le_release; _restore_trap_no_eval INT "$_le_prev_int"; _restore_trap_no_eval TERM "$_le_prev_term"; unset -f _le_release 2>/dev/null || true; return 143' TERM
       rc=0
       (
         umask 077
         set -e
         "$@"
       ) || rc=$?
-      if [ ! -L "$lockdir" ] && [ ! -L "$lockdir/owner.pid" ] && [ -f "$lockdir/owner.pid" ] && [ "$(cat -- "$lockdir/owner.pid" 2>/dev/null || true)" = "$my_pid" ]; then
-        stale_rel="${lockdir}.rel.${my_pid}.${RANDOM}.${RANDOM}"
-        if [ ! -e "$stale_rel" ] && [ ! -L "$stale_rel" ] && mv -- "$lockdir" "$stale_rel" 2>/dev/null; then
-          rm -rf -- "$stale_rel" 2>/dev/null || true
-        fi
-      fi
+      _le_release
+      _restore_trap_no_eval INT "$_le_prev_int"
+      _restore_trap_no_eval TERM "$_le_prev_term"
+      unset -f _le_release 2>/dev/null || true
       return "$rc"
     else
       log_error "LOCKTIMEOUT" "could not acquire directory-based lock on $lockdir within $timeout seconds"
@@ -4225,18 +4272,24 @@ rotate_history() {
   fi
 
   local now_epoch="" cutoff="" f="" f_mtime=""
+  if [ -L "${dir%/}" ]; then
+    log_error "SEC" "Symbolic link detected on history directory: $dir"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  [ -d "$dir" ] || return 0
+
   now_epoch=$(date +%s)
   cutoff=$(( now_epoch - (keep_days * 86400) ))
-  
-  # 1. Day-based cleaning of stale thread entries
+
+  # 1. Day-based cleaning of stale history output entries (excludes locks, threads, and logs)
   while IFS= read -r -d '' f; do
     f_mtime="$(_file_mtime "$f" 2>/dev/null)" || continue
     if [ "$f_mtime" -gt 0 ] && [ "$f_mtime" -lt "$cutoff" ]; then
       lock_exec "$HISTORY_LOCK" "$timeout" -- rm -f -- "$f" || true
     fi
-  done < <(find "$dir" -type f -print0 2>/dev/null)
+  done < <(find "$dir" -maxdepth 1 -type f -name '*-groq-output-*.txt' -print0 2>/dev/null)
 
-  # 2. Memory-based array mapping of current files with their sizes and mtimes
+  # 2. Memory-based array mapping of current history output files with their sizes and mtimes
   local total=0
   local -a entries=()
   local oldest_mtime="" oldest_size="" oldest_path="" _rf_mt="" _rf_sz=""
@@ -4246,7 +4299,7 @@ rotate_history() {
     total=$(( total + oldest_size ))
     entries+=( "$oldest_size|$oldest_path" )
   done < <(
-    find "$dir" -type f -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    find "$dir" -maxdepth 1 -type f -name '*-groq-output-*.txt' -print0 2>/dev/null | while IFS= read -r -d '' f; do
       _rf_mt="$(_file_mtime "$f" 2>/dev/null)" || continue
       _rf_sz="$(file_size "$f" 2>/dev/null)" || continue
       printf '%s|%s|%s\n' "$_rf_mt" "$_rf_sz" "$f"
@@ -5160,17 +5213,25 @@ _thread_rename_locked() {
     log_error "SEC" "Symbolic link detected during thread rename: $mfile"
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
+  [[ "$m_count" =~ ^[0-9]+$ ]] || m_count=0
+  m_count="$((10#$m_count))"
   if [ -f "$mfile" ] && _run_clean_env jq -e 'type == "object"' "$mfile" >/dev/null 2>&1; then
-    _run_clean_env jq -c --arg title "$title" --argjson msg_count "$m_count" --arg last_ts "$l_ts" \
-      '.title = $title | .msg_count = $msg_count | .last_ts = $last_ts' "$mfile" > "$t_meta"
+    if ! _run_clean_env jq -c --arg title "$title" --argjson msg_count "$m_count" --arg last_ts "$l_ts" \
+      '.title = $title | .msg_count = $msg_count | .last_ts = $last_ts' "$mfile" > "$t_meta" 2>/dev/null || [ ! -s "$t_meta" ]; then
+      rm -f -- "$t_meta" 2>/dev/null || true
+      return 1
+    fi
   else
-    _run_clean_env jq -c -n --arg id "$tid" --arg title "$title" --argjson msg_count "$m_count" --arg last_ts "$l_ts" \
-      '{id:$id, title:$title, active:true, msg_count:$msg_count, last_ts:$last_ts}' > "$t_meta"
+    if ! _run_clean_env jq -c -n --arg id "$tid" --arg title "$title" --argjson msg_count "$m_count" --arg last_ts "$l_ts" \
+      '{id:$id, title:$title, active:true, msg_count:$msg_count, last_ts:$last_ts}' > "$t_meta" 2>/dev/null || [ ! -s "$t_meta" ]; then
+      rm -f -- "$t_meta" 2>/dev/null || true
+      return 1
+    fi
   fi
   chmod 600 "$t_meta" 2>/dev/null || { rm -f -- "$t_meta" 2>/dev/null || true; return 1; }
-  if [ -L "$mfile" ]; then
+  if [ -L "$mfile" ] || { [ -e "$mfile" ] && [ ! -f "$mfile" ]; }; then
     rm -f -- "$t_meta" 2>/dev/null || true
-    log_error "SEC" "Symbolic link detected during thread rename: $mfile"
+    log_error "SEC" "Symbolic link or non-regular file detected during thread rename: $mfile"
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
   mv -f -- "$t_meta" "$mfile" || { rm -f -- "$t_meta" 2>/dev/null || true; return 1; }
@@ -5199,9 +5260,10 @@ thread_rename_core() {
   msg_count=0
   last_ts=""
   if [ -f "$thread_file" ]; then
-    msg_count="$(wc -l < "$thread_file" 2>/dev/null || echo 0)"
+    msg_count="$(wc -l < "$thread_file" 2>/dev/null | tr -d '[:space:]' || echo 0)"
+    [[ "$msg_count" =~ ^[0-9]+$ ]] || msg_count=0
     last_line="$(tail -n 1 "$thread_file" 2>/dev/null || true)"
-    if printf '%s' "$last_line" | _run_clean_env jq -e . >/dev/null 2>&1; then
+    if printf '%s' "$last_line" | _run_clean_env jq -e 'type == "object"' >/dev/null 2>&1; then
       last_ts="$(printf '%s' "$last_line" | _run_clean_env jq -r '.ts // empty' 2>/dev/null || true)"
     fi
   fi
@@ -5230,24 +5292,28 @@ acquire_thread_lock() {
     return 0
   fi
 
-  if [ -L "$lockfile" ]; then
-    log_error "SEC" "thread lockfile is a symlink: $lockfile. Aborting."
+  if [ -L "$lockfile" ] || { [ -e "$lockfile" ] && [ ! -f "$lockfile" ]; } || ! _verify_path_no_symlinks "$lockfile" 1; then
+    log_error "SEC" "thread lockfile is a symlink, non-regular, or unverifiable: $lockfile. Aborting."
     return 15
   fi
 
-  safe_mkdir "$(dirname "$lockfile")" 700
+  safe_mkdir "$(dirname "$lockfile")" 700 || return 15
 
-  local use_flock=0
-  if command -v flock >/dev/null 2>&1 && [ "${BASH4LLM_PLAT_ANDROID:-0}" -eq 0 ] && [ "${BASH4LLM_PLAT_MACOS:-0}" -eq 0 ] && [ "${BASH4LLM_PLAT_BSD:-0}" -eq 0 ]; then
+  local use_flock=0 _flock_bin=""
+  if _flock_bin="$(type -P flock 2>/dev/null)" && [ -n "$_flock_bin" ] && [ "${BASH4LLM_PLAT_ANDROID:-0}" -eq 0 ] && [ "${BASH4LLM_PLAT_MACOS:-0}" -eq 0 ] && [ "${BASH4LLM_PLAT_BSD:-0}" -eq 0 ]; then
     use_flock=1
   fi
 
   if [ "$use_flock" -eq 1 ]; then
+    if [ -L "$lockfile" ] || { [ -e "$lockfile" ] && [ ! -f "$lockfile" ]; }; then
+      log_error "SEC" "thread lockfile is a symlink or non-regular: $lockfile. Aborting."
+      return 15
+    fi
     if [ ! -e "$lockfile" ] && [ ! -L "$lockfile" ]; then
-      ( umask 077; : >> "$lockfile" ) 2>/dev/null || true
+      ( umask 077; : >> "$lockfile" ) 2>/dev/null || return 15
     fi
     exec 8>"$lockfile" 2>/dev/null || { log_error "THREAD" "Cannot open thread lockfile: $lockfile"; return 15; }
-    if ! flock -x -n 8 2>/dev/null; then
+    if ! "$_flock_bin" -x -n 8 2>/dev/null; then
       log_error "THREAD" "Thread '$tid' is already active in another instance of Bash4LLM."
       exec 8>&- 2>/dev/null || true
       return 15
@@ -9536,17 +9602,43 @@ if is_truthy "${INSTALL_EXTRAS:-0}"; then
     esac
   fi
 
-  # 1. Pre-stage checks on SRC_BASE: no symlinks/special files, secure metadata
+  # 1. Pre-stage checks on SRC_BASE: resolve physical binaries, reject symlinks/special/control/backslash entries
+  _ie_find="$(type -P find 2>/dev/null || true)"
+  _ie_cp="$(type -P cp 2>/dev/null || true)"
+  _ie_awk="$(type -P awk 2>/dev/null || true)"
+  _ie_chmod="$(type -P chmod 2>/dev/null || true)"
+  _ie_mv="$(type -P mv 2>/dev/null || true)"
+  _ie_mktemp="$(type -P mktemp 2>/dev/null || true)"
+  _ie_rm="$(type -P rm 2>/dev/null || true)"
+  _ie_head="$(type -P head 2>/dev/null || true)"
+  if [ -z "$_ie_find" ] || [ -z "$_ie_cp" ] || [ -z "$_ie_awk" ] || [ -z "$_ie_chmod" ] \
+     || [ -z "$_ie_mv" ] || [ -z "$_ie_mktemp" ] || [ -z "$_ie_rm" ] || [ -z "$_ie_head" ]; then
+    log_error "TMP" "Required core utilities unavailable for --install-extras"
+    exit "$BASH4LLM_ERR_TMP"
+  fi
   src_bad_entry=""
-  if ! src_bad_entry="$(find "$SRC_BASE" \( -type l -o \( ! -type f -a ! -type d \) \) -print 2>/dev/null)"; then
+  if ! src_bad_entry="$("$_ie_find" "$SRC_BASE" \( -type l -o \( ! -type f -a ! -type d \) \) -print 2>/dev/null)"; then
     log_error "SEC" "Unable to inspect extras source directory: ${SRC_BASE}"
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
   if [ -n "$src_bad_entry" ]; then
-    src_bad_entry="$(head -n 1 <<< "$src_bad_entry")"
+    src_bad_entry="$("$_ie_head" -n 1 <<< "$src_bad_entry")"
     log_error "SEC" "Unsafe symlink or special file in extras source: ${src_bad_entry}"
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
+  if [ -n "${LC_ALL+x}" ]; then _ie_has_lc=1; _ie_old_lc="$LC_ALL"; else _ie_has_lc=0; _ie_old_lc=""; fi
+  LC_ALL=C
+  _ie_entry=""
+  while IFS= read -r -d '' _ie_entry; do
+    case "${_ie_entry#"$SRC_BASE"}" in
+      *$'\012'*|*$'\015'*|*\\*|*[[:cntrl:]]*)
+        if [ "$_ie_has_lc" -eq 1 ]; then LC_ALL="$_ie_old_lc"; else unset LC_ALL 2>/dev/null || true; fi
+        log_error "SEC" "Unsafe control character or backslash in extras source path."
+        exit "${BASH4LLM_ERR_SEC:-17}"
+        ;;
+    esac
+  done < <("$_ie_find" "$SRC_BASE" -print0 2>/dev/null)
+  if [ "$_ie_has_lc" -eq 1 ]; then LC_ALL="$_ie_old_lc"; else unset LC_ALL 2>/dev/null || true; fi
   for meta_name in manifest.sha256 manifest.sha256.sig official-ed25519.pub; do
     meta_path="${SRC_BASE}/${meta_name}"
     if [ ! -f "$meta_path" ] || [ ! -r "$meta_path" ] || ! validate_path_security "$meta_path"; then
@@ -9558,40 +9650,75 @@ if is_truthy "${INSTALL_EXTRAS:-0}"; then
   # 2. Stage copy inside DEST_PARENT (same FS for atomic swap; D9 compliant)
   safe_mkdir "$DEST_PARENT" 700
   DEST_BASE="$(cd "$DEST_PARENT" >/dev/null 2>&1 && pwd -P)/${DEST_DIR##*/}"
-  stage_dir="$(mktemp -d "${DEST_PARENT}/.extras-stage.XXXXXX" 2>/dev/null || true)"
+  stage_dir="$("$_ie_mktemp" -d "${DEST_PARENT}/.extras-stage.XXXXXX" 2>/dev/null || true)"
   [ -n "$stage_dir" ] && [ -d "$stage_dir" ] || { log_error "TMP" "Failed to create staging directory in ${DEST_PARENT}"; exit "$BASH4LLM_ERR_TMP"; }
-  chmod 700 "$stage_dir" 2>/dev/null || true
-  trap 'rm -rf -- "${stage_dir:-}" 2>/dev/null || true; cleanup_run_tmp_on_exit' EXIT INT TERM
-  if ! cp -R -P "$SRC_BASE/." "$stage_dir/" 2>/dev/null; then
-    rm -rf -- "$stage_dir" 2>/dev/null || true
+  backup_dir=""
+  _ie_rm_stage() {
+    if [ -n "${stage_dir:-}" ] && [ -e "$stage_dir" ] && [ ! -L "$stage_dir" ]; then
+      "$_ie_chmod" -R u+rwx -- "$stage_dir" 2>/dev/null || true
+      "$_ie_rm" -rf -- "$stage_dir" 2>/dev/null || true
+    fi
+    stage_dir=""
+  }
+  _ie_abort_cleanup() {
+    if [ -n "${backup_dir:-}" ] && [ -d "${backup_dir}/prev" ] && [ ! -e "${DEST_BASE:-}" ] && [ ! -L "${DEST_BASE:-}" ]; then
+      "$_ie_mv" -- "${backup_dir}/prev" "$DEST_BASE" 2>/dev/null || true
+    fi
+    _ie_rm_stage
+  }
+  if ! "$_ie_chmod" 700 "$stage_dir" 2>/dev/null; then
+    _ie_rm_stage
+    log_error "TMP" "Failed to secure staging directory in ${DEST_PARENT}"
+    exit "$BASH4LLM_ERR_TMP"
+  fi
+  trap '_ie_abort_cleanup; cleanup_run_tmp_on_exit' EXIT
+  trap '_ie_abort_cleanup; cleanup_run_tmp_on_exit; exit 130' INT
+  trap '_ie_abort_cleanup; cleanup_run_tmp_on_exit; exit 143' TERM
+  if ! "$_ie_cp" -R -P "$SRC_BASE/." "$stage_dir/" 2>/dev/null; then
+    _ie_rm_stage
     log_error "EXTRAS" "Error staging extras files from ${SRC_BASE}."
     exit "$BASH4LLM_ERR_TMP"
   fi
   stage_bad=""
-  if ! stage_bad="$(find "$stage_dir" \( -type l -o \( ! -type f -a ! -type d \) \) -print 2>/dev/null)" || [ -n "$stage_bad" ]; then
-    rm -rf -- "$stage_dir" 2>/dev/null || true
+  if ! stage_bad="$("$_ie_find" "$stage_dir" \( -type l -o \( ! -type f -a ! -type d \) \) -print 2>/dev/null)" || [ -n "$stage_bad" ]; then
+    _ie_rm_stage
     log_error "SEC" "Unsafe symlink, special file, or scan failure in staged extras."
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
+  if [ -n "${LC_ALL+x}" ]; then _ie_has_lc=1; _ie_old_lc="$LC_ALL"; else _ie_has_lc=0; _ie_old_lc=""; fi
+  LC_ALL=C
+  _ie_entry=""
+  while IFS= read -r -d '' _ie_entry; do
+    case "${_ie_entry#"$stage_dir"}" in
+      *$'\012'*|*$'\015'*|*\\*|*[[:cntrl:]]*)
+        if [ "$_ie_has_lc" -eq 1 ]; then LC_ALL="$_ie_old_lc"; else unset LC_ALL 2>/dev/null || true; fi
+        _ie_rm_stage
+        log_error "SEC" "Unsafe control character or backslash in staged extras path."
+        exit "${BASH4LLM_ERR_SEC:-17}"
+        ;;
+    esac
+  done < <("$_ie_find" "$stage_dir" -print0 2>/dev/null)
+  if [ "$_ie_has_lc" -eq 1 ]; then LC_ALL="$_ie_old_lc"; else unset LC_ALL 2>/dev/null || true; fi
 
   # 3. Verify Ed25519 signature, manifest syntax, SHA-256 digests, and closed allowlist (D10/INT-14)
   if ! (
     export BASH4LLM_EXTRAS_DIR="$stage_dir"
+    export LC_ALL=C
     list_file="" disk_file=""
-    trap 'rm -f -- "$list_file" "$disk_file" 2>/dev/null || true' EXIT
+    trap '"$_ie_rm" -f -- "$list_file" "$disk_file" 2>/dev/null || true' EXIT
     stage_manifest="${stage_dir}/manifest.sha256"
     _verify_manifest_signature "$stage_manifest" || exit "${BASH4LLM_ERR_SEC:-17}"
-    list_file="$(mktemp "${DEST_PARENT}/.extras-list.XXXXXX" 2>/dev/null)" || exit "${BASH4LLM_ERR_SEC:-17}"
-    disk_file="$(mktemp "${DEST_PARENT}/.extras-disk.XXXXXX" 2>/dev/null)" || exit "${BASH4LLM_ERR_SEC:-17}"
-    tab_ch="$(awk 'BEGIN{printf "%c", 9}')"
-    LC_ALL=C awk '
+    list_file="$("$_ie_mktemp" "${DEST_PARENT}/.extras-list.XXXXXX" 2>/dev/null)" || exit "${BASH4LLM_ERR_SEC:-17}"
+    disk_file="$("$_ie_mktemp" "${DEST_PARENT}/.extras-disk.XXXXXX" 2>/dev/null)" || exit "${BASH4LLM_ERR_SEC:-17}"
+    tab_ch="$("$_ie_awk" 'BEGIN{printf "%c", 9}')"
+    "$_ie_awk" '
       BEGIN { cr = sprintf("%c", 13); tab = sprintf("%c", 9) }
       { sub(cr "$", "") }
       /^[[:space:]]*($|#)/ { next }
       {
         if (NF != 2) { bad=1; next }
         h = tolower($1); p = $2; sub(/^\*/, "", p)
-        if (length(h) != 64 || h !~ /^[0-9a-f]+$/ || p == "" || p ~ /^\// || p ~ /\/\// || p ~ /(^|\/)\.\.?(\/|$)/ || p ~ /[[:cntrl:]]/) { bad=1; next }
+        if (length(h) != 64 || h !~ /^[0-9a-f]+$/ || p == "" || p ~ /^\// || p ~ /\/\// || p ~ /\\/ || p ~ /(^|\/)\.\.?(\/|$)/ || p ~ /[[:cntrl:]]/) { bad=1; next }
         if (p == "manifest.sha256" || p == "manifest.sha256.sig" || p == "official-ed25519.pub" || seen[p]++) { bad=1; next }
         cnt++; print h tab p
       }
@@ -9611,54 +9738,57 @@ if is_truthy "${INSTALL_EXTRAS:-0}"; then
       fi
       verified_count=$((verified_count + 1))
     done < "$list_file"
-    if ! ( cd "$stage_dir" && find . -type f ) | sed 's|^\./||' > "$disk_file"; then
+    if ! ( cd "$stage_dir" && "$_ie_find" . -type f -print0 ) > "$disk_file"; then
       log_error "SEC" "Unable to enumerate staged extras files"
       exit "${BASH4LLM_ERR_SEC:-17}"
     fi
-    while IFS= read -r rel_disk; do
+    while IFS= read -r -d '' rel_disk; do
+      rel_disk="${rel_disk#./}"
       [ -z "$rel_disk" ] && continue
-      case "$rel_disk" in manifest.sha256|manifest.sha256.sig|official-ed25519.pub) continue ;; esac
-      if ! B4L_DISK="$rel_disk" awk 'BEGIN{FS=sprintf("%c",9); t=ENVIRON["B4L_DISK"]} $2==t{f=1;exit} END{exit(f?0:1)}' "$list_file"; then
+      case "$rel_disk" in
+        *$'\012'*|*$'\015'*|*\\*|*[[:cntrl:]]*)
+          log_error "SEC" "Unsafe filename rejected in staged extras."
+          exit "${BASH4LLM_ERR_SEC:-17}"
+          ;;
+        manifest.sha256|manifest.sha256.sig|official-ed25519.pub) continue ;;
+      esac
+      if ! B4L_DISK="$rel_disk" "$_ie_awk" 'BEGIN{FS=sprintf("%c",9); t=ENVIRON["B4L_DISK"]} $2==t{f=1;exit} END{exit(f?0:1)}' "$list_file"; then
         log_error "SEC" "Unlisted file rejected in extras source (not in manifest.sha256): ${rel_disk}"
         exit "${BASH4LLM_ERR_SEC:-17}"
       fi
     done < "$disk_file"
     log_info_user "EXTRAS" "Verified Ed25519 signature, closed allowlist, and ${verified_count} extra modules."
   ); then
-    rm -rf -- "$stage_dir" 2>/dev/null || true
+    _ie_rm_stage
     log_error "SEC" "Extras installation aborted before modifying destination (fail-closed)."
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
 
   # 3b. Apply least-privilege permissions strictly AFTER verification succeeds (fail-closed)
   # Limitation: shell-level TOCTOU remains against concurrent same-UID or root processes.
-  if ! find "$stage_dir" -type d -exec chmod 700 {} +; then
-    rm -rf -- "$stage_dir" 2>/dev/null || true
-    stage_dir=""
+  if ! "$_ie_find" "$stage_dir" -type d -exec "$_ie_chmod" 700 {} +; then
+    _ie_rm_stage
     log_error "SEC" "Failed to apply directory permissions on verified staged extras."
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
-  if ! find "$stage_dir" -type f -exec chmod 600 {} +; then
-    rm -rf -- "$stage_dir" 2>/dev/null || true
-    stage_dir=""
+  if ! "$_ie_find" "$stage_dir" -type f -exec "$_ie_chmod" 600 {} +; then
+    _ie_rm_stage
     log_error "SEC" "Failed to apply file permissions on verified staged extras."
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
   for _exec_rel in security/output-sanitizer.sh chat/tui-repl.sh gui-py/gui-py.sh; do
     _exec_p="${stage_dir}/${_exec_rel}"
     if [ -f "$_exec_p" ]; then
-      if [ -L "$_exec_p" ] || ! chmod 700 "$_exec_p"; then
-        rm -rf -- "$stage_dir" 2>/dev/null || true
-        stage_dir=""
+      if [ -L "$_exec_p" ] || ! "$_ie_chmod" 700 "$_exec_p"; then
+        _ie_rm_stage
         log_error "SEC" "Failed to apply executable permissions to staged extra: ${_exec_rel}"
         exit "${BASH4LLM_ERR_SEC:-17}"
       fi
     fi
   done
   if [ -d "${stage_dir}/test" ]; then
-    if [ -L "${stage_dir}/test" ] || ! find "${stage_dir}/test" -type f -name "*.sh" -exec chmod 700 {} +; then
-      rm -rf -- "$stage_dir" 2>/dev/null || true
-      stage_dir=""
+    if [ -L "${stage_dir}/test" ] || ! "$_ie_find" "${stage_dir}/test" -type f -name "*.sh" -exec "$_ie_chmod" 700 {} +; then
+      _ie_rm_stage
       log_error "SEC" "Failed to apply executable permissions to staged test scripts."
       exit "${BASH4LLM_ERR_SEC:-17}"
     fi
@@ -9667,26 +9797,24 @@ if is_truthy "${INSTALL_EXTRAS:-0}"; then
   # 4. Atomic swap into DEST_BASE with rollback on failure
   # Limitation: shell-level TOCTOU remains against concurrent same-UID or root
   # processes between the pre-mv check and mv (pure Bash lacks renameat2/RENAME_NOREPLACE).
-  backup_dir=""
   if [ -L "$DEST_BASE" ]; then
-    rm -rf -- "$stage_dir" 2>/dev/null || true
-    stage_dir=""
+    _ie_rm_stage
     log_error "SEC" "Destination path became a symbolic link before commit: ${DEST_BASE}"
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
   if [ -e "$DEST_BASE" ]; then
-    backup_dir="$( ( umask 077; mktemp -d "${DEST_PARENT}/.extras-bak.XXXXXX" ) 2>/dev/null || true)"
-    [ -n "$backup_dir" ] || { rm -rf -- "$stage_dir" 2>/dev/null || true; stage_dir=""; log_error "TMP" "Failed to create backup directory"; exit "$BASH4LLM_ERR_TMP"; }
-    if ! mv -- "$DEST_BASE" "$backup_dir/prev" 2>/dev/null; then
-      rm -rf -- "$stage_dir" "$backup_dir" 2>/dev/null || true
-      stage_dir=""
+    backup_dir="$( ( umask 077; "$_ie_mktemp" -d "${DEST_PARENT}/.extras-bak.XXXXXX" ) 2>/dev/null || true)"
+    [ -n "$backup_dir" ] || { _ie_rm_stage; log_error "TMP" "Failed to create backup directory"; exit "$BASH4LLM_ERR_TMP"; }
+    if ! "$_ie_mv" -- "$DEST_BASE" "$backup_dir/prev" 2>/dev/null; then
+      _ie_rm_stage
+      "$_ie_rm" -rf -- "$backup_dir" 2>/dev/null || true
+      backup_dir=""
       log_error "EXTRAS" "Failed to prepare existing extras directory for atomic swap."
       exit "$BASH4LLM_ERR_TMP"
     fi
   fi
   if [ -e "$DEST_BASE" ] || [ -L "$DEST_BASE" ]; then
-    rm -rf -- "$stage_dir" 2>/dev/null || true
-    stage_dir=""
+    _ie_rm_stage
     if [ -n "$backup_dir" ]; then
       log_error "SEC" "Destination path appeared or became a symlink before commit (fail-closed): ${DEST_BASE} (previous backup preserved at ${backup_dir}/prev)"
     else
@@ -9694,15 +9822,17 @@ if is_truthy "${INSTALL_EXTRAS:-0}"; then
     fi
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
-  if ! mv -- "$stage_dir" "$DEST_BASE" 2>/dev/null; then
-    [ -n "$backup_dir" ] && [ -d "$backup_dir/prev" ] && [ ! -e "$DEST_BASE" ] && [ ! -L "$DEST_BASE" ] && mv -- "$backup_dir/prev" "$DEST_BASE" 2>/dev/null || true
-    rm -rf -- "$stage_dir" "$backup_dir" 2>/dev/null || true
-    stage_dir=""
+  if ! "$_ie_mv" -- "$stage_dir" "$DEST_BASE" 2>/dev/null; then
+    [ -n "$backup_dir" ] && [ -d "$backup_dir/prev" ] && [ ! -e "$DEST_BASE" ] && [ ! -L "$DEST_BASE" ] && "$_ie_mv" -- "$backup_dir/prev" "$DEST_BASE" 2>/dev/null || true
+    _ie_rm_stage
+    "$_ie_rm" -rf -- "$backup_dir" 2>/dev/null || true
+    backup_dir=""
     log_error "EXTRAS" "Failed to commit verified extras directory."
     exit "$BASH4LLM_ERR_TMP"
   fi
   stage_dir=""
-  [ -n "$backup_dir" ] && rm -rf -- "$backup_dir" 2>/dev/null || true
+  [ -n "$backup_dir" ] && "$_ie_rm" -rf -- "$backup_dir" 2>/dev/null || true
+  backup_dir=""
   log_info_user "EXTRAS" "Installation successfully completed. Least-privilege permissions applied."
   exit 0
 fi
