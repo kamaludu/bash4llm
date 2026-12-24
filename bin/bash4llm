@@ -605,8 +605,8 @@ sync_models_file_path() {
   MODELS_FILE="${BASH4LLM_MODELS_DIR:-}/${prov}.txt"
 
   # Backward compatibility fallback: If the provider-specific file is empty or missing,
-  # but the old cumulative file 'models.txt' exists, use that as a fallback.
-  if [ ! -s "$MODELS_FILE" ] && [ -s "${BASH4LLM_MODELS_DIR:-}/models.txt" ]; then
+  # but the old cumulative file 'models.txt' exists, use that as a fallback (never mask symlinks/non-regular files).
+  if [ ! -L "$MODELS_FILE" ] && { [ ! -e "$MODELS_FILE" ] || [ -f "$MODELS_FILE" ]; } && [ ! -s "$MODELS_FILE" ] && [ -s "${BASH4LLM_MODELS_DIR:-}/models.txt" ]; then
     MODELS_FILE="${BASH4LLM_MODELS_DIR:-}/models.txt"
   fi
   
@@ -1041,7 +1041,7 @@ validate_file_input() {
     BEGIN {
       for (i = 1; i <= 255; i++) o[sprintf("%c", i)] = i
       ascii_re = "^[" sprintf("%c%c", 9, 13) " -~]*$"
-      need = 0; len = 0; b0 = 0
+      need = 0; len = 0; b0 = 0; b1 = 0
     }
     {
       if ($0 ~ ascii_re) { if (need > 0) exit 4; next }
@@ -1053,9 +1053,14 @@ validate_file_input() {
         if (need > 0) {
           if (b < 128 || b > 191) exit 4
           if (len == 2 && b0 == 194 && b <= 159) exit 4
+          if (len == 2 && b0 == 216 && b == 156) exit 4
           if (len == 3 && need == 2) {
             if (b0 == 224 && b < 160) exit 4
             if (b0 == 237 && b > 159) exit 4
+            b1 = b
+          } else if (len == 3 && need == 1) {
+            if (b0 == 226 && b1 == 128 && (b == 142 || b == 143 || (b >= 170 && b <= 174))) exit 4
+            if (b0 == 226 && b1 == 129 && (b >= 166 && b <= 169)) exit 4
           } else if (len == 4 && need == 3) {
             if (b0 == 240 && b < 144) exit 4
             if (b0 == 244 && b > 143) exit 4
@@ -1065,11 +1070,11 @@ validate_file_input() {
         if (b < 128) {
           if (b != 9 && b != 13 && (b < 32 || b > 126)) exit 4
         } else if (b >= 194 && b <= 223) {
-          len = 2; need = 1; b0 = b
+          len = 2; need = 1; b0 = b; b1 = 0
         } else if (b >= 224 && b <= 239) {
-          len = 3; need = 2; b0 = b
+          len = 3; need = 2; b0 = b; b1 = 0
         } else if (b >= 240 && b <= 244) {
-          len = 4; need = 3; b0 = b
+          len = 4; need = 3; b0 = b; b1 = 0
         } else { exit 4 }
       }
       if (need > 0) exit 4
@@ -1614,7 +1619,7 @@ _strip_secret_vars() {
           unset "$_b4l_sref" 2>/dev/null || true
         fi
         unset "$_b4l_sv" 2>/dev/null || true ;;
-      *_KEY|*_TOKEN|*_SECRET|*_PASS*|GROQ_*|_B4L_RT_CTX|TOKEN|SECRET|PASSWORD|BASH4LLM_DECRYPTED_VAULT_JSON)
+      *_KEY|*_KEY_*|*_TOKEN|*_TOKEN_*|*_SECRET|*_SECRET_*|*_PASS*|*_PWD|*_PWD_*|*_CRED|*_CRED_*|*_AUTH|*_AUTH_*|*_API_KEY*|*ACCESS_KEY*|GROQ_*|_B4L_RT_CTX|TOKEN|SECRET|PASSWORD|BASH4LLM_DECRYPTED_VAULT_JSON)
         unset "$_b4l_sv" 2>/dev/null || true ;;
     esac
   done < <(compgen -v)
@@ -1627,7 +1632,24 @@ _run_clean_env() {
     return "${BASH4LLM_ERR_TMP:-15}"
   fi
   (
-    _strip_secret_vars
+    local _b4l_ev=""
+    while IFS= read -r _b4l_ev; do
+      case "$_b4l_ev" in
+        PATH|HOME|TMPDIR|IFS|PWD|USER|LOGNAME|SHELL|TERM|COLORTERM|NO_COLOR|TZ|\
+        LANG|LC_ALL|LC_CTYPE|LC_MESSAGES|LC_NUMERIC|LC_TIME|\
+        PREFIX|ANDROID_DATA|ANDROID_ROOT|\
+        SSL_CERT_FILE|SSL_CERT_DIR|CURL_CA_BUNDLE|REQUESTS_CA_BUNDLE|\
+        HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy|\
+        B4L_*|BASH4LLM_DIR|BASH4LLM_TMPDIR|RUN_TMPDIR|BASH4LLM_EXTRAS_DIR|\
+        BASH4LLM_CONFIG_DIR|BASH4LLM_MODELS_DIR|BASH4LLM_HISTORY_DIR|\
+        BASH4LLM_PLAT_*|DEBUG|QUIET|DRY_RUN|\
+        BASH_*|UID|EUID|PPID|BASHPID|RANDOM|SECONDS|LINENO|OPTIND|SHLVL|_)
+          ;;
+        *)
+          unset "$_b4l_ev" 2>/dev/null || true
+          ;;
+      esac
+    done < <(compgen -v)
     if [ -n "${BASH4LLM_TMPDIR:-}" ] && [ -d "$BASH4LLM_TMPDIR" ]; then
       unset TMPDIR
       export TMPDIR="$BASH4LLM_TMPDIR"
@@ -3733,7 +3755,18 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "$#" -gt 0 ]; then
         next_index=$((i+1))
         if [ "$next_index" -le "$#" ]; then
           prov="${!next_index}"
-          printf '%s\n' "$(canonical_model_file "$prov")"
+          _pmf_prov="${prov#*:}"
+          if [[ "$prov" == *":"* ]]; then
+            case "${prov%%:*}" in
+              builtin|vendor|local) ;;
+              *) log_error "ARGS" "Invalid provider domain in --print-model-file: $prov" 2; exit 2 ;;
+            esac
+          fi
+          if [[ ! "$_pmf_prov" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+            log_error "ARGS" "Invalid provider name in --print-model-file: $prov" 2
+            exit 2
+          fi
+          printf '%s\n' "$(canonical_model_file "$_pmf_prov")"
           exit 0
         else
           log_error "ARGS" "Usage: --print-model-file <provider>" 2
@@ -3742,7 +3775,18 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "$#" -gt 0 ]; then
         ;;
       --print-model-file=*)
         prov="${arg#--print-model-file=}"
-        printf '%s\n' "$(canonical_model_file "$prov")"
+        _pmf_prov="${prov#*:}"
+        if [[ "$prov" == *":"* ]]; then
+          case "${prov%%:*}" in
+            builtin|vendor|local) ;;
+            *) log_error "ARGS" "Invalid provider domain in --print-model-file: $prov" 2; exit 2 ;;
+          esac
+        fi
+        if [[ ! "$_pmf_prov" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+          log_error "ARGS" "Invalid provider name in --print-model-file: $prov" 2
+          exit 2
+        fi
+        printf '%s\n' "$(canonical_model_file "$_pmf_prov")"
         exit 0
         ;;
       --delete-thread|--rename-thread|--title|--set-default|-m|--model|-f|--json-input|--template|--batch|--thread|--system|--ture|--temperature|--max|--out|--threshold|--validate-regex)
@@ -4166,6 +4210,14 @@ rotate_history() {
   local max_files="${BASH4LLM_HISTORY_MAX_FILES:-100}"
   local max_bytes="${BASH4LLM_HISTORY_MAX_BYTES:-104857600}"
   local keep_days="${BASH4LLM_HISTORY_KEEP_DAYS:-90}"
+
+  if [[ ! "$max_files" =~ ^[0-9]+$ ]] || [[ ! "$max_bytes" =~ ^[0-9]+$ ]] || [[ ! "$keep_days" =~ ^[0-9]+$ ]]; then
+    log_error "ARGS" "Invalid history rotation parameters (expected non-negative integers): max_files=$max_files max_bytes=$max_bytes keep_days=$keep_days"
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+  max_files="$((10#$max_files))"
+  max_bytes="$((10#$max_bytes))"
+  keep_days="$((10#$keep_days))"
 
   if [ -n "${BASH4LLM_TMPDIR:-}" ] && [ -d "$BASH4LLM_TMPDIR" ] && _b4l_is_tmpdir_readonly; then
     log_error "TMP" "readonly TMPDIR is not supported when overriding TMPDIR for sort in rotate_history"
@@ -5378,11 +5430,11 @@ thread_read_window() {
 
   # Resilient parsing utilizing an isolated inner-try pipeline inside a single jq run
   if ! _run_clean_env jq -s -R -c '
-    [ split("\n")[] | select(length > 0) | try fromjson catch null | select(. != null) ] |
+    [ split("\n")[] | select(length > 0) | try fromjson catch null | select(type == "object") ] |
     {
       messages: map({
         role: (if .role == "user" or .role == "assistant" or .role == "system" then .role else "user" end),
-        content: (.content // "")
+        content: (if (.content | type) == "string" then .content elif .content == null then "" else (.content | tostring) end)
       })
     }
   ' "$tmpf" > "$out_tmp" 2>/dev/null; then
@@ -5702,8 +5754,12 @@ thread_cache_set() {
       return "${BASH4LLM_ERR_SEC:-17}"
     fi
   fi
+  if [[ ! "${ttl:-}" =~ ^[0-9]+$ ]]; then
+    log_error "ARGS" "Invalid thread_cache_set ttl (expected non-negative integer): ${ttl:-}"
+    return 1
+  fi
   now="$(date +%s)"
-  expiry=$((now + (ttl + 0)))
+  expiry=$((now + 10#$ttl))
 
   tmp_cache="$(_tmpf file "${THREAD_CACHE_DIR%/}" thread.cache 2>/dev/null)" || return 1
 
@@ -5896,7 +5952,13 @@ _exec_curl_secure() {
   hdr_file="$(_tmpf file "$target_dir" curl_hdr 2>/dev/null)" || return "$BASH4LLM_ERR_TMP"
 
   if [ -n "$api_key" ]; then
-    if [[ "$api_key" == *":"* ]]; then
+    if [[ "$api_key" == *[[:cntrl:]]* ]]; then
+      rm -f -- "$hdr_file" 2>/dev/null || true
+      log_error "SEC" "Rejected API key or auth header containing control characters"
+      return "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    local _ak_lc="${api_key,,}"
+    if [[ "$_ak_lc" =~ ^(authorization|x-api-key|api-key|x-goog-api-key):[[:space:]]*[^[:space:]] ]]; then
       printf '%s\nContent-Type: application/json\n' "$api_key" > "$hdr_file"
     else
       printf 'Authorization: Bearer %s\nContent-Type: application/json\n' "$api_key" > "$hdr_file"
@@ -5966,7 +6028,8 @@ if [ -n "${PROVIDER_API_ENV_groq:-}" ] && declare -p "${PROVIDER_API_ENV_groq}" 
 fi
 
 buildpayload_groq() {
-  local tmp_payload="" stream_json="" VALID_MESSAGES_JSON="" http_code="" edgecase=0 now_ts="" model_from_file="" payload_size=0 staged_b64="" tmp_b64="" msgs="" msgs_from_file=""
+  local tmp_payload="" stream_json="" model_from_file="" payload_size=0 staged_b64="" tmp_b64=""
+  local f_msgs="" f_msgs_tmp="" f_content="" f_sys=""
 
   tmp_payload="$(_mktemp_in_dir "$RUN_TMPDIR" payload.XXXXXX.json 2>/dev/null || _tmpf file "$RUN_TMPDIR" payload.json)"
 
@@ -5995,21 +6058,21 @@ buildpayload_groq() {
     return "${BASH4LLM_ERR_TMP:-15}"
   fi
 
-  VALID_MESSAGES_JSON=""
+  f_msgs="$(_tmpf file "$RUN_TMPDIR" bp.msgs 2>/dev/null)" || { rm -f -- "$tmp_payload" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
 
   if [ -n "${JSON_INPUT:-}" ]; then
     if ! printf '%s' "$JSON_INPUT" | _run_clean_env jq -s -e 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1; then
-      rm -f "$tmp_payload" 2>/dev/null || true
+      rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
       log_error "PARSE" "Malformed or non-object JSON_INPUT"
       return "${BASH4LLM_ERR_PARSE:-13}"
     fi
-    if printf '%s' "$JSON_INPUT" | _run_clean_env jq -e 'type == "object" and has("api_key")' >/dev/null 2>&1; then
-      rm -f "$tmp_payload" 2>/dev/null || true
+    if printf '%s' "$JSON_INPUT" | _run_clean_env jq -e 'type == "object" and ([keys[] | ascii_downcase] | index("api_key") != null)' >/dev/null 2>&1; then
+      rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
       log_error "SEC" "Rejected JSON_INPUT containing forbidden top-level api_key field"
       return "${BASH4LLM_ERR_SEC:-17}"
     fi
     if printf '%s' "$JSON_INPUT" | _run_clean_env jq -e 'has("messages")' >/dev/null 2>&1; then
-      msgs="$(printf '%s' "$JSON_INPUT" | _run_clean_env jq -c '
+      if ! printf '%s' "$JSON_INPUT" | _run_clean_env jq -c '
         .messages | select(
           type == "array" and length > 0 and all(
             type == "object" and
@@ -6019,15 +6082,13 @@ buildpayload_groq() {
             ((has("name") | not) or (.name | type == "string" and length > 0))
           )
         )
-      ' 2>/dev/null || true)"
-      if [ -z "$msgs" ]; then
-        rm -f -- "$tmp_payload" 2>/dev/null || true
+      ' > "$f_msgs" 2>/dev/null || [ ! -s "$f_msgs" ]; then
+        rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
         log_error "PARSE" "JSON_INPUT messages must be a non-empty array of valid message objects"
         return "${BASH4LLM_ERR_PARSE:-13}"
       fi
-      VALID_MESSAGES_JSON="$msgs"
     else
-      msgs="$(printf '%s' "$JSON_INPUT" | _run_clean_env jq -c '
+      if ! printf '%s' "$JSON_INPUT" | _run_clean_env jq -c '
         if has("content") then
           .content | select(type == "string" and length > 0) | [{role:"user", content:.}]
         elif has("prompt") then
@@ -6035,17 +6096,15 @@ buildpayload_groq() {
         else
           empty
         end
-      ' 2>/dev/null || true)"
-      if [ -z "$msgs" ]; then
-        rm -f -- "$tmp_payload" 2>/dev/null || true
+      ' > "$f_msgs" 2>/dev/null || [ ! -s "$f_msgs" ]; then
+        rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
         log_error "PARSE" "JSON_INPUT requires a non-empty messages array or non-empty string content/prompt"
         return "${BASH4LLM_ERR_PARSE:-13}"
       fi
-      VALID_MESSAGES_JSON="$msgs"
     fi
   fi
 
-  if [ -z "$VALID_MESSAGES_JSON" ] && [ -n "${MESSAGES_JSON:-}" ]; then
+  if [ ! -s "$f_msgs" ] && [ -n "${MESSAGES_JSON:-}" ]; then
     if ! printf '%s' "$MESSAGES_JSON" | _run_clean_env jq -s -e '
       length == 1 and (.[0] | (
         type == "array" and length > 0 and all(
@@ -6057,49 +6116,73 @@ buildpayload_groq() {
         )
       ))
     ' >/dev/null 2>&1; then
-      rm -f -- "$tmp_payload" 2>/dev/null || true
+      rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
       log_error "PARSE" "MESSAGES_JSON must be a non-empty array of valid message objects"
       return "${BASH4LLM_ERR_PARSE:-13}"
     fi
-    VALID_MESSAGES_JSON="${MESSAGES_JSON}"
+    printf '%s' "$MESSAGES_JSON" > "$f_msgs"
   fi
-  
+
   if [ -n "${BUILD_MESSAGES_FILE:-}" ]; then
     if [ -L "${BUILD_MESSAGES_FILE}" ] || { [ -e "${BUILD_MESSAGES_FILE}" ] && [ ! -f "${BUILD_MESSAGES_FILE}" ]; } || ! _verify_path_no_symlinks "${BUILD_MESSAGES_FILE}" 1; then
-      rm -f -- "$tmp_payload" 2>/dev/null || true
+      rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
       log_error "SEC" "Symbolic link, unverifiable, or non-regular BUILD_MESSAGES_FILE rejected: ${BUILD_MESSAGES_FILE}"
       return "${BASH4LLM_ERR_SEC:-17}"
     fi
   fi
 
-  if [ -z "$VALID_MESSAGES_JSON" ] && [ -n "${BUILD_MESSAGES_FILE:-}" ] && is_valid_json_file "${BUILD_MESSAGES_FILE}"; then
-    msgs_from_file="$(_run_clean_env jq -c '.messages // []' "$BUILD_MESSAGES_FILE" 2>/dev/null || true)"
-    if printf '%s' "$msgs_from_file" | _run_clean_env jq -e 'type=="array" and (length>0)' >/dev/null 2>&1; then
+  if [ ! -s "$f_msgs" ] && [ -n "${BUILD_MESSAGES_FILE:-}" ] && is_valid_json_file "${BUILD_MESSAGES_FILE}"; then
+    f_msgs_tmp="$(_tmpf file "$RUN_TMPDIR" bp.mtmp 2>/dev/null)" || { rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    _run_clean_env jq -c '.messages // []' "$BUILD_MESSAGES_FILE" > "$f_msgs_tmp" 2>/dev/null || : > "$f_msgs_tmp"
+    if _run_clean_env jq -e 'type=="array" and (length>0)' "$f_msgs_tmp" >/dev/null 2>&1; then
       if [ -n "${CONTENT:-}" ]; then
-        VALID_MESSAGES_JSON="$(printf '%s' "$msgs_from_file" | _run_clean_env jq -c --arg content "$CONTENT" '. + [{role:"user", content:$content}]' 2>/dev/null)" || { rm -f -- "$tmp_payload" 2>/dev/null || true; log_error "PARSE" "Failed to append content to BUILD_MESSAGES_FILE"; return "${BASH4LLM_ERR_PARSE:-13}"; }
+        f_content="$(_tmpf file "$RUN_TMPDIR" bp.cnt 2>/dev/null)" || { rm -f -- "$tmp_payload" "$f_msgs" "$f_msgs_tmp" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+        printf '%s' "$CONTENT" > "$f_content"
+        if ! _run_clean_env jq -c --rawfile content "$f_content" '. + [{role:"user", content:$content}]' "$f_msgs_tmp" > "$f_msgs" 2>/dev/null; then
+          rm -f -- "$tmp_payload" "$f_msgs" "$f_msgs_tmp" "$f_content" 2>/dev/null || true
+          log_error "PARSE" "Failed to append content to BUILD_MESSAGES_FILE"
+          return "${BASH4LLM_ERR_PARSE:-13}"
+        fi
+        rm -f -- "$f_content" 2>/dev/null || true; f_content=""
       else
-        VALID_MESSAGES_JSON="$msgs_from_file"
+        mv -f -- "$f_msgs_tmp" "$f_msgs" 2>/dev/null || { rm -f -- "$tmp_payload" "$f_msgs" "$f_msgs_tmp" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
       fi
     fi
+    rm -f -- "$f_msgs_tmp" 2>/dev/null || true; f_msgs_tmp=""
   fi
 
-  if [ -z "$VALID_MESSAGES_JSON" ] && [ -n "${CONTENT:-}" ]; then
-    VALID_MESSAGES_JSON="$(_run_clean_env jq -c -n --arg content "$CONTENT" '[{role:"user",content:$content}]')"
+  if [ ! -s "$f_msgs" ] && [ -n "${CONTENT:-}" ]; then
+    f_content="$(_tmpf file "$RUN_TMPDIR" bp.cnt 2>/dev/null)" || { rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    printf '%s' "$CONTENT" > "$f_content"
+    if ! _run_clean_env jq -c -n --rawfile content "$f_content" '[{role:"user",content:$content}]' > "$f_msgs" 2>/dev/null; then
+      rm -f -- "$tmp_payload" "$f_msgs" "$f_content" 2>/dev/null || true
+      return "${BASH4LLM_ERR_PARSE:-13}"
+    fi
+    rm -f -- "$f_content" 2>/dev/null || true; f_content=""
   fi
 
-  if [ -z "$VALID_MESSAGES_JSON" ] || ! printf '%s' "$VALID_MESSAGES_JSON" | _run_clean_env jq -e 'type=="array" and (length>0)' >/dev/null 2>&1; then
-    rm -f -- "$tmp_payload" 2>/dev/null || true
+  if [ ! -s "$f_msgs" ] || ! _run_clean_env jq -e 'type=="array" and (length>0)' "$f_msgs" >/dev/null 2>&1; then
+    rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
     log_error "PARSE" "No valid non-empty messages array available for payload"
     return "${BASH4LLM_ERR_PARSE:-13}"
   fi
 
   if [ -n "${SYSTEM_PROMPT:-}" ]; then
-    VALID_MESSAGES_JSON="$(_run_clean_env jq -c -n --argjson messages "$VALID_MESSAGES_JSON" --arg sys "$SYSTEM_PROMPT" '[{role:"system", content:$sys}] + $messages' 2>/dev/null)" || { rm -f -- "$tmp_payload" 2>/dev/null || true; log_error "PARSE" "Failed to prepend SYSTEM_PROMPT to messages"; return "${BASH4LLM_ERR_PARSE:-13}"; }
+    f_sys="$(_tmpf file "$RUN_TMPDIR" bp.sys 2>/dev/null)" || { rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    f_msgs_tmp="$(_tmpf file "$RUN_TMPDIR" bp.mtmp 2>/dev/null)" || { rm -f -- "$tmp_payload" "$f_msgs" "$f_sys" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    printf '%s' "$SYSTEM_PROMPT" > "$f_sys"
+    if ! _run_clean_env jq -c --rawfile sys "$f_sys" '[{role:"system", content:$sys}] + .' "$f_msgs" > "$f_msgs_tmp" 2>/dev/null || [ ! -s "$f_msgs_tmp" ]; then
+      rm -f -- "$tmp_payload" "$f_msgs" "$f_msgs_tmp" "$f_sys" 2>/dev/null || true
+      log_error "PARSE" "Failed to prepend SYSTEM_PROMPT to messages"
+      return "${BASH4LLM_ERR_PARSE:-13}"
+    fi
+    mv -f -- "$f_msgs_tmp" "$f_msgs" 2>/dev/null || { rm -f -- "$tmp_payload" "$f_msgs" "$f_msgs_tmp" "$f_sys" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    rm -f -- "$f_sys" "$f_msgs_tmp" 2>/dev/null || true; f_sys=""; f_msgs_tmp=""
   fi
 
   if [ -z "${MODEL:-}" ] && [ -n "${BUILD_MESSAGES_FILE:-}" ]; then
     if [ -L "${BUILD_MESSAGES_FILE}" ] || { [ -e "${BUILD_MESSAGES_FILE}" ] && [ ! -f "${BUILD_MESSAGES_FILE}" ]; }; then
-      rm -f -- "$tmp_payload" 2>/dev/null || true
+      rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
       log_error "SEC" "Symbolic link or non-regular BUILD_MESSAGES_FILE rejected: ${BUILD_MESSAGES_FILE}"
       return "${BASH4LLM_ERR_SEC:-17}"
     fi
@@ -6116,12 +6199,13 @@ buildpayload_groq() {
   fi
 
   if ! _run_clean_env jq -n --arg model "${MODEL:-}" --argjson stream "$stream_json" --arg ture "$TEMPERATURE" --arg max_tokens "$MAX_TOKENS" \
-       --argjson messages "$(printf '%s' "$VALID_MESSAGES_JSON")" \
-       '{model:$model, stream:$stream, temperature:($ture|tonumber), max_tokens:($max_tokens|tonumber), messages:$messages }' >"$tmp_payload" 2>/dev/null; then
+       --slurpfile _msgs "$f_msgs" \
+       '{model:$model, stream:$stream, temperature:($ture|tonumber), max_tokens:($max_tokens|tonumber), messages:$_msgs[0] }' >"$tmp_payload" 2>/dev/null; then
     log_error "PAYLOAD" "jq failed to build payload; tmp_payload not created"
-    rm -f "$tmp_payload" 2>/dev/null || true
+    rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
     return "$BASH4LLM_ERR_TMP"
   fi
+  rm -f -- "$f_msgs" 2>/dev/null || true; f_msgs=""
 
   if [ ! -s "$tmp_payload" ]; then
     log_error "PAYLOAD" "tmp_payload is empty after jq; aborting"
@@ -6361,11 +6445,17 @@ call_api_streaming_groq() {
       if startswith("data:") then
         sub("^data:[[:space:]]*"; "") |
         select(. != "[DONE]") |
-        try (fromjson | .choices[0] | (.delta.content // .message.content // empty) | select(type == "string") | ("C " + @base64)) catch empty
+        try (fromjson |
+          if .error.message then ("E " + (("API Error: " + .error.message) | @base64))
+          elif (.error != null and .error != false) then ("E " + (("API Error: " + (.error | tostring)) | @base64))
+          else (.choices[0] | (.delta.content // .message.content // empty) | select(type == "string") | ("C " + @base64))
+          end
+        ) catch empty
       else
         try (
           fromjson |
           if .error.message then ("E " + (("API Error: " + .error.message) | @base64))
+          elif (.error != null and .error != false) then ("E " + (("API Error: " + (.error | tostring)) | @base64))
           elif .message then ("E " + (("API Error: " + .message) | @base64))
           else empty end
         ) catch empty
@@ -6461,11 +6551,17 @@ call_api_streaming_groq() {
       if startswith("data:") then
         sub("^data:[[:space:]]*"; "") |
         select(. != "[DONE]") |
-        try (fromjson | .choices[0] | (.delta.content // .message.content // empty) | select(type == "string") | @base64) catch empty
+        try (fromjson |
+          if .error.message then (("API Error: " + .error.message) | @base64)
+          elif (.error != null and .error != false) then (("API Error: " + (.error | tostring)) | @base64)
+          else (.choices[0] | (.delta.content // .message.content // empty) | select(type == "string") | @base64)
+          end
+        ) catch empty
       else
         try (
           fromjson |
           if .error.message then (("API Error: " + .error.message) | @base64)
+          elif (.error != null and .error != false) then (("API Error: " + (.error | tostring)) | @base64)
           elif .message then (("API Error: " + .message) | @base64)
           else empty end
         ) catch empty
@@ -6482,11 +6578,17 @@ call_api_streaming_groq() {
       if startswith("data:") then
         sub("^data:[[:space:]]*"; "") |
         select(. != "[DONE]") |
-        try (fromjson | .choices[0] | (.delta.content // .message.content // empty)) catch empty
+        try (fromjson |
+          if .error.message then ("API Error: " + .error.message)
+          elif (.error != null and .error != false) then ("API Error: " + (.error | tostring))
+          else (.choices[0] | (.delta.content // .message.content // empty))
+          end
+        ) catch empty
       else
         try (
           fromjson |
           if .error.message then ("API Error: " + .error.message)
+          elif (.error != null and .error != false) then ("API Error: " + (.error | tostring))
           elif .message then ("API Error: " + .message)
           else empty end
         ) catch empty
@@ -6527,6 +6629,24 @@ call_api_streaming_groq() {
     log_error "CURL" "Streaming pipeline failed (tee=${rc_tee}, jq=${rc_jq}, san=${rc_san})"
     rm -f "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
     return "$BASH4LLM_ERR_CURL_FAILED"
+  fi
+
+  local _sse_err_msg=""
+  if [ -s "$resp_raw" ]; then
+    _sse_err_msg="$(_run_clean_env jq -R -r '
+      sub(([13]|implode) + "$"; "") |
+      if startswith("data:") then sub("^data:[[:space:]]*"; "") else . end |
+      select(. != "" and . != "[DONE]") |
+      try (fromjson | select(type == "object" and has("error") and .error != null and .error != false) | (.error.message // (.error | tostring))) catch empty
+    ' "$resp_raw" 2>/dev/null | _run_clean_env head -n1 || true)"
+  fi
+  if [ -n "$_sse_err_msg" ]; then
+    log_error "API" "Streaming API error: $_sse_err_msg"
+    now_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    api_json="$(_run_clean_env jq -c -n --argjson http "$http_num" --arg fr "error" --argjson edge 0 --arg id "" --arg ts "$now_ts" '{last_http_status:$http, last_finish_reason:$fr, last_edgecase_detected:$edge, last_req_id:$id, last_time_utc:$ts}')"
+    ui_state_write "last_api.json" "$api_json" || true
+    rm -f -- "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
+    return "$BASH4LLM_ERR_API"
   fi
 
   if [ -s "$resp_raw" ]; then
@@ -6877,6 +6997,10 @@ validate_key_groq() {
 
 auto_select_model_groq() {
   local file="$MODELS_FILE" line="" norm="" cnt=0 relative_mfile=""
+  if [ -n "$file" ] && { [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; }; then
+    log_error "SEC" "Symbolic link or non-regular models file rejected: $file"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
   if [ -f "$file" ] && [ -s "$file" ]; then
     relative_mfile="$(canonical_model_file "groq")"
     _check_config_file_safe "$relative_mfile" || return "${BASH4LLM_ERR_SEC:-17}"
@@ -7122,7 +7246,11 @@ resolve_model() {
       log_error "MODEL" "model identifier contains invalid characters: $MODEL"
       return 1
     fi
-    if ! validate_model_core "$MODEL" || ! validate_model_dispatch "$MODEL"; then
+    local _vmc_rc=0
+    validate_model_core "$MODEL" || _vmc_rc=$?
+    if [ "$_vmc_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then return "${BASH4LLM_ERR_SEC:-17}"; fi
+    [ "$_vmc_rc" -eq 0 ] || return 1
+    if ! validate_model_dispatch "$MODEL"; then
       return 1
     fi
     FINAL_MODEL="$MODEL"
@@ -7168,7 +7296,9 @@ resolve_model() {
     fi
   fi
 
-  candidate="$(auto_select_model_dispatch 2>/dev/null || true)"
+  local _asm_rc=0
+  candidate="$(auto_select_model_dispatch 2>/dev/null)" || _asm_rc=$?
+  [ "$_asm_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ] && return "${BASH4LLM_ERR_SEC:-17}"
   if [ -n "$candidate" ]; then
     norm="$(_normalize_model_name "$candidate")"
     if is_supported_model "$norm"; then
@@ -7179,6 +7309,10 @@ resolve_model() {
     fi
   fi
 
+  if [ -n "${MODELS_FILE:-}" ] && { [ -L "$MODELS_FILE" ] || { [ -e "$MODELS_FILE" ] && [ ! -f "$MODELS_FILE" ]; }; }; then
+    log_error "SEC" "Symbolic link or non-regular models file rejected: $MODELS_FILE"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
   if [ -f "${MODELS_FILE:-}" ] && [ -s "${MODELS_FILE:-}" ]; then
     cnt=0
     while IFS= read -r m || [ -n "$m" ]; do
@@ -7195,6 +7329,7 @@ resolve_model() {
     done < "$MODELS_FILE"
   fi
 
+  _check_config_file_safe "${BASH4LLM_CONFIG_DIR%/}/config" || return "${BASH4LLM_ERR_SEC:-17}"
   if [ -f "${BASH4LLM_CONFIG_DIR%/}/config" ]; then
     cfg_model="$(awk -F= '/^MODEL=/ {sub(/^MODEL=/,""); print; exit}' "${BASH4LLM_CONFIG_DIR%/}/config" 2>/dev/null || true)"
     cfg_model="$(printf '%s' "$cfg_model" | awk '{$1=$1;print}')"
@@ -7571,68 +7706,8 @@ detect_empty_edge_case() {
 }
 
 _sanitize_ecma48_utf8() {
-  local mode="${1:-raw}"
-  if [ "$mode" = "--sse-b64lines" ]; then
-    local _san_jq1='
-def run_chunk($st; $s):
-  [$st, ($s | gsub("\u0000"; "")), ""] |
-  until(.[1] == "";
-    .[0] as $st | .[1] as $s | .[2] as $out |
-    ($s[0:1] | explode[0]) as $cp |
-    if $st == 5 then
-      if ($cp == 92 or $cp == 156 or $cp == 7 or $cp == 24 or $cp == 26) then [0, $s[1:], $out]
-      elif $cp == 27 then [5, $s[1:], $out]
-      else [1, $s, $out] end
-    elif $st == 4 then
-      (([$s | match("^[^\u0007\u0018\u001a\u001b\u009b\u009c]+").length][0]) // 0) as $k |
-      if $k > 0 then [4, $s[$k:], $out]
-      elif ($cp == 7 or $cp == 156 or $cp == 24 or $cp == 26) then [0, $s[1:], $out]
-      elif $cp == 27 then [5, $s[1:], $out]
-      else [3, $s[1:], $out] end
-    elif $st == 3 then
-      (([$s | match("^[ -?\u009b]+").length][0]) // 0) as $k |
-      if $k > 0 then [3, $s[$k:], $out]
-      elif ($cp >= 64 and $cp <= 126) or $cp == 24 or $cp == 26 or $cp == 156 then [0, $s[1:], $out]
-      elif $cp == 27 then [1, $s[1:], $out]
-      elif ($cp == 144 or $cp == 152 or $cp == 157 or $cp == 158 or $cp == 159) then [4, $s[1:], $out]
-      elif ($cp == 10 or $cp == 13) then [3, $s[1:], ($out + $s[0:1])]
-      else [3, $s[1:], $out] end
-'
-    local _san_jq2='
-    elif $st == 2 then
-      (([$s | match("^[ -/]+").length][0]) // 0) as $k |
-      if $k > 0 then [2, $s[$k:], $out]
-      elif ($cp >= 48 and $cp <= 126) or $cp == 24 or $cp == 26 or $cp == 156 then [0, $s[1:], $out]
-      elif $cp == 27 then [1, $s[1:], $out]
-      elif $cp == 155 then [3, $s[1:], $out]
-      elif ($cp == 144 or $cp == 152 or $cp == 157 or $cp == 158 or $cp == 159) then [4, $s[1:], $out]
-      elif ($cp == 10 or $cp == 13) then [2, $s[1:], ($out + $s[0:1])]
-      else [2, $s[1:], $out] end
-    elif $st == 1 then
-      if ($cp == 91 or $cp == 155) then [3, $s[1:], $out]
-      elif ($cp == 80 or $cp == 88 or $cp == 93 or $cp == 94 or $cp == 95 or $cp == 144 or $cp == 152 or $cp == 157 or $cp == 158 or $cp == 159) then [4, $s[1:], $out]
-      elif ($cp >= 32 and $cp <= 47) then [2, $s[1:], $out]
-      elif $cp == 27 then [1, $s[1:], $out]
-      elif ($cp == 24 or $cp == 26 or $cp == 156 or ($cp >= 48 and $cp <= 126)) then [0, $s[1:], $out]
-      elif ($cp == 10 or $cp == 13) then [1, $s[1:], ($out + $s[0:1])]
-      else [1, $s[1:], $out] end
-    else
-      (([$s | match("^[^\u0001-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]+").length][0]) // 0) as $k |
-      if $k > 0 then [0, $s[$k:], ($out + $s[0:$k])]
-      elif $cp == 27 then [1, $s[1:], $out]
-      elif $cp == 155 then [3, $s[1:], $out]
-      elif ($cp == 144 or $cp == 152 or $cp == 157 or $cp == 158 or $cp == 159) then [4, $s[1:], $out]
-      else [0, $s[1:], $out] end
-    end
-  ) | [.[0], .[2]];
-foreach inputs as $line ([0, ""];
-  if $line == "" then [.[0], ""] else run_chunk(.[0]; ($line | @base64d)) end;
-  .[1]
-)
-'
-    _run_clean_env jq --unbuffered -n -R -j "${_san_jq1}${_san_jq2}"
-    return $?
-  fi
+  local mode="${1:-raw}" strict_utf8=0
+  [ "$mode" = "--sse-b64lines" ] && strict_utf8=1
   local _san_ansi='
 function ansi_feed(cp, s) {
   if (st == 5) {
@@ -7699,16 +7774,19 @@ function utf8_feed(b,   ok) {
       if (u_need == 0) { ansi_feed(u_cp, u_buf); u_buf = "" }
       return
     }
+    if (strict) { bad = 1; exit 1 }
     u_need = 0; u_buf = ""
     if (b >= 128 && b <= 191) return
   }
-  if (b < 160) ansi_feed(b, "")
+  if (b < 128) ansi_feed(b, "")
+  else if (b >= 128 && b <= 193) { if (strict) { bad = 1; exit 1 } }
   else if (b >= 194 && b <= 223) { u_len = 2; u_need = 1; u_b0 = b; u_cp = b - 192; u_buf = sprintf("%c", b) }
   else if (b >= 224 && b <= 239) { u_len = 3; u_need = 2; u_b0 = b; u_cp = b - 224; u_buf = sprintf("%c", b) }
   else if (b >= 240 && b <= 244) { u_len = 4; u_need = 3; u_b0 = b; u_cp = b - 240; u_buf = sprintf("%c", b) }
+  else if (strict) { bad = 1; exit 1 }
 }
 BEGIN {
-  st = 0; u_need = 0; u_len = 0; u_b0 = 0; u_cp = 0; u_buf = ""; qlen = 0
+  bad = 0; st = 0; u_need = 0; u_len = 0; u_b0 = 0; u_cp = 0; u_buf = ""; qlen = 0
   b64s = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
   for (i = 1; i <= 64; i++) b64v[substr(b64s, i, 1)] = i - 1
 }
@@ -7717,23 +7795,31 @@ BEGIN {
   for (i = 1; i <= n; i++) {
     ch = arr[i]
     if (ch == "=") { qlen++; qv[qlen] = -1 }
-    else if (ch in b64v) { qlen++; qv[qlen] = b64v[ch] }
+    else if (ch in b64v) {
+      if (strict && qlen > 0 && qv[qlen] == -1) { bad = 1; exit 1 }
+      qlen++; qv[qlen] = b64v[ch]
+    } else if (strict && ch !~ /[[:space:]]/) { bad = 1; exit 1 }
     if (qlen == 4) {
       if (qv[1] >= 0 && qv[2] >= 0) {
         utf8_feed(qv[1] * 4 + int(qv[2] / 16))
         if (qv[3] >= 0) {
           utf8_feed((qv[2] % 16) * 16 + int(qv[3] / 4))
           if (qv[4] >= 0) utf8_feed((qv[3] % 4) * 64 + qv[4])
-        }
-      }
+        } else if (strict && qv[4] >= 0) { bad = 1; exit 1 }
+      } else if (strict) { bad = 1; exit 1 }
       qlen = 0
     }
   }
+  if (strict && qlen != 0) { bad = 1; exit 1 }
   fflush()
 }
+END {
+  if (bad) exit 1
+  if (strict && (u_need > 0 || qlen != 0)) exit 1
+}
 '
-  if [ "$mode" = "--b64lines" ]; then
-    LC_ALL=C _run_clean_env awk "${_san_ansi}${_san_utf8}"
+  if [ "$mode" = "--b64lines" ] || [ "$mode" = "--sse-b64lines" ]; then
+    LC_ALL=C _run_clean_env awk -v strict="$strict_utf8" "${_san_ansi}${_san_utf8}"
   else
     local _s0=1 _s1=1
     local -a _ps=()
@@ -7872,7 +7958,7 @@ finalize_and_output() {
     if [ "${FORCE_SAVE_MODE:-}" = "nosave" ]; then return 0; fi
     do_save=0
     len="$(printf '%s' "$text" | _run_clean_env wc -c | _run_clean_env tr -d ' ')"
-    if [ "${FORCE_SAVE_MODE:-}" = "save" ]; then
+    if [ "${FORCE_SAVE_MODE:-}" = "save" ] || [ -n "${OUT_PATH:-}" ]; then
       do_save=1
     else
       if [ "$len" -gt "$THRESHOLD" ]; then
@@ -7912,10 +7998,9 @@ finalize_and_output() {
 
       tmp_save="$(_tmpf file "$RUN_TMPDIR" save.tmp 2>/dev/null)" || return "$BASH4LLM_ERR_TMP"
       printf '%s\n' "$text" > "$tmp_save" 2>/dev/null || { rm -f "$tmp_save" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
-      chmod 600 "$tmp_save" 2>/dev/null || true
+      chmod 600 "$tmp_save" 2>/dev/null || { rm -f -- "$tmp_save" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
 
-      lock_exec "$HISTORY_LOCK" 10 -- mv -f -- "$tmp_save" "$dest_path" || { rm -f "$tmp_save" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
-      chmod 600 "$dest_path" 2>/dev/null || true
+      lock_exec "$HISTORY_LOCK" 10 -- mv -f -- "$tmp_save" "$dest_path" || { rm -f -- "$tmp_save" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
     fi
   fi
 }
@@ -7939,6 +8024,8 @@ _validate_sml_file() {
   if [ "${san_sz:-0}" -ne "${orig_sz:-0}" ]; then
     return 1
   fi
+  # Policy SML (B-05b): CRLF (\r\n) line endings are tolerated and normalized per line
+  # via sub(cr "$", ""); lone trailing CR and mid-line CR remain rejected fail-closed.
   if [ "$(_run_clean_env tail -c 1 "$file" 2>/dev/null || true)" = "$(printf '\015')" ]; then
     return 1
   fi
@@ -8350,31 +8437,10 @@ collect_input_from_files() {
 }
 
 expand_args_to_content() {
-  local out="" first=1 a="" _vns_rc=0
+  local out="" first=1 a=""
   for a in ${ARGS[@]+"${ARGS[@]}"}; do
-    if [ -L "$a" ]; then
-      log_error "SEC" "Symbolic link rejected in positional argument: $a"
-      exit "${BASH4LLM_ERR_SEC:-17}"
-    fi
-    if [ -e "$a" ] && [ ! -d "$a" ]; then
-      _vns_rc=0
-      _verify_path_no_symlinks "$a" 0 || _vns_rc=$?
-      if [ "$_vns_rc" -ne 0 ] || [ ! -f "$a" ]; then
-        log_error "SEC" "Symlink ancestor, unverifiable, or non-regular file rejected in argument: $a"
-        exit "${BASH4LLM_ERR_SEC:-17}"
-      fi
-    fi
-    if file_readable "$a"; then
-      if ! validate_file_input "$a"; then
-        log_error "SECURITY" "File '$a' failed safety check (binary or unsafe data detected). Execution aborted."
-        exit "${BASH4LLM_ERR_SEC:-17}"
-      fi
-      [ "$first" -eq 0 ] && out="${out}"$'\012\012'"--- FILE: ${a} ---"$'\012\012'
-      out="${out}$(cat -- "$a")"; first=0
-    else
-      [ "$first" -eq 0 ] && out="${out}"$'\012\012'
-      out="${out}${a}"; first=0
-    fi
+    [ "$first" -eq 0 ] && out="${out}"$'\012\012'
+    out="${out}${a}"; first=0
   done
   printf '%s' "$out"
 }
@@ -8396,6 +8462,10 @@ is_supported_model() {
 }
 
 list_models_cli() {
+  if [ -n "${MODELS_FILE:-}" ] && { [ -L "$MODELS_FILE" ] || { [ -e "$MODELS_FILE" ] && [ ! -f "$MODELS_FILE" ]; }; }; then
+    log_error "SEC" "Symbolic link or non-regular models file rejected: $MODELS_FILE"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
   if [ ! -s "${MODELS_FILE:-}" ]; then
     if is_truthy "${JSON_DIAGNOSTICS:-0}"; then
       emit_json_diagnostics "ERROR" "${BASH4LLM_ERR_TMP:-15}" "MODEL" "No models available locally. Consider --refresh-models."
@@ -8430,6 +8500,10 @@ validate_model_core() {
     return 1
   fi
 
+  if [ -n "${MODELS_FILE:-}" ] && { [ -L "$MODELS_FILE" ] || { [ -e "$MODELS_FILE" ] && [ ! -f "$MODELS_FILE" ]; }; }; then
+    log_error "SEC" "Symbolic link or non-regular models file rejected: $MODELS_FILE"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
   if [ -f "${MODELS_FILE:-}" ] && [ -s "${MODELS_FILE:-}" ]; then
     if grep -x -F -q -- "$model" "$MODELS_FILE" 2>/dev/null; then
       file_match=1
@@ -8501,6 +8575,10 @@ load_local_config() {
 load_whitelist() {
   local m="" norm=""
   ALLOWED_MODELS=""
+  if [ -n "${MODELS_FILE:-}" ] && { [ -L "$MODELS_FILE" ] || { [ -e "$MODELS_FILE" ] && [ ! -f "$MODELS_FILE" ]; }; }; then
+    log_error "SEC" "Symbolic link or non-regular models file rejected: $MODELS_FILE"
+    if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_SEC:-17}"; else return "${BASH4LLM_ERR_SEC:-17}"; fi
+  fi
   if [ -f "$MODELS_FILE" ] && [ -s "$MODELS_FILE" ]; then
     while IFS= read -r m || [ -n "$m" ]; do
       [ -z "$m" ] && continue
@@ -9282,6 +9360,10 @@ if [ "${LIST_MODELS_RAW:-0}" -eq 1 ]; then
     sync_models_file_path "$PROVIDER"
   fi
 
+  if [ -n "${MODELS_FILE:-}" ] && { [ -L "$MODELS_FILE" ] || { [ -e "$MODELS_FILE" ] && [ ! -f "$MODELS_FILE" ]; }; }; then
+    log_error "SEC" "Symbolic link or non-regular models file rejected: $MODELS_FILE"
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
   if [ -f "${MODELS_FILE:-}" ] && [ -s "${MODELS_FILE:-}" ]; then
     while IFS= read -r m || [ -n "$m" ]; do
       [ -z "$m" ] && continue
@@ -9337,10 +9419,18 @@ if [ "$LIST_PROVIDERS" -eq 1 ]; then
 fi
 
 if [ "$LIST_MODELS" -eq 1 ]; then
-    if list_models_cli; then exit 0; else exit "$BASH4LLM_ERR_TMP"; fi
+  _lm_rc=0
+  list_models_cli || _lm_rc=$?
+  [ "$_lm_rc" -eq 0 ] && exit 0
+  [ "$_lm_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ] && exit "${BASH4LLM_ERR_SEC:-17}"
+  exit "$BASH4LLM_ERR_TMP"
 fi
 
 if [ -n "$SET_DEFAULT_MODEL" ]; then
+  if [[ ! "$SET_DEFAULT_MODEL" =~ ^[a-zA-Z0-9._/:+@=-]+$ ]]; then
+    log_error "BAD_MODEL" "Invalid model identifier for --set-default (contains disallowed or control characters)"
+    exit "$BASH4LLM_ERR_BAD_MODEL"
+  fi
   safe_mkdir "$(canonical_config_dir)" 700
 
   # Directly use the active provider which is guaranteed to be initialized
@@ -9976,15 +10066,25 @@ if [ "$_b4l_url_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
 fi
 unset _b4l_url_rc 2>/dev/null || true
 
-if ! resolve_model; then
+_rm_rc=0
+resolve_model || _rm_rc=$?
+if [ "$_rm_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+  exit "${BASH4LLM_ERR_SEC:-17}"
+elif [ "$_rm_rc" -ne 0 ]; then
   log_error "MODEL" "no model could be selected."
   exit "$BASH4LLM_ERR_BAD_MODEL"
 fi
+unset _rm_rc
 
-if ! validate_model_core "$FINAL_MODEL"; then
+_vm_rc=0
+validate_model_core "$FINAL_MODEL" || _vm_rc=$?
+if [ "$_vm_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+  exit "${BASH4LLM_ERR_SEC:-17}"
+elif [ "$_vm_rc" -ne 0 ]; then
   log_error "MODEL" "model failed core validation: $FINAL_MODEL"
   exit "$BASH4LLM_ERR_BAD_MODEL"
 fi
+unset _vm_rc
 
 if ! validate_model_dispatch "$FINAL_MODEL"; then
   log_error "MODEL" "invalid model for provider $PROVIDER: $FINAL_MODEL"
@@ -10021,7 +10121,7 @@ if [ "${JSON_INPUT_FROM_STDIN:-0}" -eq 1 ]; then
     log_error "PARSE" "Malformed or non-object JSON input from stdin"
     exit "${BASH4LLM_ERR_PARSE:-13}"
   fi
-  if jq -e 'type == "object" and has("api_key")' "$_b4l_json_file" >/dev/null 2>&1; then
+  if jq -e 'type == "object" and ([keys[] | ascii_downcase] | index("api_key") != null)' "$_b4l_json_file" >/dev/null 2>&1; then
     rm -f -- "$_b4l_json_file" 2>/dev/null || true
     log_error "SEC" "Rejected JSON input containing forbidden top-level api_key field"
     exit "${BASH4LLM_ERR_SEC:-17}"
@@ -10039,7 +10139,7 @@ elif [ ! -t 0 ]; then
   _b4l_vfi_rc=0
   validate_file_input "$_b4l_stdin_file" || _b4l_vfi_rc=$?
   if [ "$_b4l_vfi_rc" -eq 0 ]; then
-    if _run_clean_env jq -s -e 'length == 1 and (.[0] | type == "object" and has("api_key"))' "$_b4l_stdin_file" >/dev/null 2>&1; then
+    if _run_clean_env jq -s -e 'length == 1 and (.[0] | type == "object" and ([keys[] | ascii_downcase] | index("api_key") != null))' "$_b4l_stdin_file" >/dev/null 2>&1; then
       rm -f -- "$_b4l_stdin_file" 2>/dev/null || true
       log_error "SEC" "Rejected stdin JSON containing forbidden top-level api_key field"
       exit "${BASH4LLM_ERR_SEC:-17}"
@@ -10077,7 +10177,7 @@ if [ "${JSON_INPUT_FROM_STDIN:-0}" -eq 0 ] && { [ "${JSON_INPUT_CLI_SET:-0}" -eq
     log_error "PARSE" "Malformed or non-object JSON input"
     exit "${BASH4LLM_ERR_PARSE:-13}"
   fi
-  if jq -e 'type == "object" and has("api_key")' "$_b4l_json_file" >/dev/null 2>&1; then
+  if jq -e 'type == "object" and ([keys[] | ascii_downcase] | index("api_key") != null)' "$_b4l_json_file" >/dev/null 2>&1; then
     rm -f -- "$_b4l_json_file" 2>/dev/null || true
     log_error "SEC" "Rejected JSON input containing forbidden top-level api_key field"
     exit "${BASH4LLM_ERR_SEC:-17}"
@@ -10103,7 +10203,7 @@ assemble_content() {
         extra="$(expand_args_to_content)" || exit $?
         if [ -n "$extra" ]; then CONTENT="${CONTENT}"$'\012\012'"$extra"; fi
       fi
-    elif [ -n "$STDIN_CONTENT" ]; then
+    elif [ -n "${STDIN_CONTENT:-}" ]; then
       CONTENT="$STDIN_CONTENT"
       if [ "${#ARGS[@]}" -gt 0 ]; then
         extra="$(expand_args_to_content)" || exit $?
@@ -10192,7 +10292,7 @@ assemble_content() {
     return 0
   fi
 
-  if [ -n "$STDIN_CONTENT" ]; then
+  if [ -n "${STDIN_CONTENT:-}" ]; then
     CONTENT="$STDIN_CONTENT"
     if [ "${#ARGS[@]}" -gt 0 ]; then
       extra="$(expand_args_to_content)" || exit $?
@@ -10560,10 +10660,8 @@ if is_tty_out && [ "$QUIET" -ne 1 ] && ! is_truthy "${JSON_DIAGNOSTICS:-0}" && {
     printf 'You:\n' >&2
   fi
 
-  if [ "${#ARGS[@]}" -gt 0 ]; then
-    anyfile=0
-    for a in ${ARGS[@]+"${ARGS[@]}"}; do [ -r "$a" ] && [ -f "$a" ] && { anyfile=1; break; }; done
-    [ "$anyfile" -eq 1 ] && printf '%s\n' "(using file contents)" >&2 || printf '%s\n' "$CONTENT" >&2
+  if [ "${#FILE_INPUTS[@]}" -gt 0 ]; then
+    printf '%s\n' "(using file contents)" >&2
   else
     printf '%s\n' "$CONTENT" >&2
   fi
