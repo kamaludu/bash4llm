@@ -209,7 +209,9 @@ _probe_mktemp_dir() {
   (
     umask 077
     _b4l_pd=""
-    trap '[ -n "${_b4l_pd:-}" ] && [ -d "$_b4l_pd" ] && [ ! -L "$_b4l_pd" ] && rm -rf -- "$_b4l_pd" 2>/dev/null || true' EXIT INT TERM
+    trap '[ -n "${_b4l_pd:-}" ] && [ -d "$_b4l_pd" ] && [ ! -L "$_b4l_pd" ] && rm -rf -- "$_b4l_pd" 2>/dev/null || true' EXIT
+    trap '[ -n "${_b4l_pd:-}" ] && [ -d "$_b4l_pd" ] && [ ! -L "$_b4l_pd" ] && rm -rf -- "$_b4l_pd" 2>/dev/null || true; exit 130' INT
+    trap '[ -n "${_b4l_pd:-}" ] && [ -d "$_b4l_pd" ] && [ ! -L "$_b4l_pd" ] && rm -rf -- "$_b4l_pd" 2>/dev/null || true; exit 143' TERM
     _b4l_pd="$("$mktemp_bin" -d "${pfx}XXXXXX" 2>/dev/null)" || exit 1
     case "$_b4l_pd" in
       "${pfx}"*) ;;
@@ -310,7 +312,9 @@ _probe_stat_candidate() {
       umask 077
       _b4l_sp=""
       _b4l_cand=""
-      trap '[ -n "${_b4l_sp:-}" ] && [ -d "$_b4l_sp" ] && [ ! -L "$_b4l_sp" ] && rm -rf -- "$_b4l_sp" 2>/dev/null || true' EXIT INT TERM
+      trap '[ -n "${_b4l_sp:-}" ] && [ -d "$_b4l_sp" ] && [ ! -L "$_b4l_sp" ] && rm -rf -- "$_b4l_sp" 2>/dev/null || true' EXIT
+      trap '[ -n "${_b4l_sp:-}" ] && [ -d "$_b4l_sp" ] && [ ! -L "$_b4l_sp" ] && rm -rf -- "$_b4l_sp" 2>/dev/null || true; exit 130' INT
+      trap '[ -n "${_b4l_sp:-}" ] && [ -d "$_b4l_sp" ] && [ ! -L "$_b4l_sp" ] && rm -rf -- "$_b4l_sp" 2>/dev/null || true; exit 143' TERM
       _b4l_cand="$("$_st_mktemp" -d "${_st_pfx}XXXXXX" 2>/dev/null)" || exit 1
       case "$_b4l_cand" in
         "${_st_pfx}"*) ;;
@@ -536,6 +540,13 @@ safe_mkdir() {
       fi
     }
     chmod "$perm" "$dir" 2>/dev/null || true
+  elif type _get_mode_octal >/dev/null 2>&1; then
+    local _sm_mode=""
+    if _sm_mode="$(_get_mode_octal "$dir" 2>/dev/null)" && [ $(( (8#$_sm_mode) & 00022 )) -ne 0 ]; then
+      if ! type _is_forbidden_tmp_root >/dev/null 2>&1 || ! _is_forbidden_tmp_root "$dir"; then
+        log_warn "SEC" "Pre-existing directory is group/world-writable (${_sm_mode}): $dir"
+      fi
+    fi
   fi
 }
 
@@ -644,7 +655,11 @@ _normalize_model_name() {
     normalized="$trimmed"
     normalized="${normalized#models/}"
     if [ "$prov" != "gemini" ]; then
-      normalized="${normalized#"$prov"}"
+      case "$normalized" in
+        "${prov}"[:/~_-]*)
+          normalized="${normalized#"$prov"}"
+          ;;
+      esac
     fi
     while [[ "$normalized" == [[:space:]:/~_-]* ]]; do
       normalized="${normalized#?}"
@@ -710,13 +725,15 @@ emit_json_diagnostics() {
   err_code="$((10#$err_code))"
   now_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo "")"
 
-  if jq -M -c -n \
+  local _ejd_jq=""
+  _ejd_jq="$(type -P jq 2>/dev/null || true)"
+  if [ -n "$_ejd_jq" ] && "$_ejd_jq" -M -c -n \
     --arg status "$status_type" \
     --argjson code "$err_code" \
     --arg reason "$reason_code" \
     --arg message "$msg" \
     --arg ts "$now_ts" \
-    '{bash4llm_status:$status, code:($code|tonumber), reason:$reason, message:$message, timestamp:$ts}' >&2; then
+    '{bash4llm_status:$status, code:($code|tonumber), reason:$reason, message:$message, timestamp:$ts}' >&2 2>/dev/null; then
     return 0
   fi
   esc_status="${status_type//\\/\\\\}"; esc_status="${esc_status//\"/\\\"}"
@@ -3377,15 +3394,15 @@ show_payload_head() {
   local path="${1:-${PAYLOAD:-}}" lines="${2:-200}"
   if [ -z "${path:-}" ]; then
     log_error "TMP" "Payload file path is unset"
-    exit "$BASH4LLM_ERR_TMP"
+    if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "$BASH4LLM_ERR_TMP"; else return "$BASH4LLM_ERR_TMP"; fi
   fi
   if [ -L "$path" ]; then
     log_error "SEC" "Symbolic link detected on payload path: $path"
-    exit "${BASH4LLM_ERR_SEC:-17}"
+    if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_SEC:-17}"; else return "${BASH4LLM_ERR_SEC:-17}"; fi
   fi
   if [ ! -e "$path" ]; then
     log_error "TMP" "Payload file missing: $path"
-    exit "$BASH4LLM_ERR_TMP"
+    if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "$BASH4LLM_ERR_TMP"; else return "$BASH4LLM_ERR_TMP"; fi
   fi
   if [ ! -s "$path" ]; then
     log_info "TMP" "Payload exists but is empty: $path"
@@ -3509,17 +3526,27 @@ cleanup_run_tmp_on_exit() {
     rm -rf "${RUN_TMPDIR:-}"/thread-msg-*.lockdir 2>/dev/null || true
   fi
 
+  local _r_clean="" _t_clean=""
+  if [ -n "${RUN_TMPDIR:-}" ]; then
+    if [ ! -L "${RUN_TMPDIR%/}" ] && [ ! -L "${BASH4LLM_TMPDIR%/}" ] && type _resolve_path_no_dotdot >/dev/null 2>&1; then
+      _r_clean="$(_resolve_path_no_dotdot "$RUN_TMPDIR" || true)"
+      _t_clean="$(_resolve_path_no_dotdot "$BASH4LLM_TMPDIR" || true)"
+    fi
+    case "${_r_clean}" in
+      "${_t_clean}/"*)
+        if [ -n "$_t_clean" ] && [ -n "$_r_clean" ]; then
+          rm -f -- "${_r_clean}/"curl_hdr.* 2>/dev/null || true
+        fi
+        ;;
+    esac
+  fi
+
   if [ "${DEBUG_PRESERVE:-0}" -eq 1 ]; then
     [ "${DEBUG:-0}" -eq 1 ] && log_info "TMP" "DEBUG_PRESERVE set; preserving RUN_TMPDIR=$RUN_TMPDIR"
     return "$rc_in"
   fi
 
   if [ -n "${RUN_TMPDIR:-}" ]; then
-    local _r_clean="" _t_clean=""
-    if [ ! -L "${RUN_TMPDIR%/}" ] && [ ! -L "${BASH4LLM_TMPDIR%/}" ] && type _resolve_path_no_dotdot >/dev/null 2>&1; then
-      _r_clean="$(_resolve_path_no_dotdot "$RUN_TMPDIR" || true)"
-      _t_clean="$(_resolve_path_no_dotdot "$BASH4LLM_TMPDIR" || true)"
-    fi
     case "${_r_clean}" in
       "${_t_clean}/"*)
         if [ -n "$_t_clean" ] && [ -n "$_r_clean" ]; then
@@ -3746,6 +3773,7 @@ EOF
     if [ "$security_failed" -eq 0 ] && [ -f "$config_file" ] && [ -s "$config_file" ]; then
       printf '\n%bLinting Configuration Keys...%b\n' "${C_BOLD}" "${C_RST}"
       while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%$'\015'}"
         # Skip empty lines and comments
         case "$line" in ''|\#*) continue ;; esac
         
@@ -5170,7 +5198,7 @@ _thread_meta_upsert_locked() {
   if [ -f "$tfile" ]; then
     msg_count="$(wc -l < "$tfile" 2>/dev/null | tr -d ' ')"; msg_count="${msg_count:-0}"
     last_line="$(tail -n 1 "$tfile" 2>/dev/null || true)"
-    if printf '%s' "$last_line" | _run_clean_env jq -e . >/dev/null 2>&1; then
+    if printf '%s' "$last_line" | _run_clean_env jq -e 'type == "object"' >/dev/null 2>&1; then
       last_ts="$(printf '%s' "$last_line" | _run_clean_env jq -r '.ts // empty' 2>/dev/null || true)"
     fi
   fi
@@ -5257,17 +5285,40 @@ thread_delete_core() {
   local idx_file="${BASH4LLM_CONFIG_DIR%/}/ui_state/threads/index.json"
   local tmp_idx="" del_rc=0
 
-  local _td_idx_dir=""
+  local _td_idx_dir="" _td_prev_tid="${THREAD_ID:-}" _td_locked=0
+  if [ "${DRY_RUN:-0}" -ne 1 ] && [ "${BASH4LLM_SKIP_NETWORK:-0}" -ne 1 ]; then
+    if [ -e "$thread_file" ] || [ -e "${thread_file}.concurrency.lock" ] || [ -d "${thread_file}.concurrency.lockdir" ]; then
+      THREAD_ID="$tid"
+      if ! acquire_thread_lock; then
+        THREAD_ID="$_td_prev_tid"
+        log_error "THREAD" "cannot delete active thread '$tid' (locked by another instance)"
+        return "${BASH4LLM_ERR_TMP:-15}"
+      fi
+      _td_locked=1
+    fi
+  fi
   _td_idx_dir="$(dirname -- "$idx_file")"
   if [ -d "$_td_idx_dir" ] && [ ! -L "$_td_idx_dir" ]; then
     tmp_idx="$( ( umask 077; mktemp "${_td_idx_dir%/}/.idx-del.XXXXXX" ) 2>/dev/null || true)"
   else
     tmp_idx="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" idx_del 2>/dev/null || true)"
   fi
-  [ -n "$tmp_idx" ] || return "$BASH4LLM_ERR_TMP"
+  if [ -z "$tmp_idx" ]; then
+    if [ "$_td_locked" -eq 1 ]; then
+      THREAD_ID="$tid"
+      release_thread_lock 2>/dev/null || true
+      THREAD_ID="$_td_prev_tid"
+    fi
+    return "$BASH4LLM_ERR_TMP"
+  fi
 
   lock_exec "$HISTORY_LOCK" 10 -- _thread_delete_locked "$tid" "$thread_file" "$meta_file" "$idx_file" "$tmp_idx" || del_rc=$?
   rm -f -- "$tmp_idx" 2>/dev/null || true
+  if [ "$_td_locked" -eq 1 ]; then
+    THREAD_ID="$tid"
+    release_thread_lock 2>/dev/null || true
+    THREAD_ID="$_td_prev_tid"
+  fi
   if [ "$del_rc" -ne 0 ]; then
     return "$del_rc"
   fi
@@ -5751,12 +5802,17 @@ thread_append() {
     created_marker=1
   fi
 
+  local _ta_meta="{}"
+  if [ -n "$meta_json" ]; then
+    _ta_meta="$(printf '%s' "$meta_json" | _run_clean_env jq -c 'if type == "object" then . else {} end' 2>/dev/null || printf '%s' '{}')"
+    [ -n "$_ta_meta" ] || _ta_meta="{}"
+  fi
   line="$(_run_clean_env jq -c -n \
     --arg ts "$invocation_ts" \
     --arg role "$role_norm" \
     --arg content "$content" \
     --arg mid "$message_id" \
-    --argjson meta "$(printf '%s' "$meta_json" | _run_clean_env jq -c '.' 2>/dev/null || printf '%s' '{}')" \
+    --argjson meta "$_ta_meta" \
     '{ts:$ts, role:$role, content:$content, meta:($meta + {id:$mid})}')"
 
   timeout="${BASH4LLM_LOCK_TIMEOUT_HISTORY:-10}"
@@ -7188,8 +7244,6 @@ refresh_models_groq() {
   lock_exec "$lockfile" 10 -- _locked_refresh_models_from_b64 "${MODELS_FILE}.b64" "$MODELS_FILE" \
     || { log_error "MODELREFRESH" "failed to write models file under lock"; rm -f "$tmpout" 2>/dev/null || true; rm -rf "$tmpd"; return "$BASH4LLM_ERR_TMP"; }
 
-  chmod 600 "$MODELS_FILE" 2>/dev/null || true
-
   log_info_user "MODELREFRESH" "Models refreshed and saved to: $MODELS_FILE (max ${MAX_MODELS})"
 
   # Safe cleanup of the staged tmpout file to eliminate resource leak
@@ -7207,7 +7261,10 @@ validate_model_groq() {
 validate_key_groq() {
   local key="${1:-}"
   local url="${BASH4LLM_PROVIDER_URL:-https://api.groq.com/openai/v1/chat/completions}"
-  local base_url="${url%/chat/completions}"
+  local clean_url="${url%%[?#]*}"
+  clean_url="${clean_url%/}"
+  local base_url="${clean_url%/chat/completions}"
+  base_url="${base_url%/}"
   local api_url="${base_url%/v1}/v1/models"
   local http_code="" curl_rc=0
   local tmpout="" errf=""
@@ -8709,13 +8766,10 @@ is_supported_model() {
   [ -n "$m" ] || return 1
   l="$(printf '%s' "$m" | tr '[:upper:]' '[:lower:]')"
 
-  case "$l" in
-    *image*|*img*|*vision*|*vqa*|*vit*|*clip*|*render* ) return 1 ;;
-    *audio*|*speech*|*tts*|*wav2vec*|*whisper* ) return 1 ;;
-    *embed*|*vector* ) return 1 ;;
-    *multimodal* ) return 1 ;;
-    *) return 0 ;;
-  esac
+  if [[ "$l" =~ (^|[-_/:.])(image|images|img|vision|vqa|vit|clip|render|audio|speech|tts|wav2vec|whisper|embed|embedding|embeddings|vector|multimodal)($|[-_/:.0-9]) ]]; then
+    return 1
+  fi
+  return 0
 }
 
 list_models_cli() {
@@ -8767,6 +8821,7 @@ validate_model_core() {
     else
       file_match=0
       while IFS= read -r m || [ -n "$m" ]; do
+        m="${m%$'\015'}"
         [ -z "$m" ] && continue
         if [ "$(_normalize_model_name "$m")" = "$norm_model" ]; then
           file_match=1
@@ -8796,6 +8851,7 @@ load_local_config() {
   fi
   [ -f "$cfg" ] || return 0
   while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\015'}"
     case "$line" in ''|\#*) continue ;; esac
     [[ "$line" == *=* ]] || continue
     key="${line%%=*}"
@@ -8838,6 +8894,7 @@ load_whitelist() {
   fi
   if [ -f "$MODELS_FILE" ] && [ -s "$MODELS_FILE" ]; then
     while IFS= read -r m || [ -n "$m" ]; do
+      m="${m%$'\015'}"
       [ -z "$m" ] && continue
       norm="$(_normalize_model_name "$m")"
       if [ -n "$norm" ]; then
@@ -9378,6 +9435,7 @@ _check_stream_output_conflict() {
     _check_config_file_safe "$_cfg" || exit "${BASH4LLM_ERR_SEC:-17}"
     if [ -f "$_cfg" ] && [ -r "$_cfg" ]; then
       while IFS= read -r _line || [ -n "$_line" ]; do
+        _line="${_line%$'\015'}"
         case "$_line" in ''|\#*) continue ;; esac
         [[ "$_line" == *=* ]] || continue
         _k="${_line%%=*}"
@@ -9638,6 +9696,7 @@ if [ "${LIST_MODELS_RAW:-0}" -eq 1 ]; then
   fi
   if [ -f "${MODELS_FILE:-}" ] && [ -s "${MODELS_FILE:-}" ]; then
     while IFS= read -r m || [ -n "$m" ]; do
+      m="${m%$'\015'}"
       [ -z "$m" ] && continue
       norm="$(_normalize_model_name "$m")"
       if [ -n "$norm" ]; then
@@ -9715,7 +9774,6 @@ if [ -n "$SET_DEFAULT_MODEL" ]; then
     log_error "MODEL" "cannot persist default model to $target_model_file"
     exit "$BASH4LLM_ERR_TMP"
   fi
-  chmod 600 "$target_model_file" 2>/dev/null || true
   log_info_user "MODEL" "default model for $target_provider set to: $SET_DEFAULT_MODEL"
   exit 0
 fi
@@ -11051,7 +11109,9 @@ if [ "$STREAM_MODE" -eq 1 ]; then
     log_error "STREAM" "streaming request failed with code $rc" "$rc"
     exit "$rc"
   fi
-  printf '\n'
+  if [ "${OUTPUT_MODE:-text}" != "raw" ] && [ "${QUIET:-0}" -ne 1 ]; then
+    printf '\n'
+  fi
   exit 0
 fi
 
