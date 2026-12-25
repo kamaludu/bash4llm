@@ -654,17 +654,18 @@ canonical_model_file() {
   printf '%s\n' "$(canonical_config_dir)/model.${prov}"
 }
 
-# Minimal provider-url helpers (embedded groq fallback)
-# Returns canonical provider-url file path: <config_dir>/provider-url
+# Returns canonical per-provider URL file path: <config_dir>/provider-url.<prov>
 canonical_provider_url_file() {
-  local cfgdir=""
-  # Prefer canonical_config_dir() if present
+  local prov="${1:-${PROVIDER:-groq}}" cfgdir=""
+  prov="${prov#*:}"
+  prov="${prov//[^a-zA-Z0-9_-]/}"
+  [ -n "$prov" ] || prov="groq"
   if type canonical_config_dir >/dev/null 2>&1; then
     cfgdir="$(canonical_config_dir)"
   else
     cfgdir="${BASH4LLM_CONFIG_DIR:-${BASH4LLM_DIR%/}/config}"
   fi
-  printf '%s' "${cfgdir%/}/provider-url"
+  printf '%s' "${cfgdir%/}/provider-url.${prov}"
 }
 
 # Pure POSIX/Bash 4.0+ Native Trim
@@ -1295,28 +1296,6 @@ _get_perm_string() {
   if [[ ! "$out" =~ ^[-dlbcpsw][r-][w-][xsS-][r-][w-][xsS-][r-][w-][xtT-]$ ]]; then
     return 1
   fi
-  printf '%s' "$out"
-  return 0
-}
-
-# Returns owner username via lstat.
-# Error contract: empty stdout, rc=1.
-_get_owner() {
-  local path="${1:-}" out="" rc=0
-  [ -n "$path" ] && [ -n "${BASH4LLM_STAT_BIN:-}" ] && [ -n "${BASH4LLM_STAT_DIALECT:-}" ] || return 1
-  if [ "$BASH4LLM_STAT_DIALECT" = "gnu" ]; then
-    out="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -c '%U' -- "$path" 2>/dev/null)" || rc=$?
-  elif [ "$BASH4LLM_STAT_DIALECT" = "bsd" ]; then
-    out="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -f '%Su' -- "$path" 2>/dev/null)" || rc=$?
-  else
-    return 1
-  fi
-  if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
-    return 1
-  fi
-  case "$out" in
-    *$'\n'*|*$'\r'*) return 1 ;;
-  esac
   printf '%s' "$out"
   return 0
 }
@@ -2938,7 +2917,7 @@ write_provider_url_if_missing() {
   local prov="${1:-}" url="${2:-}" file="" dir="" tmp=""
   [ -z "$prov" ] && return 1
   [ -z "$url" ] && return 1
-  file="$(canonical_provider_url_file)"
+  file="$(canonical_provider_url_file "$prov")"
   dir="$(dirname "$file")"
   safe_mkdir "$dir" 700 || return $?
   if [ -L "$dir" ] || [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; } || ! _verify_path_no_symlinks "$file" 1; then
@@ -3047,7 +3026,7 @@ resolve_provider_url() {
     fi
     return 0
   fi
-  prov_file="$(canonical_provider_url_file)"
+  prov_file="$(canonical_provider_url_file "$prov")"
   if [ -L "$prov_file" ] || [ -e "$prov_file" ]; then
     if [ -L "$prov_file" ] || [ ! -f "$prov_file" ] || [ ! -r "$prov_file" ] || ! validate_path_security "$prov_file"; then
       log_error "SEC" "Unsafe or insecure provider-url file: $prov_file"
@@ -3254,7 +3233,7 @@ stage_b64() {
     return 1
   fi
 
-  tmp_b64="$( ( umask 077; mktemp "${workdir%/}/.groq-b64.XXXXXX" ) 2>/dev/null || true)"
+  tmp_b64="$( ( umask 077; mktemp "${workdir%/}/.b4l-b64.XXXXXX" ) 2>/dev/null || true)"
   if [ -z "$tmp_b64" ]; then
     [ "$tmp_local_is_temp" -eq 1 ] && rm -f -- "$tmp_local" 2>/dev/null || true
     log_error "STAGE" "failed to allocate tmp_b64"
@@ -3541,7 +3520,7 @@ lock_exec() {
 }
 
 _mktemp_in_dir() {
-  local base="${1:-}" prefix="${2:-groq}" tmp=""
+  local base="${1:-}" prefix="${2:-b4l}" tmp=""
   if [ -z "$base" ]; then
     log_error "TMP" "_mktemp_in_dir: base dir required"
     return "$BASH4LLM_ERR_TMP"
@@ -3615,7 +3594,7 @@ atomic_write() {
   safe_mkdir "$destdir" 700 || return $?
   lockfile="${destdir}/.bash4llm.lock"
 
-  tmp="$( ( umask 077; mktemp "${destdir}/.groq-atomic.XXXXXX" 2>/dev/null || mktemp "${BASH4LLM_TMPDIR:-$destdir}/.groq-atomic.XXXXXX" 2>/dev/null ) || true)"
+  tmp="$( ( umask 077; mktemp "${destdir}/.b4l-atomic.XXXXXX" 2>/dev/null || mktemp "${BASH4LLM_TMPDIR:-$destdir}/.b4l-atomic.XXXXXX" 2>/dev/null ) || true)"
   if [ -z "$tmp" ]; then
     log_error "ATOMICFAIL" "failed to create secure temporary file"
     return "$BASH4LLM_ERR_TMP"
@@ -3843,7 +3822,7 @@ b64_atomic_write() {
   }
 
   local tmp=""
-  tmp="$(_tmpf file "$BASH4LLM_TMPDIR" .groq-b64 2>/dev/null)" || {
+  tmp="$(_tmpf file "$BASH4LLM_TMPDIR" .b4l-b64 2>/dev/null)" || {
     log_error "B64FAIL" "failed to allocate tmp for b64_atomic_write"
     return "$BASH4LLM_ERR_TMP"
   }
@@ -4173,6 +4152,10 @@ _resolve_provider_module_path() {
 
     case "$domain" in
       builtin)
+        if [ "$name" != "groq" ]; then
+          log_error "PROVIDER" "Unknown builtin provider '$name' (only 'groq' is embedded)"
+          return 1
+        fi
         printf '%s|builtin|%s' "embedded" "$name"
         return 0
         ;;
@@ -4443,14 +4426,7 @@ EOF
 }
 
 _detect_base64_opts() {
-  B64_WRAP_OPT=""
   B64_DECODE_OPT="-d"
-
-  if printf '' | _run_clean_env base64 -w0 >/dev/null 2>&1; then
-    B64_WRAP_OPT="-w0"
-  else
-    B64_WRAP_OPT=""
-  fi
 
   if _run_clean_env grep -q 'test' < <(printf 'dGVzdA==' | _run_clean_env base64 -d 2>/dev/null); then
     B64_DECODE_OPT="-d"
@@ -4460,7 +4436,7 @@ _detect_base64_opts() {
     B64_DECODE_OPT="-d"
   fi
 
-  export B64_WRAP_OPT B64_DECODE_OPT
+  export B64_DECODE_OPT
 }
 _detect_base64_opts
 
@@ -4480,21 +4456,6 @@ _file_mtime() {
     return 1
   fi
   printf '%s' "$out"
-  return 0
-}
-
-jq_safe() {
-  local filter="${1:-}" file="${2:-}" rc=""
-  if [ -z "$file" ] || [ ! -s "$file" ]; then
-    return 1
-  fi
-  if ! jq -e "$filter" "$file" >/dev/null 2>&1; then
-    rc=$?
-    if [ -n "${ERRF:-}" ]; then
-      jq "$filter" "$file" 2>>"$ERRF" >/dev/null 2>&1 || true
-    fi
-    return "$rc"
-  fi
   return 0
 }
 #--7<---[ /SECTION: PRECORE_BOOT_CLI_HELPERS ]--->7--
@@ -4547,7 +4508,7 @@ rotate_history() {
     if [ "$f_mtime" -gt 0 ] && [ "$f_mtime" -lt "$cutoff" ]; then
       lock_exec "$HISTORY_LOCK" "$timeout" -- rm -f -- "$f" || true
     fi
-  done < <(find "$dir" -maxdepth 1 -type f -name '*-groq-output-*.txt' -print0 2>/dev/null)
+  done < <(find "$dir" -maxdepth 1 -type f -name '*-b4l-output-*.txt' -print0 2>/dev/null)
 
   # 2. Memory-based array mapping of current history output files with their sizes and mtimes
   local total=0
@@ -4559,7 +4520,7 @@ rotate_history() {
     total=$(( total + oldest_size ))
     entries+=( "$oldest_size|$oldest_path" )
   done < <(
-    find "$dir" -maxdepth 1 -type f -name '*-groq-output-*.txt' -print0 2>/dev/null | while IFS= read -r -d '' f; do
+    find "$dir" -maxdepth 1 -type f -name '*-b4l-output-*.txt' -print0 2>/dev/null | while IFS= read -r -d '' f; do
       _rf_mt="$(_file_mtime "$f" 2>/dev/null)" || continue
       _rf_sz="$(file_size "$f" 2>/dev/null)" || continue
       printf '%s|%s|%s\n' "$_rf_mt" "$_rf_sz" "$f"
@@ -4608,15 +4569,15 @@ save_to_history() {
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
   _sh_ts="$(date +%Y%m%d-%H%M%S)"
-  filename="${_sh_ts}-groq-output-$$-${RANDOM}.txt"
+  filename="${_sh_ts}-b4l-output-$$-${RANDOM}.txt"
   dest="${BASH4LLM_HISTORY_DIR%/}/$filename"
   while [ -e "$dest" ] || [ -L "$dest" ]; do
     _sh_seq=$((_sh_seq + 1))
-    filename="${_sh_ts}-groq-output-$$-${RANDOM}-${_sh_seq}.txt"
+    filename="${_sh_ts}-b4l-output-$$-${RANDOM}-${_sh_seq}.txt"
     dest="${BASH4LLM_HISTORY_DIR%/}/$filename"
   done
 
-  tmpf="$( ( umask 077; mktemp "${BASH4LLM_HISTORY_DIR%/}/.groq-out.XXXXXX" ) 2>/dev/null || true)"
+  tmpf="$( ( umask 077; mktemp "${BASH4LLM_HISTORY_DIR%/}/.b4l-out.XXXXXX" ) 2>/dev/null || true)"
   if [ -z "$tmpf" ]; then
     log_error "HISTORYFAIL" "save_to_history: cannot allocate tmp file in $BASH4LLM_HISTORY_DIR"
     return "$BASH4LLM_ERR_TMP"
@@ -4682,95 +4643,7 @@ save_to_history() {
 }
 #--1<---[ /SECTION: PRECORE_RUN_HISTORY ]--->1--
 #--2<---[ SECTION: PRECORE_RUN_MANIFEST ]--->2--
-manifest_create() {
-  local manifest="${1:-}"
-  local timeout="${2:-$BASH4LLM_LOCK_TIMEOUT_MODELS}"
-  [ -n "$manifest" ] || { log_error "MANIFESTFAIL" "manifest_create: manifest path required"; return 1; }
-  if [ -L "$manifest" ] || [ -L "${manifest}.b64" ]; then
-    log_error "SEC" "Symbolic link detected on manifest path: $manifest"
-    return "${BASH4LLM_ERR_SEC:-17}"
-  fi
-  if [ -d "$manifest" ] || [ -d "${manifest}.b64" ]; then
-    log_error "MANIFESTFAIL" "manifest_create: target is a directory: $manifest"
-    return 1
-  fi
-  safe_mkdir "$(dirname "$manifest")" 700
-  lock_exec "${manifest}.lock" "$timeout" -- _locked_manifest_create "$manifest"
-  return $?
-}
-
-manifest_add_part() {
-  local manifest="${1:-}" name="${2:-}" file_path="${3:-}" mime="${4:-}" timeout="${5:-$BASH4LLM_LOCK_TIMEOUT_MODELS}"
-  local destdir="" lockfile="" part_b64="" tmpstamp="" tmp_part=""
-  [ -n "$manifest" ] && [ -n "$file_path" ] || { log_error "MANIFESTFAIL" "manifest_add_part: manifest and file_path required"; return 1; }
-  if [ -L "$file_path" ] || [ -L "$manifest" ] || [ -L "${manifest}.b64" ]; then
-    log_error "SEC" "Symbolic link detected in manifest_add_part"
-    return "${BASH4LLM_ERR_SEC:-17}"
-  fi
-  [ -f "$file_path" ] && [ -r "$file_path" ] || { log_error "MANIFESTFAIL" "manifest_add_part: file missing or unreadable: $file_path"; return 1; }
-  if [ -d "$manifest" ] || [ -d "${manifest}.b64" ]; then
-    log_error "MANIFESTFAIL" "manifest_add_part: target is a directory: $manifest"
-    return 1
-  fi
-  safe_mkdir "$(dirname "$manifest")" 700
-
-  lockfile="${manifest}.lock"
-
-  destdir="$(dirname "$manifest")"
-  tmpstamp="$(date +%s)-$$"
-  part_b64="$destdir/parts-$(basename "$file_path").${tmpstamp}.b64"
-  if [ -L "$part_b64" ] || [ -d "$part_b64" ]; then
-    log_error "SEC" "Unsafe part destination path: $part_b64"
-    return "${BASH4LLM_ERR_SEC:-17}"
-  fi
-  tmp_part="$(_tmpf file "$BASH4LLM_TMPDIR" part 2>/dev/null)" || {
-    log_error "TMP" "manifest_add_part: _tmpf failed for BASH4LLM_TMPDIR"
-    return 1
-  }
-
-  if ! b64encode < "$file_path" > "$tmp_part" || { [ -s "$file_path" ] && [ ! -s "$tmp_part" ]; }; then
-    rm -f -- "$tmp_part" 2>/dev/null || true
-    log_error "B64FAIL" "manifest_add_part: b64 encode failed"
-    return 1
-  fi
-
-  chmod 600 "$tmp_part" 2>/dev/null || { rm -f -- "$tmp_part" 2>/dev/null || true; log_error "MANIFESTFAIL" "cannot secure staged part $tmp_part"; return 1; }
-  if [ -L "$part_b64" ] || { [ -e "$part_b64" ] && [ ! -f "$part_b64" ]; }; then
-    rm -f -- "$tmp_part" 2>/dev/null || true
-    log_error "SEC" "Unsafe part destination path: $part_b64"
-    return "${BASH4LLM_ERR_SEC:-17}"
-  fi
-  mv -f -- "$tmp_part" "$part_b64" 2>/dev/null || { rm -f -- "$tmp_part" 2>/dev/null || true; log_error "MANIFESTFAIL" "cannot move staged part to $part_b64"; return 1; }
-
-  if ! lock_exec "$lockfile" "$timeout" -- _locked_manifest_add_part "$manifest" "$part_b64" "$name" "$mime"; then
-    rm -f -- "$part_b64" 2>/dev/null || true
-    log_error "MANIFESTFAIL" "manifest_add_part: update failed"
-    return 1
-  fi
-
-  if [ "${DEBUG:-0}" -eq 1 ]; then
-    log_info "MANIFEST_ADD" "added part $name -> $part_b64"
-  fi
-  return 0
-}
-
-manifest_read() {
-  local manifest="${1:-}"
-  [ -n "$manifest" ] || return 1
-  if [ -L "$manifest" ] || [ -L "${manifest}.b64" ]; then
-    log_error "SEC" "Symbolic link detected on manifest path: $manifest"
-    return "${BASH4LLM_ERR_SEC:-17}"
-  fi
-  if [ -f "$manifest" ]; then
-    cat -- "$manifest"
-    return 0
-  fi
-  if [ -f "${manifest}.b64" ]; then
-    b64decode < "${manifest}.b64"
-    return $?
-  fi
-  return 1
-}
+# (Removed unused manifest_create/manifest_add_part/manifest_read helpers in C2a)
 #--2<---[ /SECTION: PRECORE_RUN_MANIFEST ]--->2--
 
 #--3<---[ SECTION: PRECORE_RUN_UTIL_HELPERS ]--->3--
@@ -4867,7 +4740,10 @@ execute_isolated_hook() {
     log_error "SEC" "Non-regular file detected on hook path: $hook_file. Aborting execution."
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
-  [ -f "$hook_file" ] || return 0
+  if [ ! -f "$hook_file" ]; then
+    log_error "SEC" "Requested hook module not found: $hook_file"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
 
   # 1. Validation of route safety and permits
   if ! validate_path_security "$hook_file"; then
@@ -5027,118 +4903,6 @@ _get_file_signature() {
 
 getfile_signature() { _get_file_signature "$1"; }
 
-_is_world_writable() {
-  local d="${1:-}" perms others_write
-  [ -d "$d" ] || return "$BASH4LLM_ERR_TMP"
-  if ! perms="$(_get_perm_string "$d" 2>/dev/null)"; then
-    return "$BASH4LLM_ERR_TMP"
-  fi
-  [ -z "$perms" ] && return "$BASH4LLM_ERR_TMP"
-  others_write="$(printf '%s' "$perms" | awk '{print substr($0,9,1)}')"
-  [ "$others_write" = "w" ]
-}
-
-# ATOMIC LOCKED COMPONENT HELPERS
-_locked_history_save() {
-  local src="${1:-}"
-  local dst="${2:-}"
-  [ -n "$src" ] && [ -n "$dst" ] || return 1
-  mv -f -- "$src" "$dst"
-  chmod 600 "$dst" 2>/dev/null || true
-}
-
-_locked_manifest_create() {
-  local manifest="${1:-}" dir="" tmp_json="" tmp_b64=""
-  [ -n "$manifest" ] || return 1
-  if [ -L "$manifest" ] || [ -d "$manifest" ] || [ -L "${manifest}.b64" ] || [ -d "${manifest}.b64" ]; then
-    return 1
-  fi
-  dir="$(dirname -- "$manifest")"
-  safe_mkdir "$dir" 700 || return 1
-  (
-    umask 077
-    tmp_json="$(mktemp "${dir%/}/.manifest.tmp.XXXXXX" 2>/dev/null || true)"
-    tmp_b64="$(mktemp "${dir%/}/.manifest.b64.XXXXXX" 2>/dev/null || true)"
-    [ -n "$tmp_json" ] && [ -n "$tmp_b64" ] || { rm -f -- "${tmp_json:-}" "${tmp_b64:-}" 2>/dev/null || true; exit 1; }
-    trap 'rm -f -- "${tmp_json:-}" "${tmp_b64:-}" 2>/dev/null || true' EXIT
-
-    printf '%s' '{"parts":[]}' > "$tmp_json" || exit 1
-    if ! b64encode < "$tmp_json" > "$tmp_b64" || [ ! -s "$tmp_b64" ]; then
-      exit 1
-    fi
-    chmod 600 "$tmp_json" "$tmp_b64" 2>/dev/null || exit 1
-    if ! mv -f -- "$tmp_b64" "${manifest}.b64" 2>/dev/null; then
-      exit 1
-    fi
-    tmp_b64=""
-    if ! mv -f -- "$tmp_json" "$manifest" 2>/dev/null; then
-      exit 1
-    fi
-    tmp_json=""
-    exit 0
-  )
-}
-
-_locked_manifest_add_part() {
-  local manifest="${1:-}" part_b64="${2:-}" name="${3:-}" mime="${4:-}" dir="" tmp_cur="" tmp_new="" tmp_b64=""
-  [ -n "$manifest" ] && [ -n "$part_b64" ] || return 1
-  if [ -L "$manifest" ] || [ -d "$manifest" ] || [ -L "${manifest}.b64" ] || [ -d "${manifest}.b64" ]; then
-    return 1
-  fi
-  if [ -L "$part_b64" ] || [ ! -f "$part_b64" ]; then
-    return 1
-  fi
-  dir="$(dirname -- "$manifest")"
-  safe_mkdir "$dir" 700 || return 1
-  (
-    umask 077
-    tmp_cur="$(mktemp "${dir%/}/.manifest.cur.XXXXXX" 2>/dev/null || true)"
-    tmp_new="$(mktemp "${dir%/}/.manifest.new.XXXXXX" 2>/dev/null || true)"
-    tmp_b64="$(mktemp "${dir%/}/.manifest.b64.XXXXXX" 2>/dev/null || true)"
-    [ -n "$tmp_cur" ] && [ -n "$tmp_new" ] && [ -n "$tmp_b64" ] || { rm -f -- "${tmp_cur:-}" "${tmp_new:-}" "${tmp_b64:-}" 2>/dev/null || true; exit 1; }
-    trap 'rm -f -- "${tmp_cur:-}" "${tmp_new:-}" "${tmp_b64:-}" 2>/dev/null || true' EXIT
-
-    if [ -e "${manifest}.b64" ]; then
-      [ -f "${manifest}.b64" ] && [ -r "${manifest}.b64" ] || exit 1
-      if ! b64decode < "${manifest}.b64" > "$tmp_cur" 2>/dev/null; then
-        exit 1
-      fi
-      if [ ! -s "$tmp_cur" ] || ! _run_clean_env jq -e 'type == "object" and (.parts | type == "array")' "$tmp_cur" >/dev/null 2>&1; then
-        exit 1
-      fi
-    elif [ -e "$manifest" ]; then
-      [ -f "$manifest" ] && [ -r "$manifest" ] || exit 1
-      cat -- "$manifest" > "$tmp_cur" 2>/dev/null || exit 1
-      if [ ! -s "$tmp_cur" ] || ! _run_clean_env jq -e 'type == "object" and (.parts | type == "array")' "$tmp_cur" >/dev/null 2>&1; then
-        exit 1
-      fi
-    else
-      printf '%s' '{"parts":[]}' > "$tmp_cur" || exit 1
-    fi
-
-    if ! _run_clean_env jq -c --arg name "$name" --arg path "$part_b64" --arg enc "b64" --arg type "$mime" \
-         '.parts += [{name:$name, path:$path, encoding:$enc, type:$type}]' "$tmp_cur" > "$tmp_new" 2>/dev/null; then
-      exit 1
-    fi
-    if [ ! -s "$tmp_new" ] || ! _run_clean_env jq -e 'type == "object" and (.parts | type == "array")' "$tmp_new" >/dev/null 2>&1; then
-      exit 1
-    fi
-    if ! b64encode < "$tmp_new" > "$tmp_b64" || [ ! -s "$tmp_b64" ]; then
-      exit 1
-    fi
-    chmod 600 "$tmp_new" "$tmp_b64" 2>/dev/null || exit 1
-    if ! mv -f -- "$tmp_b64" "${manifest}.b64" 2>/dev/null; then
-      exit 1
-    fi
-    tmp_b64=""
-    if ! mv -f -- "$tmp_new" "$manifest" 2>/dev/null; then
-      exit 1
-    fi
-    tmp_new=""
-    exit 0
-  )
-}
-
 # ------------------------------------
 # Function: check_local_rate_limit
 # Purpose: Sliding window rate limiting engine
@@ -5209,25 +4973,8 @@ check_local_rate_limit() {
 }
 fi
 
-make_tmpdir() {
-  local tmpd="" lockfile="" rc=""
-  lockfile="$TMP_LOCK"
-
-  safe_mkdir "$BASH4LLM_TMPDIR" 700
-
-  tmpd="$(lock_exec "$lockfile" "$BASH4LLM_LOCK_TIMEOUT_TMP" -- _tmpf dir "$BASH4LLM_TMPDIR" groq)"
-  rc=$?
-  if [ "$rc" -eq 0 ] && [ -n "$tmpd" ]; then
-    printf '%s' "$tmpd"
-    return 0
-  else
-    log_error "TMP" "make_tmpdir: failed to safely create secure temporary directory"
-    return "$BASH4LLM_ERR_TMP"
-  fi
-}
-
 _tmpf() {
-  local mode="${1:-}" base="${2:-}" prefix="${3:-groq}" tmp=""
+  local mode="${1:-}" base="${2:-}" prefix="${3:-b4l}" tmp=""
 
   if [ -z "$mode" ]; then
     log_error "TMP" "_tmpf usage: _tmpf <file|dir> <base_dir> [prefix]"
@@ -5323,12 +5070,6 @@ thread_validate_id() {
 
 thread_now_ts() {
   date -u +%Y-%m-%dT%H:%M:%SZ
-}
-
-thread_messages_tmp_path() {
-  local tid="${1:-}"
-  ensure_run_tmpdir || return 1
-  printf '%s' "$RUN_TMPDIR/thread-${tid}-messages.json"
 }
 
 thread_sanitize_cmd() {
@@ -6252,7 +5993,6 @@ TURE="$TEMPERATURE"
 
 MAX_TOKENS="${MAX_TOKENS:-4096}"
 MODEL="${MODEL:-}"
-AUTO_POLICY="${AUTO_POLICY:-preferred}"
 DEBUG="${DEBUG:-0}"
 QUIET="${QUIET:-0}"
 DRY_RUN="${DRY_RUN:-0}"
@@ -6726,9 +6466,13 @@ call_api_groq() {
     log_info "CURL" "POST -> $provider_url"
   fi
 
+  _B4L_LAST_HTTP_CODE=0
   local -a extra_w_opts=(-w "%{http_code}")
   rc=0
   http_code="$(_exec_curl_secure "POST" "$provider_url" "$api_key" "$payload_dec" "$tmp_resp" "$tmp_err" 0 "${extra_w_opts[@]}")" || rc=$?
+  if [[ "$http_code" =~ ^[0-9]{3}$ ]]; then
+    _B4L_LAST_HTTP_CODE="$((10#$http_code))"
+  fi
 
   if [ "$payload_dec" != "$PAYLOAD" ]; then
     rm -f "$payload_dec" 2>/dev/null || true
@@ -7526,7 +7270,7 @@ validate_provider_interface() {
   local p="${1:-}"
   local missing=0
   local -a required=( "buildpayload_${p}" "call_api_${p}" )
-  local -a optional=( "call_api_streaming_${p}" "refresh_models_${p}" "validate_model_${p}" "auto_select_model_${p}" )
+  local -a optional=( "call_api_streaming_${p}" "refresh_models_${p}" "validate_model_${p}" "validate_key_${p}" "auto_select_model_${p}" "normalize_model_${p}" )
   local f=""
 
   for f in "${required[@]}"; do
@@ -7695,7 +7439,6 @@ _lock_security_guards() {
               _init_stat_subsystem \
               _get_mode_octal \
               _get_perm_string \
-              _get_owner \
               _get_owner_uid \
               _get_nlink \
               _b4l_validate_boot_probe_dir \
@@ -8323,50 +8066,12 @@ END {
 finalize_and_output() {
   local mode="${1:-}" text="${2:-}"
   
-  # Delegation and Hardening Sanitization Output
+  # Always run native stateful ECMA-48 / RFC 3629 / C1 / Bidi sanitizer (B-4).
+  # Redesigned output-sanitizer.sh will attach strictly as an opt-in post-filter, never replacing Core.
   if is_truthy "${SANITIZE_OUTPUT:-0}"; then
-    local san_extras_base="${BASH4LLM_EXTRAS_DIR:-}" sanitizer_script="" san_ran=0 san_out=""
-    san_extras_base="${san_extras_base%/}"
-    if [ -n "$san_extras_base" ]; then
-      sanitizer_script="${san_extras_base}/security/output-sanitizer.sh"
-      if [ -L "$sanitizer_script" ] || [ -e "$sanitizer_script" ]; then
-        if [ -L "$sanitizer_script" ] || [ ! -f "$sanitizer_script" ] || [ ! -r "$sanitizer_script" ] || [ ! -x "$sanitizer_script" ] || ! validate_path_security "$sanitizer_script"; then
-          log_error "SEC" "Refusing to execute unsafe, unreadable, or non-executable output sanitizer: $sanitizer_script"
-          return "${BASH4LLM_ERR_SEC:-17}"
-        fi
-        local staged_san=""
-        staged_san="$(_tmpf file "$BASH4LLM_TMPDIR" "staged.san" 2>/dev/null)" || return "${BASH4LLM_ERR_TMP:-15}"
-        if ! _safe_copy_regular_file "$sanitizer_script" "$staged_san" || [ -L "$staged_san" ] || [ ! -f "$staged_san" ]; then
-          rm -f -- "$staged_san" 2>/dev/null || true
-          log_error "SEC" "Failed to stage output sanitizer safely: $sanitizer_script"
-          return "${BASH4LLM_ERR_SEC:-17}"
-        fi
-        chmod 700 "$staged_san" 2>/dev/null || {
-          rm -f -- "$staged_san" 2>/dev/null || true
-          log_error "SEC" "Failed to set executable permissions on staged output sanitizer: $staged_san"
-          return "${BASH4LLM_ERR_SEC:-17}"
-        }
-        if ! verify_module_integrity "$staged_san" "vendor" "security/output-sanitizer.sh"; then
-          rm -f -- "$staged_san" 2>/dev/null || true
-          log_error "SEC" "Output sanitizer failed integrity or Ed25519 signature verification: $sanitizer_script"
-          return "${BASH4LLM_ERR_SEC:-17}"
-        fi
-        if ! san_out="$(printf '%s' "$text" | _run_clean_env bash "$staged_san" --no-ansi 2>/dev/null)"; then
-          rm -f -- "$staged_san" 2>/dev/null || true
-          log_error "SEC" "Verified output sanitizer execution failed: $sanitizer_script"
-          return "${BASH4LLM_ERR_SEC:-17}"
-        fi
-        rm -f -- "$staged_san" 2>/dev/null || true
-        text="$san_out"
-        san_ran=1
-      fi
-    fi
-    if [ "$san_ran" -eq 0 ]; then
-      # Native stateful ECMA-48 / RFC 3629 sanitizer (preserves HT, LF, CR)
-      if ! text="$(printf '%s' "$text" | _sanitize_ecma48_utf8)"; then
-        log_error "SEC" "Native output sanitization failed"
-        return "${BASH4LLM_ERR_SEC:-17}"
-      fi
+    if ! text="$(printf '%s' "$text" | _sanitize_ecma48_utf8)"; then
+      log_error "SEC" "Native output sanitization failed"
+      return "${BASH4LLM_ERR_SEC:-17}"
     fi
   fi
 
@@ -8457,10 +8162,10 @@ finalize_and_output() {
           [ -n "$dest_dir" ] || dest_dir="/"
           local _fo_ts="" _fo_seq=0
           _fo_ts="$(date +%Y%m%d-%H%M%S)"
-          dest_path="${dest_dir%/}/${_fo_ts}-groq-output-$$-${RANDOM}.txt"
+          dest_path="${dest_dir%/}/${_fo_ts}-b4l-output-$$-${RANDOM}.txt"
           while [ -e "$dest_path" ] || [ -L "$dest_path" ]; do
             _fo_seq=$((_fo_seq + 1))
-            dest_path="${dest_dir%/}/${_fo_ts}-groq-output-$$-${RANDOM}-${_fo_seq}.txt"
+            dest_path="${dest_dir%/}/${_fo_ts}-b4l-output-$$-${RANDOM}-${_fo_seq}.txt"
           done
         else
           dest_path="$OUT_PATH"
@@ -8538,15 +8243,6 @@ _validate_sml_file() {
   ' "$file"
 }
 
-validate_response_syntax() {
-  local text="${1:-}" tmpf="" rc=0
-  tmpf="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" val.str 2>/dev/null)" || return 1
-  printf '%s' "$text" > "$tmpf"
-  _validate_response_syntax_file "$tmpf" || rc=$?
-  rm -f "$tmpf" 2>/dev/null || true
-  return "$rc"
-}
-
 _b64lines_decode() {
   _run_clean_env jq --unbuffered -R -j 'select(length > 0) | @base64d'
 }
@@ -8566,15 +8262,23 @@ _validate_response_syntax_file() {
 }
 
 perform_request_once() {
+  local _hook_mod="${BASH4LLM_HOOK_MODULE:-}"
+  if [ -n "$_hook_mod" ] && [[ ! "$_hook_mod" =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    log_error "SEC" "Invalid BASH4LLM_HOOK_MODULE name: $_hook_mod"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+
   acquire_thread_lock || return $?
 
-  # Invoke the secure generic pre-execution hook (default module name: "hook")
-  execute_isolated_hook "pre" "hook" "$@"
-  local pre_status=$?
-  if [ "$pre_status" -ne 0 ]; then
-    log_warn "HOOK" "Execution stopped by pre-execution hook (code $pre_status)."
-    release_thread_lock
-    return "$pre_status"
+  # Explicit opt-in pre-execution hook only (B-2: no implicit hook loading)
+  if [ -n "$_hook_mod" ]; then
+    execute_isolated_hook "pre" "$_hook_mod" "$@"
+    local pre_status=$?
+    if [ "$pre_status" -ne 0 ]; then
+      log_warn "HOOK" "Execution stopped by pre-execution hook (code $pre_status)."
+      release_thread_lock
+      return "$pre_status"
+    fi
   fi
 
   # HARDENING CHECK: Enforce local rate limit policy before continuing
@@ -8605,6 +8309,7 @@ perform_request_once() {
       return "$BASH4LLM_ERR_CURL_FAILED"
     fi
 
+    _B4L_LAST_HTTP_CODE=0
     call_api_once
     rc=$?
 
@@ -8756,16 +8461,19 @@ perform_request_once() {
         fi
       fi
 
-      # Invoke the secure generic post-execution hook on transaction success
-      local post_status=0
-      execute_isolated_hook "post" "hook" "SUCCESS" "$rc" "${http_code_fallback:-200}" || post_status=$?
-      if [ "$post_status" -eq "${BASH4LLM_ERR_SEC:-17}" ] || [ "$post_status" -eq "${BASH4LLM_ERR_PARSE:-13}" ]; then
-        release_thread_lock
-        return "$post_status"
+      # Explicit opt-in post-execution hook on transaction success (B-2 / C-06)
+      local post_status=0 _hook_http="${_B4L_LAST_HTTP_CODE:-0}"
+      [ "$_hook_http" -eq 0 ] && _hook_http="${http_code_fallback:-200}"
+      if [ -n "$_hook_mod" ]; then
+        execute_isolated_hook "post" "$_hook_mod" "SUCCESS" "$rc" "$_hook_http" || post_status=$?
+        if [ "$post_status" -eq "${BASH4LLM_ERR_SEC:-17}" ] || [ "$post_status" -eq "${BASH4LLM_ERR_PARSE:-13}" ]; then
+          release_thread_lock
+          return "$post_status"
+        fi
       fi
 
-      # Override payload if transformed payload base64 string was emitted by post hook
-      if [ "$post_status" -eq 0 ] && [ -n "${TRANSFORMED_PAYLOAD:-}" ]; then
+      # Override payload only if an opt-in post hook ran and emitted TRANSFORMED_PAYLOAD
+      if [ -n "$_hook_mod" ] && [ "$post_status" -eq 0 ] && [ -n "${TRANSFORMED_PAYLOAD:-}" ]; then
         local decoded_transformed="" _tp_rc=0
         if ! _is_valid_b64_rfc4648 "$TRANSFORMED_PAYLOAD"; then
           log_error "B64DECODE" "Invalid RFC 4648 TRANSFORMED_PAYLOAD"
@@ -8806,14 +8514,16 @@ perform_request_once() {
           fi
         fi
         
-        # Invoke the secure generic post-execution hook on non-retryable API failure
+        # Explicit opt-in post-execution hook on non-retryable API failure (B-2 / C-06)
         local post_status=0
-        execute_isolated_hook "post" "hook" "ERROR" "$rc" "${http_code_fallback:-0}" || post_status=$?
-        if [ "$post_status" -eq "${BASH4LLM_ERR_SEC:-17}" ] || [ "$post_status" -eq "${BASH4LLM_ERR_PARSE:-13}" ]; then
-          release_thread_lock
-          return "$post_status"
+        if [ -n "$_hook_mod" ]; then
+          execute_isolated_hook "post" "$_hook_mod" "ERROR" "$rc" "${_B4L_LAST_HTTP_CODE:-0}" || post_status=$?
+          if [ "$post_status" -eq "${BASH4LLM_ERR_SEC:-17}" ] || [ "$post_status" -eq "${BASH4LLM_ERR_PARSE:-13}" ]; then
+            release_thread_lock
+            return "$post_status"
+          fi
         fi
-        if [ "$post_status" -eq 0 ] && [ -n "${FALLBACK_PAYLOAD:-}" ]; then
+        if [ -n "$_hook_mod" ] && [ "$post_status" -eq 0 ] && [ -n "${FALLBACK_PAYLOAD:-}" ]; then
           local decoded_fallback="" _fb_rc=0 fin_rc=0
           if ! _is_valid_b64_rfc4648 "$FALLBACK_PAYLOAD"; then
             log_error "B64DECODE" "Invalid RFC 4648 FALLBACK_PAYLOAD"
@@ -8853,14 +8563,16 @@ perform_request_once() {
     fi
   done
 
-  # Invoke the secure generic post-execution hook if all transaction attempts failed
+  # Explicit opt-in post-execution hook if all transaction attempts failed (B-2 / C-06)
   local post_status=0
-  execute_isolated_hook "post" "hook" "ERROR" "$rc" "${http_code_fallback:-0}" || post_status=$?
-  if [ "$post_status" -eq "${BASH4LLM_ERR_SEC:-17}" ] || [ "$post_status" -eq "${BASH4LLM_ERR_PARSE:-13}" ]; then
-    release_thread_lock
-    return "$post_status"
+  if [ -n "$_hook_mod" ]; then
+    execute_isolated_hook "post" "$_hook_mod" "ERROR" "$rc" "${_B4L_LAST_HTTP_CODE:-0}" || post_status=$?
+    if [ "$post_status" -eq "${BASH4LLM_ERR_SEC:-17}" ] || [ "$post_status" -eq "${BASH4LLM_ERR_PARSE:-13}" ]; then
+      release_thread_lock
+      return "$post_status"
+    fi
   fi
-  if [ "$post_status" -eq 0 ] && [ -n "${FALLBACK_PAYLOAD:-}" ]; then
+  if [ -n "$_hook_mod" ] && [ "$post_status" -eq 0 ] && [ -n "${FALLBACK_PAYLOAD:-}" ]; then
     local decoded_fallback="" _fb_rc=0 fin_rc=0
     if ! _is_valid_b64_rfc4648 "$FALLBACK_PAYLOAD"; then
       log_error "B64DECODE" "Invalid RFC 4648 FALLBACK_PAYLOAD"
@@ -9120,12 +8832,11 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
              atomic_write extract_text_from_resp cleanup_run_tmp_on_exit ensure_run_tmpdir \
              b64_atomic_write b64_atomic_read ui_state_write run_static_config_check \
              explain_error_code load_provider_module _detect_base64_opts \
-             _file_mtime jq_safe rotate_history save_to_history manifest_create \
-             manifest_add_part manifest_read _get_perm_string _get_owner anonymize_thread_id \
+             _file_mtime rotate_history save_to_history \
+             _get_perm_string anonymize_thread_id \
              validate_path_security execute_isolated_hook _get_file_signature getfile_signature \
-             _is_world_writable _locked_history_save _locked_manifest_create _locked_manifest_add_part \
-             check_local_rate_limit make_tmpdir _tmpf thread_validate_id thread_now_ts \
-             thread_messages_tmp_path thread_sanitize_cmd _update_thread_index _thread_delete_locked \
+             check_local_rate_limit _tmpf thread_validate_id thread_now_ts \
+             thread_sanitize_cmd _update_thread_index _thread_delete_locked \
              thread_delete_core _thread_rename_locked thread_rename_core acquire_thread_lock \
              release_thread_lock _thread_read_window_locked thread_read_window thread_append \
              _thread_hash thread_cache_key thread_cache_get thread_cache_set thread_cache_invalidate \
@@ -9147,7 +8858,7 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
                  _validate_provider_url _provider_env_snapshot _provider_env_restore \
                  _verify_manifest_signature _resolve_provider_module_path _exec_curl_secure \
                  _sanitize_ecma48_utf8 _b64lines_decode _validate_sml_file \
-                 _validate_response_syntax_file validate_response_syntax \
+                 _validate_response_syntax_file \
                  _copy_dir_no_symlinks_no_secrets _check_local_rate_limit_locked \
                  _is_protected_env_name _resolve_provider_api_env_var _strip_secret_vars _run_clean_env \
                  _redact_payload_summary _with_scoped_provider_key_export \
@@ -9165,7 +8876,7 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
                  _probe_head_c_candidate _init_head_subsystem _has_head_c_bin _b4l_is_tmpdir_readonly \
                  _is_valid_b64_rfc4648 _locked_refresh_models_from_b64 _safe_copy_regular_file \
                  diagnose_tls_connection emit_json_diagnostics _cleanup_sourced_env 2>/dev/null || true
-    unset BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT BASH4LLM_HEAD_C_BIN _B4L_PATH_ERR_REASON 2>/dev/null || true
+    unset BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT BASH4LLM_HEAD_C_BIN _B4L_PATH_ERR_REASON _B4L_LAST_HTTP_CODE 2>/dev/null || true
   }
 
   if [ "${BASH4LLM_OPENSSL_ACTIVE:-0}" -eq 1 ] && vault_exists && [ -t 0 ]; then
@@ -9203,22 +8914,32 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
     fi
   fi
 
-  # Auto-load shell completion script if available in extras (D7c Modello A / D10)
+  # Auto-load shell completion script via staging copy (D7c Modello A / D10 / T7b)
   _comp_extras_base="${BASH4LLM_EXTRAS_DIR:-}"
   _comp_extras_base="${_comp_extras_base%/}"
   if [ -n "$_comp_extras_base" ]; then
     _comp_file="${_comp_extras_base}/docs/bash4llm-completion.sh"
     if [ -L "$_comp_file" ] || [ -e "$_comp_file" ]; then
-      if [ -L "$_comp_file" ] || [ ! -f "$_comp_file" ] || [ ! -r "$_comp_file" ]; then
+      if [ -L "$_comp_file" ] || [ ! -f "$_comp_file" ] || [ ! -r "$_comp_file" ] || ! validate_path_security "$_comp_file"; then
         log_error "SEC" "Refusing to load unsafe or unreadable shell completion script: $_comp_file"
-      elif ! verify_module_integrity "$_comp_file" "vendor" "docs/bash4llm-completion.sh"; then
-        log_error "SEC" "Refusing to load untrusted shell completion script: $_comp_file"
-      elif ! bash -n "$_comp_file" >/dev/null 2>&1; then
-        log_error "SEC" "Refusing to load syntactically invalid shell completion script: $_comp_file"
-      elif . "$_comp_file" 2>/dev/null; then
-        log_info_user "COMPLETION" "Shell autocompletion enabled for current session."
+      elif [ -z "${BASH4LLM_TMPDIR:-}" ] || [ -L "${BASH4LLM_TMPDIR%/}" ] || [ ! -d "$BASH4LLM_TMPDIR" ] || [ ! -w "$BASH4LLM_TMPDIR" ]; then
+        log_error "SEC" "BASH4LLM_TMPDIR unavailable or unsafe for staging shell completion script"
       else
-        log_error "SEC" "Failed to load verified shell completion script: $_comp_file"
+        _comp_staged="$( ( umask 077; mktemp "${BASH4LLM_TMPDIR%/}/.staged.comp.XXXXXX" ) 2>/dev/null || true)"
+        if [ -z "$_comp_staged" ] || ! _safe_copy_regular_file "$_comp_file" "$_comp_staged" || [ -L "$_comp_staged" ] || [ ! -f "$_comp_staged" ]; then
+          [ -n "$_comp_staged" ] && [ ! -L "$_comp_staged" ] && rm -f -- "$_comp_staged" 2>/dev/null || true
+          log_error "SEC" "Failed to stage shell completion script safely: $_comp_file"
+        elif ! verify_module_integrity "$_comp_staged" "vendor" "docs/bash4llm-completion.sh"; then
+          rm -f -- "$_comp_staged" 2>/dev/null || true
+          log_error "SEC" "Refusing to load untrusted shell completion script: $_comp_file"
+        elif ! bash -n "$_comp_staged" >/dev/null 2>&1 || ! . "$_comp_staged" 2>/dev/null; then
+          rm -f -- "$_comp_staged" 2>/dev/null || true
+          log_error "SEC" "Failed to validate or load verified shell completion script: $_comp_file"
+        else
+          rm -f -- "$_comp_staged" 2>/dev/null || true
+          log_info_user "COMPLETION" "Shell autocompletion enabled for current session."
+        fi
+        unset _comp_staged 2>/dev/null || true
       fi
     fi
   fi
@@ -9755,18 +9476,11 @@ if [ -n "${PROVIDER_CLI:-}" ] && [ "$PROVIDER_CLI" != "list" ] && [ "${PROVIDER_
     exit "$BASH4LLM_ERR_TMP"
   fi
   unset _ec_rc
-  _purl_rm="$(canonical_provider_url_file)"
-  if [ -L "$_purl_rm" ] || { [ -e "$_purl_rm" ] && [ ! -f "$_purl_rm" ]; }; then
-    log_error "SEC" "Symbolic link or non-regular provider-url file rejected: $_purl_rm"
-    exit "${BASH4LLM_ERR_SEC:-17}"
-  fi
   target_provider_file="$(canonical_provider_file)"
   printf '%s\012' "$PROVIDER_CLI" | atomic_write "$target_provider_file" 10 || {
     log_error "PROVIDER" "cannot persist provider selection to ${target_provider_file}."
     exit "$BASH4LLM_ERR_TMP"
   }
-  rm -f -- "$_purl_rm" 2>/dev/null || true
-  unset _purl_rm
 fi
 
 # 4. Early synchronization of the models file path
@@ -9780,18 +9494,39 @@ _engine_path="${_engine_extras_base}/session/session-engine.sh"
 _engine_available=0
 if [ -n "$_engine_extras_base" ] && [ "${BASH4LLM_SESSION_ENGINE:-on}" != "off" ]; then
   if [ -L "$_engine_path" ] || [ -e "$_engine_path" ]; then
-    if [ -L "$_engine_path" ] || [ ! -f "$_engine_path" ] || [ ! -r "$_engine_path" ]; then
+    if [ -L "$_engine_path" ] || [ ! -f "$_engine_path" ] || [ ! -r "$_engine_path" ] || ! validate_path_security "$_engine_path"; then
       log_error "SEC" "Refusing to load unsafe or unreadable Session Engine module: $_engine_path"
       exit "${BASH4LLM_ERR_SEC:-17}"
     fi
-    if ! verify_module_integrity "$_engine_path" "vendor" "session/session-engine.sh"; then
+    if [ -z "${BASH4LLM_TMPDIR:-}" ] || [ -L "${BASH4LLM_TMPDIR%/}" ] || [ ! -d "$BASH4LLM_TMPDIR" ] || [ ! -w "$BASH4LLM_TMPDIR" ]; then
+      log_error "SEC" "BASH4LLM_TMPDIR unavailable or unsafe for staging Session Engine module"
+      exit "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    _engine_staged="$( ( umask 077; mktemp "${BASH4LLM_TMPDIR%/}/.staged.session.XXXXXX" ) 2>/dev/null || true)"
+    if [ -z "$_engine_staged" ] || ! _safe_copy_regular_file "$_engine_path" "$_engine_staged" || [ -L "$_engine_staged" ] || [ ! -f "$_engine_staged" ]; then
+      [ -n "$_engine_staged" ] && [ ! -L "$_engine_staged" ] && rm -f -- "$_engine_staged" 2>/dev/null || true
+      unset _engine_staged
+      log_error "SEC" "Failed to stage Session Engine module safely: $_engine_path"
+      exit "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    if ! verify_module_integrity "$_engine_staged" "vendor" "session/session-engine.sh"; then
+      rm -f -- "$_engine_staged" 2>/dev/null || true
+      unset _engine_staged
       log_error "SEC" "Session Engine module failed integrity or Ed25519 signature verification: $_engine_path"
       exit "${BASH4LLM_ERR_SEC:-17}"
     fi
-    if ! bash -n "$_engine_path" >/dev/null 2>&1 || ! . "$_engine_path" 2>/dev/null; then
+    _engine_ok=1
+    if ! bash -n "$_engine_staged" >/dev/null 2>&1 || ! . "$_engine_staged" 2>/dev/null; then
+      _engine_ok=0
+    fi
+    rm -f -- "$_engine_staged" 2>/dev/null || true
+    unset _engine_staged
+    if [ "$_engine_ok" -ne 1 ]; then
+      unset _engine_ok
       log_error "SEC" "Session Engine module failed syntax validation or sourcing: $_engine_path"
       exit "${BASH4LLM_ERR_SEC:-17}"
     fi
+    unset _engine_ok
     if type session_engine_build_window >/dev/null 2>&1 && type session_engine_append >/dev/null 2>&1 && type session_engine_enabled >/dev/null 2>&1; then
       if session_engine_enabled 2>/dev/null; then
         _engine_available=1
@@ -9811,9 +9546,19 @@ unset _engine_extras_base
 #--5<---[ /SECTION: CORE_SETUP_SESSION_ENGINE ]--->5--
 #--6<---[ SECTION: CORE_SETUP_NORM_FLAGS ]--->6--
 : "${ALLOW_API_CALLS:=1}"
-if [ -n "${GROQ_API_KEY:-}" ] && ! is_truthy "${ALLOW_API_CALLS:-0}" && ! is_truthy "${DRY_RUN:-0}"; then
-  log_error "APIKEY" "GROQ_API_KEY is set but ALLOW_API_CALLS!=1 and DRY_RUN!=1."
-  exit "$BASH4LLM_ERR_TMP"
+if ! is_truthy "${ALLOW_API_CALLS:-0}" && ! is_truthy "${DRY_RUN:-0}"; then
+  _ac_var="" _ac_rc=0
+  _ac_var="$(_resolve_provider_api_env_var "${PROVIDER:-groq}")" || _ac_rc=$?
+  if [ "$_ac_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if { [ -n "$_ac_var" ] && declare -p "$_ac_var" >/dev/null 2>&1 && [ -n "${!_ac_var:-}" ]; } || \
+     { [ "${PROVIDER:-groq}" = "groq" ] && [ -n "${GROQ_API_KEY:-}" ]; }; then
+    log_error "APIKEY" "Provider API key is set (${_ac_var:-GROQ_API_KEY}) but ALLOW_API_CALLS!=1 and DRY_RUN!=1."
+    unset _ac_var _ac_rc
+    exit "$BASH4LLM_ERR_TMP"
+  fi
+  unset _ac_var _ac_rc
 fi
 
 _supported_providers_arr=()
@@ -9905,13 +9650,18 @@ fi
 if [ "$LIST_PROVIDERS" -eq 1 ]; then
   printf 'Available providers:\n' >&2
   printf '  - groq (builtin)\n' >&2
+  _lp_vendor_list=" "
   if [ -d "$PROVIDERS_DIR" ]; then
     for f in "$PROVIDERS_DIR"/*.sh; do
       [ ! -L "$f" ] && [ -f "$f" ] || continue
       base="$(basename "$f" .sh)"
       [[ "$base" =~ ^[a-zA-Z0-9_-]+$ ]] || continue
-      [ "$base" = "groq" ] && continue
-      printf '  - %s (vendor)\n' "$base" >&2
+      _lp_vendor_list="${_lp_vendor_list}${base} "
+      if [ "$base" = "groq" ]; then
+        printf '  - %s (vendor; shadows builtin)\n' "$base" >&2
+      else
+        printf '  - %s (vendor)\n' "$base" >&2
+      fi
     done
   fi
   if [ -d "$LOCAL_PROVIDERS_DIR" ]; then
@@ -9919,9 +9669,16 @@ if [ "$LIST_PROVIDERS" -eq 1 ]; then
       [ ! -L "$f" ] && [ -f "$f" ] || continue
       base="$(basename "$f" .sh)"
       [[ "$base" =~ ^[a-zA-Z0-9_-]+$ ]] || continue
-      printf '  - %s (local)\n' "$base" >&2
+      if [[ "$_lp_vendor_list" == *" ${base} "* ]]; then
+        printf '  - %s (local; shadowed by vendor)\n' "$base" >&2
+      elif [ "$base" = "groq" ]; then
+        printf '  - %s (local; shadows builtin)\n' "$base" >&2
+      else
+        printf '  - %s (local)\n' "$base" >&2
+      fi
     done
   fi
+  unset _lp_vendor_list
   exit 0
 fi
 
@@ -10422,19 +10179,11 @@ EOF
   fi
   unset _ec_rc
 
-  _purl_rm="$(canonical_provider_url_file)"
-  if [ -L "$_purl_rm" ] || { [ -e "$_purl_rm" ] && [ ! -f "$_purl_rm" ]; }; then
-    log_error "SEC" "Symbolic link or non-regular provider-url file rejected: $_purl_rm"
-    exit "${BASH4LLM_ERR_SEC:-17}"
-  fi
-
   target_provider_file="$(canonical_provider_file)"
   if ! printf '%s\n' "$chosen" | atomic_write "$target_provider_file" 10; then
     log_error "PROVIDER" "cannot persist provider selection to $target_provider_file."
     exit "$BASH4LLM_ERR_TMP"
   fi
-  rm -f -- "$_purl_rm" 2>/dev/null || true
-  unset _purl_rm
 
   PROVIDER="$chosen"
   resolve_provider_url "${PROVIDER:-}" >/dev/null 2>&1 || true
@@ -10454,7 +10203,7 @@ EOF
 fi
 
 if [ "${PROVIDER:-}" = "groq" ] && ! is_truthy "${DRY_RUN:-0}"; then
-  prov_file="$(canonical_provider_url_file)"
+  prov_file="$(canonical_provider_url_file "groq")"
   if [ -L "$prov_file" ] || { [ -e "$prov_file" ] && [ ! -f "$prov_file" ]; }; then
     log_error "SEC" "Symbolic link or non-regular provider-url file: $prov_file"
     exit "${BASH4LLM_ERR_SEC:-17}"
