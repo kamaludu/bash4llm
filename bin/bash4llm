@@ -40,7 +40,9 @@
 #   NetBSD >= 10         : pkgin: bash jq curl (+ base64, mozilla-rootcerts if minimal)
 #   DragonFly BSD        : pkg: bash jq curl (+ base64 if missing); + openssl for -rawin/Vault
 #
-# NOTES: Source at top-level only; readonly TMPDIR -> rc=15; pure-Bash TOCTOU/lockdir limits.
+# NOTES: Source at top-level only; readonly TMPDIR -> rc=15; pure-Bash TOCTOU/lockdir limits;
+#   validate_path_security rejects hardlinked regular files (nlink != 1; breaks cp -l/hardlink backups);
+#   stat %h/%l (nlink) tested on Termux GNU stat only (BSD/macOS/Cygwin/WSL 2 [UNKNOWN]).
 # --------------------------------------
 
 ########################################
@@ -195,13 +197,49 @@ _b4l_boot_fatal() {
   fi
 }
 
+# Pre-stat validation for boot probe temp roots (never mutates TMPDIR).
+# Accepts EUID-owned dirs (-O) or sticky shared dirs (-k, e.g. /tmp 1777).
+# Residual pure-Bash pre-stat limits: cannot confirm UID 0 on -k dirs, cannot detect
+# 00022 write bits on -O dirs, and TOCTOU remains until openat2/dirfd exists.
+_b4l_validate_boot_probe_dir() {
+  local c="${1:-}" rc=""
+  [ -n "$c" ] || return 1
+  case "$c" in
+    *[[:cntrl:]]*) return 1 ;;
+    /*) ;;
+    *) return 1 ;;
+  esac
+  if [ "${BASH4LLM_PLAT_CYGWIN:-0}" -eq 1 ] && [[ "$c" =~ ^//[^/] ]]; then
+    return 1
+  fi
+  case "${c}/" in
+    */../*) return 1 ;;
+  esac
+  while [ "$c" != "/" ] && [ "${c%/}" != "$c" ]; do
+    c="${c%/}"
+  done
+  [ "$c" != "/" ] || return 1
+  [ -d "$c" ] && [ ! -L "$c" ] && [ -w "$c" ] && [ -x "$c" ] || return 1
+  rc="$(cd -P -- "$c" >/dev/null 2>&1 && pwd -P)" || return 1
+  [ -n "$rc" ] && [ "$rc" != "/" ] || return 1
+  case "$rc" in
+    *[[:cntrl:]]*) return 1 ;;
+  esac
+  [ -d "$rc" ] && [ ! -L "$rc" ] && [ -w "$rc" ] && [ -x "$rc" ] || return 1
+  if [ ! -O "$rc" ] && [ ! -k "$rc" ]; then
+    return 1
+  fi
+  printf '%s' "$rc"
+  return 0
+}
+
 # Atomic mktemp directory capability probe (never uses insecure `mktemp -u`).
 _probe_mktemp_dir() {
   local base="${1:-}" pfx="" mktemp_bin=""
   [ -n "$base" ] || return 1
   base="${base%/}"
   [ -n "$base" ] || base="/"
-  if [ ! -d "$base" ] || [ ! -w "$base" ]; then
+  if [ ! -d "$base" ] || [ -L "$base" ] || [ ! -w "$base" ] || [ ! -x "$base" ]; then
     return 1
   fi
   mktemp_bin="$(type -P mktemp 2>/dev/null)" || return 1
@@ -217,7 +255,7 @@ _probe_mktemp_dir() {
       "${pfx}"*) ;;
       *) exit 1 ;;
     esac
-    [ -d "$_b4l_pd" ] && [ ! -L "$_b4l_pd" ] || exit 1
+    [ -d "$_b4l_pd" ] && [ ! -L "$_b4l_pd" ] && [ -O "$_b4l_pd" ] || exit 1
     rm -rf -- "$_b4l_pd" || exit 1
     _b4l_pd=""
     exit 0
@@ -248,26 +286,30 @@ _normalize_octal_mode() {
 }
 
 _probe_stat_candidate() {
-  local bin="${1:-}" out="" t_out="" p_out="" u_out="" rc=0
+  local bin="${1:-}" out="" t_out="" p_out="" u_out="" n_out="" rc=0
   local dev="" ino="" size="" ctime="" mtime="" uid="" gid="" raw_mode="" extra="" pipes=""
   local _st_d="" _st_flag="" _st_t_fmt="" _st_base="" _st_mktemp="" _st_pfx="" _st_ln=""
+  local _st_raw="" _st_prev="" _st_dup=0 _sp_rc=0
+  local -a _st_cands=() _st_seen=()
 
   [ -n "$bin" ] && [ -x "$bin" ] || return 1
 
-  if [ -n "${TMPDIR:-}" ]; then
-    _st_base="$TMPDIR"
-  elif [ "${BASH4LLM_PLAT_ANDROID:-0}" -eq 1 ] && [ -n "${PREFIX:-}" ] && [ -d "${PREFIX%/}/tmp" ]; then
-    _st_base="${PREFIX%/}/tmp"
-  elif [ "${BASH4LLM_PLAT_ANDROID:-0}" -eq 1 ] && [ -d "/data/data/com.termux/files/usr/tmp" ]; then
-    _st_base="/data/data/com.termux/files/usr/tmp"
-  elif [ -d "/tmp" ]; then
-    _st_base="/tmp"
+  [ -n "${_b4l_boot_probe_base:-}" ] && _st_cands+=("${_b4l_boot_probe_base}")
+  [ -n "${TMPDIR:-}" ] && _st_cands+=("${TMPDIR}")
+  if [ "${BASH4LLM_PLAT_ANDROID:-0}" -eq 1 ]; then
+    [ -n "${PREFIX:-}" ] && _st_cands+=("${PREFIX%/}/tmp")
+    _st_cands+=("/data/data/com.termux/files/usr/tmp")
   fi
+  if [ "${BASH4LLM_PLAT_MACOS:-0}" -eq 1 ]; then
+    _st_cands+=("/private/tmp")
+  fi
+  _st_cands+=("/tmp")
+
   _st_mktemp="$(type -P mktemp 2>/dev/null || true)"
   _st_ln="$(type -P ln 2>/dev/null || true)"
 
   for _st_d in gnu bsd; do
-    out="" t_out="" p_out="" u_out="" rc=0
+    out="" t_out="" p_out="" u_out="" n_out="" rc=0
     dev="" ino="" size="" ctime="" mtime="" uid="" gid="" raw_mode="" extra="" pipes=""
     if [ "$_st_d" = "gnu" ]; then
       # Probe 1: GNU/uutils dialect (-c) with lstat semantics (no -L) on "/".
@@ -295,56 +337,84 @@ _probe_stat_candidate() {
       t_out="$(LC_ALL=C "$bin" -c '%F' -- / < /dev/null 2>/dev/null)" || t_out=""
       p_out="$(LC_ALL=C "$bin" -c '%A' -- / < /dev/null 2>/dev/null)" || p_out=""
       u_out="$(LC_ALL=C "$bin" -c '%U' -- / < /dev/null 2>/dev/null)" || u_out=""
+      # Mandatory nlink support (%h on GNU; tested on Termux only, others [UNKNOWN]).
+      n_out="$(LC_ALL=C "$bin" -c '%h' -- / < /dev/null 2>/dev/null)" || n_out=""
     else
       [[ "$raw_mode" =~ ^[0-7]{1,7}$ ]] || continue
       t_out="$(LC_ALL=C "$bin" -f '%HT' -- / < /dev/null 2>/dev/null)" || t_out=""
       p_out="$(LC_ALL=C "$bin" -f '%Sp' -- / < /dev/null 2>/dev/null)" || p_out=""
       u_out="$(LC_ALL=C "$bin" -f '%Su' -- / < /dev/null 2>/dev/null)" || u_out=""
+      # Mandatory nlink support (%l on BSD; runtime untested outside Termux [UNKNOWN]).
+      n_out="$(LC_ALL=C "$bin" -f '%l' -- / < /dev/null 2>/dev/null)" || n_out=""
     fi
-    [ -n "$t_out" ] && [ "${#p_out}" -eq 10 ] && [ -n "$u_out" ] || continue
+    [ -n "$t_out" ] && [ "${#p_out}" -eq 10 ] && [ -n "$u_out" ] && [[ "$n_out" =~ ^[1-9][0-9]*$ ]] || continue
 
     # Probe 3: private mktemp -d check for ENOENT wording (always, matching
     # _verify_path_no_symlinks `${st_line##*: }`) and lstat symlink semantics
     # (mandatory when `ln` is present in PATH; skipped only if `ln` is absent).
-    [ -n "$_st_base" ] && [ -d "$_st_base" ] && [ -w "$_st_base" ] && [ -n "$_st_mktemp" ] || return 1
-    _st_pfx="${_st_base%/}/.b4l-stat-probe."
-    if (
-      umask 077
-      _b4l_sp=""
-      _b4l_cand=""
-      trap '[ -n "${_b4l_sp:-}" ] && [ -d "$_b4l_sp" ] && [ ! -L "$_b4l_sp" ] && rm -rf -- "$_b4l_sp" 2>/dev/null || true' EXIT
-      trap '[ -n "${_b4l_sp:-}" ] && [ -d "$_b4l_sp" ] && [ ! -L "$_b4l_sp" ] && rm -rf -- "$_b4l_sp" 2>/dev/null || true; exit 130' INT
-      trap '[ -n "${_b4l_sp:-}" ] && [ -d "$_b4l_sp" ] && [ ! -L "$_b4l_sp" ] && rm -rf -- "$_b4l_sp" 2>/dev/null || true; exit 143' TERM
-      _b4l_cand="$("$_st_mktemp" -d "${_st_pfx}XXXXXX" 2>/dev/null)" || exit 1
-      case "$_b4l_cand" in
-        "${_st_pfx}"*) ;;
-        *) exit 1 ;;
-      esac
-      [ -d "$_b4l_cand" ] && [ ! -L "$_b4l_cand" ] || exit 1
-      _b4l_sp="$_b4l_cand"
-
-      _e_rc=0
-      _e_out="$(LC_ALL=C "$bin" "$_st_flag" "$_st_t_fmt" -- "${_b4l_sp}/does_not_exist" < /dev/null 2>&1)" || _e_rc=$?
-      [ "$_e_rc" -ne 0 ] || exit 1
-      _e_line="${_e_out%%$'\n'*}"
-      _e_err="${_e_line##*: }"
-      [ "$_e_err" = "No such file or directory" ] || exit 1
-
-      if [ -n "$_st_ln" ]; then
-        : > "${_b4l_sp}/tgt" 2>/dev/null || exit 1
-        "$_st_ln" -s "${_b4l_sp}/tgt" "${_b4l_sp}/sym" 2>/dev/null || exit 1
-        _l_out="$(LC_ALL=C "$bin" "$_st_flag" "$_st_t_fmt" -- "${_b4l_sp}/sym" < /dev/null 2>/dev/null)" || exit 1
-        case "$_l_out" in
-          "symbolic link"|"Symbolic Link") ;;
-          *) exit 1 ;;
-        esac
+    # Exit 2 from subshell signals temp-dir/mktemp/ln failure (try next dir);
+    # Exit 1 signals stat incompatibility on a healthy probe dir.
+    [ -n "$_st_mktemp" ] || return 1
+    _st_seen=()
+    for _st_raw in ${_st_cands[@]+"${_st_cands[@]}"}; do
+      if ! _st_base="$(_b4l_validate_boot_probe_dir "$_st_raw")" || [ -z "$_st_base" ]; then
+        continue
       fi
-      exit 0
-    ); then
-      BASH4LLM_STAT_BIN="$bin"
-      BASH4LLM_STAT_DIALECT="$_st_d"
-      return 0
-    fi
+      _st_dup=0
+      for _st_prev in ${_st_seen[@]+"${_st_seen[@]}"}; do
+        if [ "$_st_prev" = "$_st_base" ]; then _st_dup=1; break; fi
+      done
+      [ "$_st_dup" -eq 1 ] && continue
+      _st_seen+=("$_st_base")
+
+      _st_pfx="${_st_base%/}/.b4l-stat-probe."
+      _sp_rc=0
+      (
+        umask 077
+        _b4l_sp=""
+        _b4l_cand=""
+        trap '[ -n "${_b4l_sp:-}" ] && [ -d "$_b4l_sp" ] && [ ! -L "$_b4l_sp" ] && rm -rf -- "$_b4l_sp" 2>/dev/null || true' EXIT
+        trap '[ -n "${_b4l_sp:-}" ] && [ -d "$_b4l_sp" ] && [ ! -L "$_b4l_sp" ] && rm -rf -- "$_b4l_sp" 2>/dev/null || true; exit 130' INT
+        trap '[ -n "${_b4l_sp:-}" ] && [ -d "$_b4l_sp" ] && [ ! -L "$_b4l_sp" ] && rm -rf -- "$_b4l_sp" 2>/dev/null || true; exit 143' TERM
+        _b4l_cand="$("$_st_mktemp" -d "${_st_pfx}XXXXXX" 2>/dev/null)" || exit 2
+        case "$_b4l_cand" in
+          "${_st_pfx}"*) ;;
+          *) exit 2 ;;
+        esac
+        [ -d "$_b4l_cand" ] && [ ! -L "$_b4l_cand" ] && [ -O "$_b4l_cand" ] || exit 2
+        _b4l_sp="$_b4l_cand"
+
+        _e_rc=0
+        _e_out="$(LC_ALL=C "$bin" "$_st_flag" "$_st_t_fmt" -- "${_b4l_sp}/does_not_exist" < /dev/null 2>&1)" || _e_rc=$?
+        [ "$_e_rc" -ne 0 ] || exit 1
+        _e_line="${_e_out%%$'\n'*}"
+        _e_err="${_e_line##*: }"
+        [ "$_e_err" = "No such file or directory" ] || exit 1
+
+        if [ -n "$_st_ln" ]; then
+          : > "${_b4l_sp}/tgt" 2>/dev/null || exit 2
+          "$_st_ln" -s "${_b4l_sp}/tgt" "${_b4l_sp}/sym" 2>/dev/null || exit 2
+          _l_out="$(LC_ALL=C "$bin" "$_st_flag" "$_st_t_fmt" -- "${_b4l_sp}/sym" < /dev/null 2>/dev/null)" || exit 1
+          case "$_l_out" in
+            "symbolic link"|"Symbolic Link") ;;
+            *) exit 1 ;;
+          esac
+        fi
+        exit 0
+      ) || _sp_rc=$?
+
+      if [ "$_sp_rc" -eq 0 ]; then
+        BASH4LLM_STAT_BIN="$bin"
+        BASH4LLM_STAT_DIALECT="$_st_d"
+        return 0
+      elif [ "$_sp_rc" -eq 2 ]; then
+        continue
+      elif [ "$_sp_rc" -eq 130 ] || [ "$_sp_rc" -eq 143 ]; then
+        return "$_sp_rc"
+      else
+        break
+      fi
+    done
   done
 
   return 1
@@ -464,32 +534,40 @@ if ! _b4l_probe_fold="$(printf '%070d' 0 | LC_ALL=C "$_b4l_fold_bin" -w 64 2>/de
 fi
 unset _b4l_fold_bin _b4l_probe_fold _b4l_fold_exp
 
-# 6. Atomic mktemp directory probe using platform-appropriate temp root.
-_b4l_mktemp_base=""
-if [ -n "${TMPDIR:-}" ]; then
-  _b4l_mktemp_base="$TMPDIR"
-elif [ "${BASH4LLM_PLAT_ANDROID:-0}" -eq 1 ] && [ -n "${PREFIX:-}" ] && [ -d "${PREFIX%/}/tmp" ]; then
-  _b4l_mktemp_base="${PREFIX%/}/tmp"
-elif [ "${BASH4LLM_PLAT_ANDROID:-0}" -eq 1 ] && [ -d "/data/data/com.termux/files/usr/tmp" ]; then
-  _b4l_mktemp_base="/data/data/com.termux/files/usr/tmp"
-elif [ -d "/tmp" ]; then
-  _b4l_mktemp_base="/tmp"
+# 6. Atomic mktemp directory probe with validated fallback across temp roots.
+_b4l_boot_probe_base=""
+_b4l_probe_cands=()
+[ -n "${TMPDIR:-}" ] && _b4l_probe_cands+=("${TMPDIR}")
+if [ "${BASH4LLM_PLAT_ANDROID:-0}" -eq 1 ]; then
+  [ -n "${PREFIX:-}" ] && _b4l_probe_cands+=("${PREFIX%/}/tmp")
+  _b4l_probe_cands+=("/data/data/com.termux/files/usr/tmp")
 fi
-if [ -z "$_b4l_mktemp_base" ] || ! _probe_mktemp_dir "$_b4l_mktemp_base"; then
-  unset _b4l_mktemp_base
-  _b4l_boot_fatal "mktemp atomic directory probe ('mktemp -d') failed." || return 15
+if [ "${BASH4LLM_PLAT_MACOS:-0}" -eq 1 ]; then
+  _b4l_probe_cands+=("/private/tmp")
 fi
-unset _b4l_mktemp_base
+_b4l_probe_cands+=("/tmp")
+for _b4l_raw_d in "${_b4l_probe_cands[@]}"; do
+  if _b4l_cand_d="$(_b4l_validate_boot_probe_dir "$_b4l_raw_d")" && [ -n "$_b4l_cand_d" ] && _probe_mktemp_dir "$_b4l_cand_d"; then
+    _b4l_boot_probe_base="$_b4l_cand_d"
+    break
+  fi
+done
+unset _b4l_probe_cands _b4l_raw_d _b4l_cand_d
+if [ -z "$_b4l_boot_probe_base" ]; then
+  unset _b4l_boot_probe_base
+  _b4l_boot_fatal "mktemp atomic directory probe ('mktemp -d') failed on all candidate temp roots." || return 15
+fi
 
 # 7. Initialize unified stat/gstat subsystem (native stat first, gnustat/gstat fallback).
 _b4l_st_rc=0
 _init_stat_subsystem || _b4l_st_rc=$?
+unset _b4l_boot_probe_base
 if [ "$_b4l_st_rc" -eq 15 ]; then
   unset _b4l_st_rc
   _b4l_boot_fatal "BASH4LLM_STAT_BIN and BASH4LLM_STAT_DIALECT must not be pre-set as readonly." || return 15
 elif [ "$_b4l_st_rc" -ne 0 ]; then
   unset _b4l_st_rc
-  _b4l_boot_fatal "no compatible stat/gnustat/gstat utility found (GNU or BSD dialect required)." || return 15
+  _b4l_boot_fatal "no compatible stat/gnustat/gstat utility found (GNU or BSD dialect with nlink %h/%l required)." || return 15
 fi
 unset _b4l_st_rc
 #--2<---[ /SECTION: PRECORE_BOOT_SETUP_ENV_CMDS ]--->2--
@@ -845,6 +923,7 @@ dbg() {
 # --------------------------------------------------
 # Pre-parse arguments to intercept early flags (argument-aware)
 BOOTSTRAP_ONLY="${BOOTSTRAP_ONLY:-0}"
+_b4l_is_install_extras=0
 if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "$#" -gt 0 ]; then
   _pi=1
   while [ "$_pi" -le "$#" ]; do
@@ -854,6 +933,9 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "$#" -gt 0 ]; then
       --dry-run)           DRY_RUN=1 ;;
       --bootstrap-only)    BOOTSTRAP_ONLY=1 ;;
       --json-diagnostics)  JSON_DIAGNOSTICS=1 ;;
+      --install-extras=*|--install-extra=*)
+        _b4l_is_install_extras=1
+        ;;
       --delete-thread|--rename-thread|--title|--set-default|-m|--model|-f|--json-input|--template|--batch|--thread|--system|--ture|--temperature|--max|--out|--threshold|--validate-regex|--explain-error|--print-model-file)
         _pi=$((_pi+2))
         continue
@@ -868,7 +950,18 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "$#" -gt 0 ]; then
           fi
         fi
         ;;
-      --provider|--providers|--install-extras|--install-extra)
+      --provider|--providers)
+        _pni=$((_pi+1))
+        if [ "$_pni" -le "$#" ]; then
+          _pnext="${!_pni}"
+          if [ "${_pnext:0:1}" != "-" ]; then
+            _pi=$((_pi+2))
+            continue
+          fi
+        fi
+        ;;
+      --install-extras|--install-extra)
+        _b4l_is_install_extras=1
         _pni=$((_pi+1))
         if [ "$_pni" -le "$#" ]; then
           _pnext="${!_pni}"
@@ -954,16 +1047,38 @@ _restore_trap_no_eval() {
   fi
 }
 
+# Usage: read_secure_input <target_var> [prompt_msg] [min_len] [allow_verify] [preserve_ws]
+# Note: $4 (_allow_verify) is accepted for backward signature compatibility and ALWAYS
+# ignored (input remains strictly blind). $5 (_preserve_ws): 0=trim (default), 1=preserve
+# exact leading/trailing spaces, reject embedded CR and empty/whitespace-only input.
 read_secure_input() {
   local _target_var="${1:-}"
   local _prompt_msg="${2:-Enter sensitive value}"
   local _min_len="${3:-0}"
   local _allow_verify="${4:-0}"
+  local _preserve_ws="${5:-0}"
 
   if [[ ! "$_target_var" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
     log_error "ARGS" "Invalid target variable identifier: $_target_var"
     return 1
   fi
+
+  if [[ ! "$_min_len" =~ ^[0-9]+$ ]]; then
+    log_error "ARGS" "Invalid minimum length for read_secure_input: $_min_len"
+    printf -v "$_target_var" '%s' ""
+    return 1
+  fi
+  _min_len="$((10#$_min_len))"
+
+  case "$_preserve_ws" in
+    0|1) ;;
+    *)
+      log_error "ARGS" "Invalid preserve_ws flag for read_secure_input (expected 0 or 1): $_preserve_ws"
+      printf -v "$_target_var" '%s' ""
+      return 1
+      ;;
+  esac
+  : "$_allow_verify"
 
   # Determine if Standard Input is a real interactive terminal
   local _is_tty=0
@@ -1032,9 +1147,27 @@ read_secure_input() {
     printf '\n' >&2
   fi
 
-  _clean_input="${_raw_input//$'\r'/}"
-  _clean_input="${_clean_input#"${_clean_input%%[![:space:]]*}"}"
-  _clean_input="${_clean_input%"${_clean_input##*[![:space:]]}"}"
+  if [ "$_preserve_ws" = "1" ]; then
+    _clean_input="${_raw_input%$'\r'}"
+    case "$_clean_input" in
+      *$'\r'*)
+        printf '  %s[ERROR] Embedded carriage return is not allowed.%s\n' \
+          "${C_RED:-}" "${C_RST:-}" >&2
+        printf -v "$_target_var" '%s' ""
+        return 1
+        ;;
+    esac
+    if [[ ! "$_clean_input" =~ [^[:space:]] ]]; then
+      printf '  %s[ERROR] Input must not be empty or whitespace-only.%s\n' \
+        "${C_RED:-}" "${C_RST:-}" >&2
+      printf -v "$_target_var" '%s' ""
+      return 1
+    fi
+  else
+    _clean_input="${_raw_input//$'\r'/}"
+    _clean_input="${_clean_input#"${_clean_input%%[![:space:]]*}"}"
+    _clean_input="${_clean_input%"${_clean_input##*[![:space:]]}"}"
+  fi
 
   local _input_len="${#_clean_input}"
   if [ "$_input_len" -lt "$_min_len" ]; then
@@ -1197,6 +1330,26 @@ _get_owner_uid() {
     out="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -c '%u' -- "$path" 2>/dev/null)" || rc=$?
   elif [ "$BASH4LLM_STAT_DIALECT" = "bsd" ]; then
     out="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -f '%u' -- "$path" 2>/dev/null)" || rc=$?
+  else
+    return 1
+  fi
+  if [ "$rc" -ne 0 ] || [[ ! "$out" =~ ^[0-9]+$ ]]; then
+    return 1
+  fi
+  printf '%s' "$out"
+  return 0
+}
+
+# Returns numeric hard-link count (st_nlink) via lstat.
+# Error contract: empty stdout, rc=1.
+# Note: GNU %h / BSD %l tested on Termux GNU stat only; BSD/macOS/Cygwin/WSL 2 [UNKNOWN].
+_get_nlink() {
+  local path="${1:-}" out="" rc=0
+  [ -n "$path" ] && [ -n "${BASH4LLM_STAT_BIN:-}" ] && [ -n "${BASH4LLM_STAT_DIALECT:-}" ] || return 1
+  if [ "$BASH4LLM_STAT_DIALECT" = "gnu" ]; then
+    out="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -c '%h' -- "$path" 2>/dev/null)" || rc=$?
+  elif [ "$BASH4LLM_STAT_DIALECT" = "bsd" ]; then
+    out="$(LC_ALL=C "$BASH4LLM_STAT_BIN" -f '%l' -- "$path" 2>/dev/null)" || rc=$?
   else
     return 1
   fi
@@ -1426,7 +1579,7 @@ validate_path_security() {
     return 1
   fi
 
-  local parent_dir pnorm current_uid item label owner_uid mode_oct mode_val item_ignore
+  local parent_dir pnorm current_uid item label owner_uid nlink mode_oct mode_val item_ignore
   parent_dir="$(dirname "$target_file")"
   pnorm="$parent_dir"
   while [[ "$pnorm" == *"//"* ]]; do pnorm="${pnorm//\/\//\/}"; done
@@ -1511,6 +1664,27 @@ validate_path_security() {
       else
         log_error "SEC" "Owner UID mismatch for ${label}: ${owner_uid} != ${current_uid}"
         return 1
+      fi
+    fi
+
+    # 3. Hard-link count check via lstat (regular files only; never parent dirs).
+    # Security trade-off: rejecting nlink != 1 breaks compatibility with hardlink-based
+    # backups/stores (e.g. cp -l, rsync --link-dest) unless files are copied standalone.
+    if [ "$label" = "file" ]; then
+      if ! nlink="$(_get_nlink "$item" 2>/dev/null)"; then
+        if [ "$item_ignore" -eq 1 ]; then
+          log_warn "SEC" "Hard-link count check failed for ${label}: ${item} (de-escalated on non-POSIX mount)"
+        else
+          log_error "SEC" "Hard-link count check failed for ${label}: ${item}"
+          return 1
+        fi
+      elif [ "$nlink" != "1" ]; then
+        if [ "$item_ignore" -eq 1 ]; then
+          log_warn "SEC" "Unexpected hard-link count for ${label} (nlink=${nlink}): ${item} (de-escalated on non-POSIX mount)"
+        else
+          log_error "SEC" "Hard-linked or unlinked ${label} rejected (nlink=${nlink}): ${item}"
+          return 1
+        fi
       fi
     fi
   done
@@ -2627,8 +2801,10 @@ if [ "${BASH4LLM_SOURCE_ONLY:-0}" -ne 1 ] && [ "${BASH_SOURCE[0]}" = "$0" ] && !
   safe_mkdir "$BASH4LLM_TMPDIR" 700
   safe_mkdir "$BASH4LLM_RUN_DIR" 700
   safe_mkdir "$BASH4LLM_LOCKS_DIR" 700
-  safe_mkdir "$BASH4LLM_EXTRAS_DIR" 700
-  safe_mkdir "$PROVIDERS_DIR" 700
+  if [ "${_b4l_is_install_extras:-0}" -ne 1 ]; then
+    safe_mkdir "$BASH4LLM_EXTRAS_DIR" 700
+    safe_mkdir "$PROVIDERS_DIR" 700
+  fi
   safe_mkdir "$BASH4LLM_LOCAL_EXTRAS_DIR" 700
   safe_mkdir "$LOCAL_PROVIDERS_DIR" 700
   safe_mkdir "$BASH4LLM_CONFIG_DIR/providers" 700
@@ -2681,7 +2857,7 @@ _b4l_vault_extras_base="${BASH4LLM_EXTRAS_DIR:-}"
 _b4l_vault_extras_base="${_b4l_vault_extras_base%/}"
 _BASH4LLM_OPENSSL_HELPER="${_b4l_vault_extras_base}/security/openssl-helper.sh"
 BASH4LLM_OPENSSL_ACTIVE=0
-if [ "$BASH4LLM_VAULT_ENABLED" -eq 1 ] && [ -n "$_b4l_vault_extras_base" ]; then
+if [ "${_b4l_is_install_extras:-0}" -ne 1 ] && [ "$BASH4LLM_VAULT_ENABLED" -eq 1 ] && [ -n "$_b4l_vault_extras_base" ]; then
   if [ -L "$_BASH4LLM_OPENSSL_HELPER" ] || [ -e "$_BASH4LLM_OPENSSL_HELPER" ]; then
     if [ -L "$_BASH4LLM_OPENSSL_HELPER" ] || [ ! -f "$_BASH4LLM_OPENSSL_HELPER" ] || [ ! -r "$_BASH4LLM_OPENSSL_HELPER" ]; then
       log_error "SEC" "Refusing to load unsafe or unreadable OpenSSL helper module: $_BASH4LLM_OPENSSL_HELPER"
@@ -2726,7 +2902,7 @@ if [ "$BASH4LLM_VAULT_ENABLED" -eq 1 ] && [ -n "$_b4l_vault_extras_base" ]; then
     fi
   fi
 fi
-unset _b4l_vault_extras_base
+unset _b4l_vault_extras_base _b4l_is_install_extras
 
 ensure_config_dir() {
   if is_truthy "${DRY_RUN:-0}"; then return 0; fi
@@ -7521,6 +7697,8 @@ _lock_security_guards() {
               _get_perm_string \
               _get_owner \
               _get_owner_uid \
+              _get_nlink \
+              _b4l_validate_boot_probe_dir \
               file_size \
               _file_mtime \
               _get_mount_info \
@@ -8980,7 +9158,7 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
                  _is_allowed_system_symlink _verify_path_no_symlinks \
                  _b4l_boot_fatal _probe_mktemp_dir _normalize_octal_mode \
                  _probe_stat_candidate _init_stat_subsystem _get_mode_octal \
-                 _get_owner_uid _get_mount_info _classify_wsl_fstype \
+                 _get_owner_uid _get_nlink _b4l_validate_boot_probe_dir _get_mount_info _classify_wsl_fstype \
                  _enforce_wsl_tier1_dir _should_ignore_sec_for_path \
                  _resolve_openssl_bin \
                  _get_file_signature_tuple \
@@ -8997,10 +9175,8 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
       return "${BASH4LLM_ERR_SEC:-17}" 2>/dev/null || exit "${BASH4LLM_ERR_SEC:-17}"
     fi
     if [ -z "${_B4L_RT_CTX:-}" ]; then
-      # Display session unlock prompt strictly blind (allow_verify = 0)
-      read_secure_input "_B4L_RT_CTX" "$(printf '%bUnlock Vault Session%b' "${C_BCYAN:-}" "${C_RST:-}")" 0 0
-      
-      if [ -n "$_B4L_RT_CTX" ]; then
+      # Display session unlock prompt strictly blind (allow_verify ignored; preserve_ws = 1)
+      if read_secure_input "_B4L_RT_CTX" "$(printf '%bUnlock Vault Session%b' "${C_BCYAN:-}" "${C_RST:-}")" 0 0 1 && [ -n "$_B4L_RT_CTX" ]; then
         # Attempt to decrypt the master vault key to validate the password
         _test_key="$(_vault_decrypt_file "$_VAULT_FILE" "$_B4L_RT_CTX" 2>/dev/null)"
         
@@ -9066,7 +9242,6 @@ MODEL_CLI_SET="${MODEL_CLI_SET:-0}"
 INSTALL_EXTRAS_SRC=""
 BOOTSTRAP_ONLY="${BOOTSTRAP_ONLY:-0}"
 INIT_THREAD="${INIT_THREAD:-0}"
-RUN_SUITE="${RUN_SUITE:-0}"
 VAULT_CLI=0
 SET_DEFAULT_CLI_SET=0
 VALIDATE_REGEX_CLI_SET=0
@@ -9504,7 +9679,6 @@ if is_truthy "${STREAM_MODE:-0}" && { is_truthy "${VALIDATE_SML:-0}" || [ -n "${
      [ "${LIST_PROVIDERS:-0}" -ne 1 ] && \
      [ "${LIST_MODELS:-0}" -ne 1 ] && \
      [ -z "${SET_DEFAULT_MODEL:-}" ] && \
-     ! is_truthy "${RUN_SUITE:-0}" && \
      ! is_truthy "${INSTALL_EXTRAS:-0}" && \
      [ "${INIT_THREAD:-0}" -ne 1 ] && \
      [ "${PROVIDER_INTERACTIVE:-0}" -ne 1 ] && \
@@ -9778,56 +9952,33 @@ if [ -n "$SET_DEFAULT_MODEL" ]; then
   exit 0
 fi
 
-if is_truthy "${RUN_SUITE:-0}"; then
-  extras_base="${BASH4LLM_EXTRAS_DIR:-}"
-  extras_base="${extras_base%/}"
-  if [ -z "$extras_base" ]; then
-    log_error "SEC" "BASH4LLM_EXTRAS_DIR is empty; cannot verify test suite script"
-    exit "${BASH4LLM_ERR_SEC:-17}"
-  fi
-  suite_script="${extras_base}/test/run-all-tests.sh"
-  if [ -L "$suite_script" ] || { [ -e "$suite_script" ] && [ ! -f "$suite_script" ]; }; then
-    log_error "SEC" "Unsafe file type or symbolic link detected for test suite script: $suite_script"
-    exit "${BASH4LLM_ERR_SEC:-17}"
-  fi
-  if [ -f "$suite_script" ]; then
-    if [ ! -r "$suite_script" ]; then
-      log_error "SEC" "Test suite script is unreadable: $suite_script"
-      exit "${BASH4LLM_ERR_SEC:-17}"
-    fi
-    if ! verify_module_integrity "$suite_script" "vendor" "test/run-all-tests.sh"; then
-      log_error "SEC" "Test suite script failed integrity or Ed25519 signature validation: $suite_script"
-      exit "${BASH4LLM_ERR_SEC:-17}"
-    fi
-
-    if [ "${DEBUG:-0}" -eq 1 ]; then
-      log_info "TEST" "Executing verified master test suite: $suite_script"
-    fi
-
-    # Transparent Context Flag Forwarding (--no-color and --dry-run propagation)
-    suite_args=()
-    [ -n "${NO_COLOR:-}" ] && suite_args+=("--no-color")
-    [ "${DRY_RUN:-0}" -eq 1 ] && suite_args+=("--dry-run")
-    if [ "${#ARGS[@]}" -gt 0 ]; then
-      suite_args+=("${ARGS[@]}")
-    fi
-
-    exec bash "$suite_script" ${suite_args[@]+"${suite_args[@]}"}
-  else
-    log_error "TEST" "Master test suite script not found at: $suite_script"
-    log_error "TEST" "Please install optional extras using: $0 --install-extras"
-    exit "$BASH4LLM_ERR_TMP"
-  fi
-fi
-
 if is_truthy "${INSTALL_EXTRAS:-0}"; then
   SRC_DIR="${INSTALL_EXTRAS_SRC:-$LEGACY_EXTRAS_DIR}"
-  DEST_DIR="${CANONICAL_EXTRAS_DIR}"
+  DEST_DIR="${BASH4LLM_EXTRAS_DIR:-$CANONICAL_EXTRAS_DIR}"
   [ -n "$SRC_DIR" ] && [ "$SRC_DIR" != "/" ] && SRC_DIR="${SRC_DIR%/}"
-  [ -n "$DEST_DIR" ] && [ "$DEST_DIR" != "/" ] && DEST_DIR="${DEST_DIR%/}"
-  DEST_PARENT="$(dirname "$DEST_DIR")"
-  if [ -L "$SRC_DIR" ] || [ -L "$DEST_DIR" ] || [ -L "$DEST_PARENT" ]; then
-    log_error "SEC" "Extras source, destination, or parent path must not be a symbolic link"
+  if [ -z "$DEST_DIR" ]; then
+    log_error "SEC" "Extras destination directory must not be empty"
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  case "$DEST_DIR" in
+    *[[:cntrl:]]*)
+      log_error "SEC" "Extras destination contains control characters"
+      exit "${BASH4LLM_ERR_SEC:-17}"
+      ;;
+  esac
+  if [ "${BASH4LLM_PLAT_CYGWIN:-0}" -eq 1 ] && [[ "$DEST_DIR" =~ ^//[^/] ]]; then
+    log_error "SEC" "UNC extras destination is not allowed on Cygwin: ${DEST_DIR}"
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  while [ "$DEST_DIR" != "/" ] && [ "${DEST_DIR%/}" != "$DEST_DIR" ]; do
+    DEST_DIR="${DEST_DIR%/}"
+  done
+  if [ "$DEST_DIR" = "/" ]; then
+    log_error "SEC" "Extras destination must not be filesystem root"
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if [ -L "$SRC_DIR" ] || [ -L "$DEST_DIR" ]; then
+    log_error "SEC" "Extras source or destination path must not be a symbolic link"
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
   _src_vns=0
@@ -9842,10 +9993,60 @@ if is_truthy "${INSTALL_EXTRAS:-0}"; then
     log_error "SEC" "Extras source path verification failed: ${SRC_DIR}"
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
-  if ! _verify_path_no_symlinks "$DEST_PARENT" 1 || ! _verify_path_no_symlinks "$DEST_DIR" 1; then
-    log_error "SEC" "Extras destination or parent path contains a symbolic link or is unverifiable: ${DEST_DIR}"
+  if ! _verify_path_no_symlinks "$DEST_DIR" 1; then
+    log_error "SEC" "Extras destination path contains a symbolic link or is unverifiable: ${DEST_DIR}"
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
+  DEST_CANON="$(_resolve_path_no_dotdot "$DEST_DIR" || true)"
+  B4L_DIR_CANON="$(_resolve_path_no_dotdot "$BASH4LLM_DIR" || true)"
+  if [ -z "$DEST_CANON" ] || [ -z "$B4L_DIR_CANON" ] || _is_forbidden_tmp_root "$DEST_CANON"; then
+    log_error "SEC" "Extras destination is invalid, contains '..', or resides in a forbidden temp root: ${DEST_DIR}"
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  # Policy 5A: --install-extras writes strictly inside BASH4LLM_DIR (external read-only stays allowed).
+  case "$DEST_CANON" in
+    "${B4L_DIR_CANON}/"*) ;;
+    *)
+      log_error "SEC" "BASH4LLM_EXTRAS_DIR must reside strictly inside BASH4LLM_DIR for --install-extras: ${DEST_CANON}"
+      exit "${BASH4LLM_ERR_SEC:-17}"
+      ;;
+  esac
+  if [ -e "$DEST_CANON" ] && [ ! -d "$DEST_CANON" ]; then
+    log_error "SEC" "Extras destination exists and is not a directory: ${DEST_CANON}"
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  DEST_DIR="$DEST_CANON"
+  DEST_PARENT="$(dirname -- "$DEST_DIR")"
+  if [ -L "$DEST_PARENT" ] || ! _verify_path_no_symlinks "$DEST_PARENT" 1; then
+    log_error "SEC" "Extras destination parent contains a symbolic link or is unverifiable: ${DEST_PARENT}"
+    exit "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  for _ie_mdir in \
+    "${BASH4LLM_CONFIG_DIR:-}" \
+    "${BASH4LLM_MODELS_DIR:-}" \
+    "${BASH4LLM_TEMPLATES_DIR:-}" \
+    "${BASH4LLM_HISTORY_DIR:-}" \
+    "${BASH4LLM_TMPDIR:-}" \
+    "${BASH4LLM_RUN_DIR:-}" \
+    "${BASH4LLM_LOCKS_DIR:-}" \
+    "${BASH4LLM_LOCAL_EXTRAS_DIR:-}"; do
+    [ -n "$_ie_mdir" ] || continue
+    _ie_mc="$(_resolve_path_no_dotdot "$_ie_mdir" || true)"
+    [ -n "$_ie_mc" ] || continue
+    case "$DEST_CANON" in
+      "$_ie_mc"|"${_ie_mc}/"*)
+        log_error "SEC" "Extras destination collides with managed directory (${_ie_mc}): ${DEST_CANON}"
+        exit "${BASH4LLM_ERR_SEC:-17}"
+        ;;
+    esac
+    case "$_ie_mc" in
+      "${DEST_CANON}/"*)
+        log_error "SEC" "Extras destination contains managed directory (${_ie_mc}): ${DEST_CANON}"
+        exit "${BASH4LLM_ERR_SEC:-17}"
+        ;;
+    esac
+  done
+  unset _ie_mdir _ie_mc
   SRC_BASE=""
   DEST_BASE=""
   [ -d "$SRC_DIR" ] && SRC_BASE="$(cd "$SRC_DIR" >/dev/null 2>&1 && pwd -P || true)"
@@ -9854,6 +10055,8 @@ if is_truthy "${INSTALL_EXTRAS:-0}"; then
   elif [ -d "$DEST_PARENT" ]; then
     PARENT_DEST="$(cd "$DEST_PARENT" >/dev/null 2>&1 && pwd -P || true)"
     [ -n "$PARENT_DEST" ] && DEST_BASE="${PARENT_DEST%/}/${DEST_DIR##*/}"
+  else
+    DEST_BASE="$DEST_CANON"
   fi
   if [ -z "$SRC_BASE" ] || [ ! -d "$SRC_BASE" ]; then
     log_error "EXTRAS" "Source directory does not exist or is invalid: ${SRC_DIR}"
@@ -9863,6 +10066,12 @@ if is_truthy "${INSTALL_EXTRAS:-0}"; then
     case "$DEST_BASE" in
       "$SRC_BASE"|"$SRC_BASE"/*)
         log_error "EXTRAS" "Install source cannot equal or contain destination: ${SRC_BASE}"
+        exit "$BASH4LLM_ERR_TMP"
+        ;;
+    esac
+    case "$SRC_BASE" in
+      "$DEST_BASE"/*)
+        log_error "EXTRAS" "Install destination cannot contain source: ${DEST_BASE}"
         exit "$BASH4LLM_ERR_TMP"
         ;;
     esac
