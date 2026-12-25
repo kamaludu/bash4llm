@@ -6201,47 +6201,51 @@ if [ -n "${PROVIDER_API_ENV_groq:-}" ]; then
   unset _g_env_rc _g_env_var 2>/dev/null || true
 fi
 
-buildpayload_groq() {
-  local tmp_payload="" stream_json="" model_from_file="" payload_size=0 staged_b64="" tmp_b64=""
-  local f_msgs="" f_msgs_tmp="" f_content="" f_sys=""
+# ======================================
+# Shared provider-neutral runtime helpers (P-NEUTRAL / API v1 compatible)
+# ======================================
 
-  tmp_payload="$(_mktemp_in_dir "$RUN_TMPDIR" payload.XXXXXX.json 2>/dev/null || _tmpf file "$RUN_TMPDIR" payload.json)"
-
-  if is_truthy "${STREAM_MODE:-0}"; then
-    stream_json=true
-  else
-    stream_json=false
+# Resolves provider API key into <out_var> without exposing secret on stdout.
+# Honors PROVIDER_API_ENV_<prov> via _resolve_provider_api_env_var; never reads BASH4LLM_API_KEY.
+# Return codes: 0=found, 10=missing, 1=invalid args, 17=disallowed env name.
+_b4l_provider_resolve_key() {
+  local prov="${1:-}" out_var="${2:-}" envvar="" custom_env="" _rpae_rc=0 val=""
+  if [ -z "$prov" ] || [[ ! "$out_var" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+    return 1
   fi
-  case "${stream_json:-}" in
-    true|false) ;;
-    1) stream_json=true ;;
-    0) stream_json=false ;;
-    *) stream_json=false ;;
-  esac
+  envvar="$(provider_api_env_var_name "$prov")"
+  custom_env="$(_resolve_provider_api_env_var "$prov")" || _rpae_rc=$?
+  if [ "$_rpae_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+    printf -v "$out_var" '%s' ""
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if [ "$_rpae_rc" -eq 0 ] && [ -n "$custom_env" ] && [ "$custom_env" != "$envvar" ] && declare -p "$custom_env" >/dev/null 2>&1; then
+    envvar="$custom_env"
+  fi
+  if declare -p "$envvar" >/dev/null 2>&1; then
+    val="${!envvar:-}"
+  fi
+  printf -v "$out_var" '%s' "$val"
+  [ -n "$val" ] || return "${BASH4LLM_ERR_NO_API_KEY:-10}"
+  return 0
+}
 
-  if [[ ! "${TEMPERATURE:-}" =~ ^(0|[1-9][0-9]*)([.][0-9]+)?$ ]]; then
-    rm -f -- "$tmp_payload" 2>/dev/null || true
-    log_error "ARGS" "Invalid TEMPERATURE value: ${TEMPERATURE:-}"
+# Collects and validates a non-empty messages JSON array into <out_msgs_file>.
+# Never treats JSON_INPUT or MESSAGES_JSON as file paths; uses --rawfile for large inputs.
+# Also populates MODEL from BUILD_MESSAGES_FILE if MODEL is currently empty.
+_b4l_provider_collect_messages() {
+  local f_msgs="${1:-}" f_msgs_tmp="" f_content="" f_sys="" model_from_file=""
+  [ -n "$f_msgs" ] && [ ! -L "$f_msgs" ] || return "${BASH4LLM_ERR_TMP:-15}"
+  if [ -z "${RUN_TMPDIR:-}" ] || [ ! -d "$RUN_TMPDIR" ]; then
     return "${BASH4LLM_ERR_TMP:-15}"
   fi
-  TURE="$TEMPERATURE"
-
-  if [[ ! "${MAX_TOKENS:-}" =~ ^[1-9][0-9]{0,17}$ ]]; then
-    rm -f -- "$tmp_payload" 2>/dev/null || true
-    log_error "ARGS" "Invalid MAX_TOKENS value: ${MAX_TOKENS:-}"
-    return "${BASH4LLM_ERR_TMP:-15}"
-  fi
-
-  f_msgs="$(_tmpf file "$RUN_TMPDIR" bp.msgs 2>/dev/null)" || { rm -f -- "$tmp_payload" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
 
   if [ -n "${JSON_INPUT:-}" ]; then
     if ! printf '%s' "$JSON_INPUT" | _run_clean_env jq -s -e 'length == 1 and (.[0] | type == "object")' >/dev/null 2>&1; then
-      rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
       log_error "PARSE" "Malformed or non-object JSON_INPUT"
       return "${BASH4LLM_ERR_PARSE:-13}"
     fi
     if printf '%s' "$JSON_INPUT" | _run_clean_env jq -e 'type == "object" and ([keys[] | ascii_downcase] | index("api_key") != null)' >/dev/null 2>&1; then
-      rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
       log_error "SEC" "Rejected JSON_INPUT containing forbidden top-level api_key field"
       return "${BASH4LLM_ERR_SEC:-17}"
     fi
@@ -6257,7 +6261,6 @@ buildpayload_groq() {
           )
         )
       ' > "$f_msgs" 2>/dev/null || [ ! -s "$f_msgs" ]; then
-        rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
         log_error "PARSE" "JSON_INPUT messages must be a non-empty array of valid message objects"
         return "${BASH4LLM_ERR_PARSE:-13}"
       fi
@@ -6271,7 +6274,6 @@ buildpayload_groq() {
           empty
         end
       ' > "$f_msgs" 2>/dev/null || [ ! -s "$f_msgs" ]; then
-        rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
         log_error "PARSE" "JSON_INPUT requires a non-empty messages array or non-empty string content/prompt"
         return "${BASH4LLM_ERR_PARSE:-13}"
       fi
@@ -6290,7 +6292,6 @@ buildpayload_groq() {
         )
       ))
     ' >/dev/null 2>&1; then
-      rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
       log_error "PARSE" "MESSAGES_JSON must be a non-empty array of valid message objects"
       return "${BASH4LLM_ERR_PARSE:-13}"
     fi
@@ -6299,67 +6300,63 @@ buildpayload_groq() {
 
   if [ -n "${BUILD_MESSAGES_FILE:-}" ]; then
     if [ -L "${BUILD_MESSAGES_FILE}" ] || { [ -e "${BUILD_MESSAGES_FILE}" ] && [ ! -f "${BUILD_MESSAGES_FILE}" ]; } || ! _verify_path_no_symlinks "${BUILD_MESSAGES_FILE}" 1; then
-      rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
       log_error "SEC" "Symbolic link, unverifiable, or non-regular BUILD_MESSAGES_FILE rejected: ${BUILD_MESSAGES_FILE}"
       return "${BASH4LLM_ERR_SEC:-17}"
     fi
   fi
 
   if [ ! -s "$f_msgs" ] && [ -n "${BUILD_MESSAGES_FILE:-}" ] && is_valid_json_file "${BUILD_MESSAGES_FILE}"; then
-    f_msgs_tmp="$(_tmpf file "$RUN_TMPDIR" bp.mtmp 2>/dev/null)" || { rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    f_msgs_tmp="$(_tmpf file "$RUN_TMPDIR" bp.mtmp 2>/dev/null)" || return "${BASH4LLM_ERR_TMP:-15}"
     _run_clean_env jq -c '.messages // []' "$BUILD_MESSAGES_FILE" > "$f_msgs_tmp" 2>/dev/null || : > "$f_msgs_tmp"
     if _run_clean_env jq -e 'type=="array" and (length>0)' "$f_msgs_tmp" >/dev/null 2>&1; then
       if [ -n "${CONTENT:-}" ]; then
-        f_content="$(_tmpf file "$RUN_TMPDIR" bp.cnt 2>/dev/null)" || { rm -f -- "$tmp_payload" "$f_msgs" "$f_msgs_tmp" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+        f_content="$(_tmpf file "$RUN_TMPDIR" bp.cnt 2>/dev/null)" || { rm -f -- "$f_msgs_tmp" 2>/dev/null || true; return "${BASH4LLM_ERR_TMP:-15}"; }
         printf '%s' "$CONTENT" > "$f_content"
         if ! _run_clean_env jq -c --rawfile content "$f_content" '. + [{role:"user", content:$content}]' "$f_msgs_tmp" > "$f_msgs" 2>/dev/null; then
-          rm -f -- "$tmp_payload" "$f_msgs" "$f_msgs_tmp" "$f_content" 2>/dev/null || true
+          rm -f -- "$f_msgs_tmp" "$f_content" 2>/dev/null || true
           log_error "PARSE" "Failed to append content to BUILD_MESSAGES_FILE"
           return "${BASH4LLM_ERR_PARSE:-13}"
         fi
-        rm -f -- "$f_content" 2>/dev/null || true; f_content=""
+        rm -f -- "$f_content" 2>/dev/null || true
       else
-        mv -f -- "$f_msgs_tmp" "$f_msgs" 2>/dev/null || { rm -f -- "$tmp_payload" "$f_msgs" "$f_msgs_tmp" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+        if ! mv -f -- "$f_msgs_tmp" "$f_msgs" 2>/dev/null; then
+          rm -f -- "$f_msgs_tmp" 2>/dev/null || true
+          return "${BASH4LLM_ERR_TMP:-15}"
+        fi
       fi
     fi
-    rm -f -- "$f_msgs_tmp" 2>/dev/null || true; f_msgs_tmp=""
+    rm -f -- "$f_msgs_tmp" 2>/dev/null || true
   fi
 
   if [ ! -s "$f_msgs" ] && [ -n "${CONTENT:-}" ]; then
-    f_content="$(_tmpf file "$RUN_TMPDIR" bp.cnt 2>/dev/null)" || { rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    f_content="$(_tmpf file "$RUN_TMPDIR" bp.cnt 2>/dev/null)" || return "${BASH4LLM_ERR_TMP:-15}"
     printf '%s' "$CONTENT" > "$f_content"
     if ! _run_clean_env jq -c -n --rawfile content "$f_content" '[{role:"user",content:$content}]' > "$f_msgs" 2>/dev/null; then
-      rm -f -- "$tmp_payload" "$f_msgs" "$f_content" 2>/dev/null || true
+      rm -f -- "$f_content" 2>/dev/null || true
       return "${BASH4LLM_ERR_PARSE:-13}"
     fi
-    rm -f -- "$f_content" 2>/dev/null || true; f_content=""
+    rm -f -- "$f_content" 2>/dev/null || true
   fi
 
   if [ ! -s "$f_msgs" ] || ! _run_clean_env jq -e 'type=="array" and (length>0)' "$f_msgs" >/dev/null 2>&1; then
-    rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
     log_error "PARSE" "No valid non-empty messages array available for payload"
     return "${BASH4LLM_ERR_PARSE:-13}"
   fi
 
   if [ -n "${SYSTEM_PROMPT:-}" ]; then
-    f_sys="$(_tmpf file "$RUN_TMPDIR" bp.sys 2>/dev/null)" || { rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
-    f_msgs_tmp="$(_tmpf file "$RUN_TMPDIR" bp.mtmp 2>/dev/null)" || { rm -f -- "$tmp_payload" "$f_msgs" "$f_sys" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    f_sys="$(_tmpf file "$RUN_TMPDIR" bp.sys 2>/dev/null)" || return "${BASH4LLM_ERR_TMP:-15}"
+    f_msgs_tmp="$(_tmpf file "$RUN_TMPDIR" bp.mtmp 2>/dev/null)" || { rm -f -- "$f_sys" 2>/dev/null || true; return "${BASH4LLM_ERR_TMP:-15}"; }
     printf '%s' "$SYSTEM_PROMPT" > "$f_sys"
     if ! _run_clean_env jq -c --rawfile sys "$f_sys" '[{role:"system", content:$sys}] + .' "$f_msgs" > "$f_msgs_tmp" 2>/dev/null || [ ! -s "$f_msgs_tmp" ]; then
-      rm -f -- "$tmp_payload" "$f_msgs" "$f_msgs_tmp" "$f_sys" 2>/dev/null || true
+      rm -f -- "$f_msgs_tmp" "$f_sys" 2>/dev/null || true
       log_error "PARSE" "Failed to prepend SYSTEM_PROMPT to messages"
       return "${BASH4LLM_ERR_PARSE:-13}"
     fi
-    mv -f -- "$f_msgs_tmp" "$f_msgs" 2>/dev/null || { rm -f -- "$tmp_payload" "$f_msgs" "$f_msgs_tmp" "$f_sys" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
-    rm -f -- "$f_sys" "$f_msgs_tmp" 2>/dev/null || true; f_sys=""; f_msgs_tmp=""
-  fi
-
-  if [ -z "${MODEL:-}" ] && [ -n "${BUILD_MESSAGES_FILE:-}" ]; then
-    if [ -L "${BUILD_MESSAGES_FILE}" ] || { [ -e "${BUILD_MESSAGES_FILE}" ] && [ ! -f "${BUILD_MESSAGES_FILE}" ]; }; then
-      rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
-      log_error "SEC" "Symbolic link or non-regular BUILD_MESSAGES_FILE rejected: ${BUILD_MESSAGES_FILE}"
-      return "${BASH4LLM_ERR_SEC:-17}"
+    if ! mv -f -- "$f_msgs_tmp" "$f_msgs" 2>/dev/null; then
+      rm -f -- "$f_msgs_tmp" "$f_sys" 2>/dev/null || true
+      return "${BASH4LLM_ERR_TMP:-15}"
     fi
+    rm -f -- "$f_sys" 2>/dev/null || true
   fi
 
   if [ -z "${MODEL:-}" ] && [ -n "${BUILD_MESSAGES_FILE:-}" ] && is_valid_json_file "${BUILD_MESSAGES_FILE}"; then
@@ -6372,32 +6369,28 @@ buildpayload_groq() {
     fi
   fi
 
-  if ! _run_clean_env jq -n --arg model "${MODEL:-}" --argjson stream "$stream_json" --arg ture "$TEMPERATURE" --arg max_tokens "$MAX_TOKENS" \
-       --slurpfile _msgs "$f_msgs" \
-       '{model:$model, stream:$stream, temperature:($ture|tonumber), max_tokens:($max_tokens|tonumber), messages:$_msgs[0] }' >"$tmp_payload" 2>/dev/null; then
-    log_error "PAYLOAD" "jq failed to build payload; tmp_payload not created"
-    rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
-    return "$BASH4LLM_ERR_TMP"
-  fi
-  rm -f -- "$f_msgs" 2>/dev/null || true; f_msgs=""
+  return 0
+}
 
-  if [ ! -s "$tmp_payload" ]; then
-    log_error "PAYLOAD" "tmp_payload is empty after jq; aborting"
-    rm -f "$tmp_payload" 2>/dev/null || true
-    return "$BASH4LLM_ERR_TMP"
+# Validates final JSON payload file, optionally stages it as base64, and exports PAYLOAD.
+_b4l_provider_finalize_payload() {
+  local tmp_payload="${1:-}" use_stage="${2:-1}" payload_size=0 staged_b64="" tmp_b64=""
+  if [ -z "$tmp_payload" ] || [ -L "$tmp_payload" ] || [ ! -s "$tmp_payload" ] || ! is_valid_json_file "$tmp_payload"; then
+    log_error "PAYLOAD" "tmp_payload is missing, empty, or invalid JSON; aborting"
+    [ -n "$tmp_payload" ] && [ ! -L "$tmp_payload" ] && rm -f -- "$tmp_payload" 2>/dev/null || true
+    return "${BASH4LLM_ERR_TMP:-15}"
   fi
 
   if [ "${DEBUG:-0}" -eq 1 ]; then
-    payload_size=$(_run_clean_env wc -c < "$tmp_payload" 2>/dev/null || echo 0)
+    payload_size="$(_run_clean_env wc -c < "$tmp_payload" 2>/dev/null || echo 0)"
     log_info "PAYLOAD" "tmp_payload path: $tmp_payload size=${payload_size}B summary=$(_redact_payload_summary < "$tmp_payload")"
   fi
 
-  staged_b64=""
-  if type stage_b64 >/dev/null 2>&1; then
+  if [ "$use_stage" = "1" ] && type stage_b64 >/dev/null 2>&1; then
     tmp_b64="${tmp_payload}.b64"
     if stage_b64 "$tmp_b64" < "$tmp_payload" 2>/dev/null; then
       staged_b64="$tmp_b64"
-      rm -f "$tmp_payload" 2>/dev/null || true
+      rm -f -- "$tmp_payload" 2>/dev/null || true
       if [ "${DEBUG:-0}" -eq 1 ]; then
         log_info "PAYLOAD" "Created base64-staged payload: $staged_b64"
       fi
@@ -6405,7 +6398,7 @@ buildpayload_groq() {
       if [ "${DEBUG:-0}" -eq 1 ]; then
         log_warn "PAYLOAD" "stage_b64 failed; using raw JSON payload"
       fi
-      rm -f "$tmp_b64" 2>/dev/null || true
+      rm -f -- "$tmp_b64" 2>/dev/null || true
     fi
   fi
 
@@ -6418,14 +6411,59 @@ buildpayload_groq() {
   return 0
 }
 
-# --------------------------------------------------
-# Function: call_api_groq
-# Purpose:  Synchronous HTTP API call securing Bearer token from process list.
-# --------------------------------------------------
-call_api_groq() {
-  local provider_url="${BASH4LLM_PROVIDER_URL:-}"
-  local api_key="${GROQ_API_KEY:-}"
-  local http_code="" rc=0 payload_dec="" tmp_resp="" tmp_err=""
+# Builds a hardened OpenAI-compatible chat completions payload and exports PAYLOAD.
+_b4l_provider_build_payload_openai() {
+  local use_stage="${1:-1}" tmp_payload="" stream_json=false f_msgs="" cm_rc=0
+
+  if is_truthy "${STREAM_MODE:-0}"; then stream_json=true; else stream_json=false; fi
+
+  if [[ ! "${TEMPERATURE:-}" =~ ^(0|[1-9][0-9]*)([.][0-9]+)?$ ]]; then
+    log_error "ARGS" "Invalid TEMPERATURE value: ${TEMPERATURE:-}"
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+  TURE="$TEMPERATURE"
+
+  if [[ ! "${MAX_TOKENS:-}" =~ ^[1-9][0-9]{0,17}$ ]]; then
+    log_error "ARGS" "Invalid MAX_TOKENS value: ${MAX_TOKENS:-}"
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+
+  tmp_payload="$(_mktemp_in_dir "$RUN_TMPDIR" payload.XXXXXX.json 2>/dev/null || _tmpf file "$RUN_TMPDIR" payload.json)" || return "${BASH4LLM_ERR_TMP:-15}"
+  f_msgs="$(_tmpf file "$RUN_TMPDIR" bp.msgs 2>/dev/null)" || { rm -f -- "$tmp_payload" 2>/dev/null || true; return "${BASH4LLM_ERR_TMP:-15}"; }
+
+  _b4l_provider_collect_messages "$f_msgs" || cm_rc=$?
+  if [ "$cm_rc" -ne 0 ]; then
+    rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
+    return "$cm_rc"
+  fi
+
+  if ! _run_clean_env jq -n --arg model "${MODEL:-}" --argjson stream "$stream_json" --arg ture "$TEMPERATURE" --arg max_tokens "$MAX_TOKENS" \
+       --slurpfile _msgs "$f_msgs" \
+       '{model:$model, stream:$stream, temperature:($ture|tonumber), max_tokens:($max_tokens|tonumber), messages:$_msgs[0] }' >"$tmp_payload" 2>/dev/null; then
+    log_error "PAYLOAD" "jq failed to build payload; tmp_payload not created"
+    rm -f -- "$tmp_payload" "$f_msgs" 2>/dev/null || true
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+  rm -f -- "$f_msgs" 2>/dev/null || true
+
+  _b4l_provider_finalize_payload "$tmp_payload" "$use_stage"
+}
+
+# Executes a synchronous POST API call via _exec_curl_secure with optional jq response adapter.
+# Usage: _b4l_provider_call_sync <url> <auth> [resp_transform_jq] [-- <extra_curl_opts...>]
+_b4l_provider_call_sync() {
+  local provider_url="${1:-}" api_key="${2:-}" resp_transform_jq="${3:-}"
+  local http_code="" rc=0 payload_dec="" tmp_resp="" tmp_err="" tmp_conv=""
+  local -a extra_opts=() extra_w_opts=()
+
+  if [ "$#" -ge 3 ]; then shift 3; else shift "$#"; fi
+  if [ "${1:-}" = "--" ]; then
+    shift
+    extra_opts=("$@")
+  elif [ "$#" -gt 0 ]; then
+    log_error "ARGS" "_b4l_provider_call_sync: extra curl options must follow '--'"
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
 
   if ! enforce_network_policy >/dev/null 2>&1; then
     if is_truthy "${DRY_RUN:-0}" || is_truthy "${BASH4LLM_SKIP_NETWORK:-0}"; then
@@ -6444,49 +6482,66 @@ call_api_groq() {
     return "$BASH4LLM_ERR_API"
   fi
 
-  payload_dec="$PAYLOAD"
-  if [[ "$PAYLOAD" == *.b64 ]]; then
+  payload_dec="${PAYLOAD:-}"
+  if [[ "$payload_dec" == *.b64 ]]; then
     payload_dec="$(_tmpf file "$RUN_TMPDIR" payload.dec 2>/dev/null)" || return "$BASH4LLM_ERR_TMP"
     if ! b64decode < "$PAYLOAD" > "$payload_dec" 2>/dev/null; then
       log_error "B64DECODE" "Failed to decode staging payload"
-      rm -f "$payload_dec" 2>/dev/null || true
+      rm -f -- "$payload_dec" 2>/dev/null || true
       return "$BASH4LLM_ERR_TMP"
     fi
     if [ ! -s "$payload_dec" ] || ! _run_clean_env jq -e 'type == "object"' "$payload_dec" >/dev/null 2>&1; then
       log_error "B64DECODE" "Decoded staging payload is empty or invalid JSON object"
-      rm -f "$payload_dec" 2>/dev/null || true
+      rm -f -- "$payload_dec" 2>/dev/null || true
       return "$BASH4LLM_ERR_PARSE"
     fi
   fi
 
-  tmp_resp="$(_tmpf file "$RUN_TMPDIR" resp.tmp 2>/dev/null)" || { [ "$payload_dec" != "$PAYLOAD" ] && rm -f "$payload_dec" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
-  tmp_err="$(_tmpf file "$RUN_TMPDIR" err.tmp 2>/dev/null)" || { rm -f "$tmp_resp" 2>/dev/null || true; [ "$payload_dec" != "$PAYLOAD" ] && rm -f "$payload_dec" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+  tmp_resp="$(_tmpf file "$RUN_TMPDIR" resp.tmp 2>/dev/null)" || { [ "$payload_dec" != "${PAYLOAD:-}" ] && rm -f -- "$payload_dec" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+  tmp_err="$(_tmpf file "$RUN_TMPDIR" err.tmp 2>/dev/null)" || { rm -f -- "$tmp_resp" 2>/dev/null || true; [ "$payload_dec" != "${PAYLOAD:-}" ] && rm -f -- "$payload_dec" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
 
   if [ "${DEBUG:-0}" -eq 1 ]; then
     log_info "CURL" "POST -> $provider_url"
   fi
 
   _B4L_LAST_HTTP_CODE=0
-  local -a extra_w_opts=(-w "%{http_code}")
+  extra_w_opts=(-w "%{http_code}")
+  if [ "${#extra_opts[@]}" -gt 0 ]; then
+    extra_w_opts+=("${extra_opts[@]}")
+  fi
   rc=0
   http_code="$(_exec_curl_secure "POST" "$provider_url" "$api_key" "$payload_dec" "$tmp_resp" "$tmp_err" 0 "${extra_w_opts[@]}")" || rc=$?
   if [[ "$http_code" =~ ^[0-9]{3}$ ]]; then
     _B4L_LAST_HTTP_CODE="$((10#$http_code))"
   fi
 
-  if [ "$payload_dec" != "$PAYLOAD" ]; then
-    rm -f "$payload_dec" 2>/dev/null || true
+  if [ "$payload_dec" != "${PAYLOAD:-}" ]; then
+    rm -f -- "$payload_dec" 2>/dev/null || true
   fi
 
   if [ "$rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
-    rm -f "$tmp_resp" "$tmp_err" 2>/dev/null || true
+    rm -f -- "$tmp_resp" "$tmp_err" 2>/dev/null || true
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
   if [ "$rc" -ne 0 ]; then
     log_error "CURL" "Network call failed with code $rc"
-    cat "$tmp_err" >> "$ERRF" 2>/dev/null || true
-    rm -f "$tmp_resp" "$tmp_err" 2>/dev/null || true
+    if [ -n "${ERRF:-}" ] && [ ! -L "$ERRF" ] && [ -s "$tmp_err" ]; then
+      cat -- "$tmp_err" >> "$ERRF" 2>/dev/null || true
+    fi
+    rm -f -- "$tmp_resp" "$tmp_err" 2>/dev/null || true
     return "$BASH4LLM_ERR_CURL_FAILED"
+  fi
+
+  if [ -n "$resp_transform_jq" ] && [[ "$http_code" =~ ^[0-9]{3}$ ]] && [ "$((10#$http_code))" -ge 200 ] && [ "$((10#$http_code))" -lt 300 ] && [ -s "$tmp_resp" ] && is_valid_json_file "$tmp_resp"; then
+    tmp_conv="$(_tmpf file "$RUN_TMPDIR" resp.conv 2>/dev/null || true)"
+    if [ -n "$tmp_conv" ]; then
+      if _run_clean_env jq -c "$resp_transform_jq" "$tmp_resp" > "$tmp_conv" 2>/dev/null && [ -s "$tmp_conv" ] && _run_clean_env jq -e . "$tmp_conv" >/dev/null 2>&1; then
+        chmod 600 "$tmp_conv" 2>/dev/null || true
+        mv -f -- "$tmp_conv" "$tmp_resp" 2>/dev/null || rm -f -- "$tmp_conv" 2>/dev/null || true
+      else
+        rm -f -- "$tmp_conv" 2>/dev/null || true
+      fi
+    fi
   fi
 
   if [ -s "$tmp_resp" ]; then
@@ -6516,13 +6571,31 @@ call_api_groq() {
   return 0
 }
 
-# --------------------------------------------------
-# Function: call_api_streaming_groq
-# Purpose:  Execute SSE streaming API call securing Bearer token from process list.
-# --------------------------------------------------
-call_api_streaming_groq() {
-  local tmp_payload="" provider_url="" resp_raw="" resp_lines="" resp_valid="" resp_chunks="" resp_tmp="" rc=0 now_ts="" decoded_payload="" finish_reason="" req_id="" edgecase=0 send_payload="" http_code="" resp_json_tmp="" api_json=""
-  local curl_err_log="" _line="" api_key="" custom_key_var=""
+# Executes a hardened SSE streaming POST call supporting Mode A (bounded 20 MiB tee)
+# and Mode B (bounded 10 MiB buffer + head -c + syntax/SML/regex validation).
+# Usage: _b4l_provider_call_streaming <url> <auth> <jq_mode_b> <jq_san_a> <jq_raw_a> <jq_err_scan> <jq_synth> [-- <extra_curl_opts...>]
+_b4l_provider_call_streaming() {
+  local provider_url="${1:-}" api_key="${2:-}"
+  local jq_mode_b="${3:-}" jq_san_a="${4:-}" jq_raw_a="${5:-}" jq_err_scan="${6:-}" jq_synth="${7:-}"
+  local tmp_payload="" resp_raw="" resp_lines="" resp_valid="" resp_chunks="" resp_tmp="" rc=0 now_ts="" decoded_payload="" finish_reason="" req_id="" edgecase=0 send_payload="" http_code="" resp_json_tmp="" api_json=""
+  local curl_err_log="" hdr_dump="" http_num=0 rc_tee=0 rc_jq=0 rc_san=0 rc_dm=0 rc_head=0
+  local mode_b=0 mode_b_limit=10485760 stream_buf="" err_flag="" buf_size=0
+  local raw_stream_limit="${BASH4LLM_MAX_STREAM_RAW_BYTES:-20971520}" raw_cap=""
+  local -a pipe_rc=() hdr_opts=() extra_opts=()
+
+  if [ "$#" -ge 7 ]; then shift 7; else shift "$#"; fi
+  if [ "${1:-}" = "--" ]; then
+    shift
+    extra_opts=("$@")
+  elif [ "$#" -gt 0 ]; then
+    log_error "ARGS" "_b4l_provider_call_streaming: extra curl options must follow '--'"
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+
+  if [ -z "$jq_mode_b" ] || [ -z "$jq_san_a" ] || [ -z "$jq_raw_a" ] || [ -z "$jq_err_scan" ] || [ -z "$jq_synth" ]; then
+    log_error "ARGS" "_b4l_provider_call_streaming: all 5 jq filter parameters are required"
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
 
   if { is_truthy "${VALIDATE_SML:-0}" || [ -n "${VALIDATE_REGEX:-}" ]; } && ! _has_head_c_bin; then
     log_error "TMP" "Mode B streaming validation (--stream with --validate-sml/--validate-regex) requires a 'head -c' compatible binary (head or ghead; on OpenBSD install coreutils)."
@@ -6541,20 +6614,8 @@ call_api_streaming_groq() {
     return "$BASH4LLM_ERR_CURL_FAILED"
   fi
 
-  if [ -n "${PROVIDER_API_ENV_groq:-}" ]; then
-    local _cs_var="" _cs_rc=0
-    _cs_var="$(_resolve_provider_api_env_var "groq")" || _cs_rc=$?
-    if [ "$_cs_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
-      return "${BASH4LLM_ERR_SEC:-17}"
-    fi
-    if [ "$_cs_rc" -eq 0 ] && [ -n "$_cs_var" ] && declare -p "$_cs_var" >/dev/null 2>&1; then
-      GROQ_API_KEY="${!_cs_var:-}"
-    fi
-  fi
-  
-  api_key="${GROQ_API_KEY:-}"
   if [ -z "$api_key" ]; then
-    log_error "APIKEY" "GROQ_API_KEY is not set."
+    log_error "APIKEY" "API key is not set for streaming call."
     return "$BASH4LLM_ERR_NO_API_KEY"
   fi
 
@@ -6571,12 +6632,6 @@ call_api_streaming_groq() {
     return 1
   fi
 
-  local _surl_rc=0
-  resolve_provider_url "${PROVIDER:-}" >/dev/null || _surl_rc=$?
-  if [ "$_surl_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
-    return "${BASH4LLM_ERR_SEC:-17}"
-  fi
-  provider_url="${BASH4LLM_PROVIDER_URL:-}"
   if [ -z "${provider_url:-}" ]; then
     log_error "CALL_STREAM" "No provider URL set."
     return 1
@@ -6587,31 +6642,27 @@ call_api_streaming_groq() {
   resp_valid="$(_tmpf file "$RUN_TMPDIR" resp.valid.jsons 2>/dev/null)"
   resp_chunks="$(_tmpf file "$RUN_TMPDIR" resp.chunks.json 2>/dev/null)"
   curl_err_log="$(_tmpf file "$RUN_TMPDIR" curl_stream.err 2>/dev/null)"
-  local hdr_dump="" http_num=0 rc_tee=0 rc_jq=0 rc_san=0 rc_dm=0 rc_head=0
-  local mode_b=0 mode_b_limit=10485760 stream_buf="" err_flag="" buf_size=0
-  local raw_stream_limit="${BASH4LLM_MAX_STREAM_RAW_BYTES:-20971520}" raw_cap=""
   [[ "$raw_stream_limit" =~ ^[1-9][0-9]*$ ]] || raw_stream_limit=20971520
-  local -a pipe_rc=() hdr_opts=()
   if is_truthy "${VALIDATE_SML:-0}" || [ -n "${VALIDATE_REGEX:-}" ]; then
     mode_b=1
   fi
   hdr_dump="$(_tmpf file "$RUN_TMPDIR" curl_stream.hdr 2>/dev/null)"
-  raw_cap="$(_tmpf file "$RUN_TMPDIR" resp.rawcap 2>/dev/null)" || { rm -f "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+  raw_cap="$(_tmpf file "$RUN_TMPDIR" resp.rawcap 2>/dev/null)" || { rm -f -- "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
   if [ "$mode_b" -eq 1 ]; then
-    stream_buf="$(_tmpf file "$RUN_TMPDIR" resp.buf 2>/dev/null)" || { rm -f "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
-    err_flag="$(_tmpf file "$RUN_TMPDIR" resp.errflag 2>/dev/null)" || { rm -f "$stream_buf" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    stream_buf="$(_tmpf file "$RUN_TMPDIR" resp.buf 2>/dev/null)" || { rm -f -- "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    err_flag="$(_tmpf file "$RUN_TMPDIR" resp.errflag 2>/dev/null)" || { rm -f -- "$stream_buf" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
   fi
 
   decoded_payload="$(_tmpf file "$RUN_TMPDIR" payload.dec 2>/dev/null)" || true
   if [[ "$tmp_payload" == *.b64 ]]; then
     if ! b64decode < "$tmp_payload" > "$decoded_payload" 2>"$curl_err_log"; then
       log_error "B64DECODE" "base64 decode failed for payload"
-      rm -f "$decoded_payload" "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
+      rm -f -- "$decoded_payload" "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
       return "$BASH4LLM_ERR_TMP"
     fi
     if [ ! -s "$decoded_payload" ] || ! _run_clean_env jq -e 'type == "object"' "$decoded_payload" >/dev/null 2>&1; then
       log_error "B64DECODE" "Decoded streaming payload is empty or invalid JSON object"
-      rm -f "$decoded_payload" "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
+      rm -f -- "$decoded_payload" "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
       return "$BASH4LLM_ERR_PARSE"
     fi
     send_payload="$decoded_payload"
@@ -6623,36 +6674,15 @@ call_api_streaming_groq() {
     printf '\012' >&2
   fi
 
-  # Single-pass unbuffered streaming pipeline via Authoritative Network Path (-D captures real HTTP status)
+  _B4L_LAST_HTTP_CODE=0
   hdr_opts=(-D "$hdr_dump")
+  if [ "${#extra_opts[@]}" -gt 0 ]; then
+    hdr_opts+=("${extra_opts[@]}")
+  fi
+
   if [ "$mode_b" -eq 1 ]; then
     _exec_curl_secure "POST" "$provider_url" "$api_key" "$send_payload" "" "$curl_err_log" 1 "${hdr_opts[@]}" | \
-    _run_clean_env jq --unbuffered -r -R '
-      sub(([13]|implode) + "$"; "") |
-      if startswith("data:") then
-        sub("^data:[[:space:]]*"; "") |
-        select(. != "[DONE]") |
-        try (fromjson |
-          if type == "object" then
-            if (.error != null and .error != false) then
-              ("E " + (("API Error: " + (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end)) | @base64))
-            elif ((.choices | type) == "array") and (.choices | length > 0) then
-              (.choices[0] | if type == "object" then ((.delta.content // .message.content // empty) | select(type == "string") | ("C " + @base64)) else empty end)
-            else empty end
-          else empty end
-        ) catch empty
-      else
-        try (fromjson |
-          if type == "object" then
-            if (.error != null and .error != false) then
-              ("E " + (("API Error: " + (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end)) | @base64))
-            elif (.message | type) == "string" then
-              ("E " + (("API Error: " + .message) | @base64))
-            else empty end
-          else empty end
-        ) catch empty
-      end
-    ' | \
+    _run_clean_env jq --unbuffered -r -R "$jq_mode_b" | \
     B4L_EF="$err_flag" LC_ALL=C _run_clean_env awk '
       BEGIN { ef = ENVIRON["B4L_EF"] }
       substr($0, 1, 2) == "E " { print "1" > ef; close(ef); next }
@@ -6666,18 +6696,18 @@ call_api_streaming_groq() {
     rc_dm="${pipe_rc[2]:-0}"
     rc_san="${pipe_rc[3]:-0}"
     rc_head="${pipe_rc[4]:-0}"
-    rm -f "$decoded_payload" 2>/dev/null || true
+    rm -f -- "$decoded_payload" 2>/dev/null || true
     if ! buf_size="$(file_size "$stream_buf" 2>/dev/null)"; then
-      rm -f "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
+      rm -f -- "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
       return "${BASH4LLM_ERR_TMP:-15}"
     fi
     if [ "$rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
-      rm -f "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
+      rm -f -- "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
       return "${BASH4LLM_ERR_SEC:-17}"
     fi
     if [ "${buf_size:-0}" -gt "$mode_b_limit" ]; then
       log_error "TMP" "Streaming buffer exceeded ${mode_b_limit} bytes limit (Modalita B)"
-      rm -f "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
+      rm -f -- "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
       return "${BASH4LLM_ERR_TMP:-15}"
     fi
     if [ "$rc" -ne 0 ]; then
@@ -6685,59 +6715,61 @@ call_api_streaming_groq() {
       if [ -n "${ERRF:-}" ] && [ ! -L "$ERRF" ] && [ -s "$curl_err_log" ]; then
         cat -- "$curl_err_log" >> "$ERRF" 2>/dev/null || true
       fi
-      rm -f "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
+      rm -f -- "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
       return "$BASH4LLM_ERR_CURL_FAILED"
     fi
     http_code="$(LC_ALL=C _run_clean_env awk 'BEGIN{cr=sprintf("%c",13)} {sub(cr "$",""); if ($1 ~ /^HTTP\/[0-9.]+$/ && $2 ~ /^[0-9][0-9][0-9]$/) code=$2} END{print code}' "$hdr_dump" 2>/dev/null || true)"
-    rm -f "$hdr_dump" 2>/dev/null || true
-    if [[ "$http_code" =~ ^[0-9]{3}$ ]]; then http_num="$http_code"; else http_num=0; fi
+    rm -f -- "$hdr_dump" 2>/dev/null || true
+    if [[ "$http_code" =~ ^[0-9]{3}$ ]]; then http_num="$((10#$http_code))"; else http_num=0; fi
+    _B4L_LAST_HTTP_CODE="$http_num"
     if [ "$http_num" -lt 200 ] || [ "$http_num" -ge 300 ] || [ -s "$err_flag" ]; then
       log_error "API" "Streaming HTTP/error status: ${http_code:-unknown}"
       now_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
       api_json="$(_run_clean_env jq -c -n --argjson http "$http_num" --arg fr "error" --argjson edge 0 --arg id "" --arg ts "$now_ts" '{last_http_status:$http, last_finish_reason:$fr, last_edgecase_detected:$edge, last_req_id:$id, last_time_utc:$ts}')"
       ui_state_write "last_api.json" "$api_json" || true
-      rm -f "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
+      rm -f -- "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
       return "$BASH4LLM_ERR_API"
     fi
     if [ "$rc_jq" -ne 0 ] || [ "$rc_dm" -ne 0 ] || [ "$rc_san" -ne 0 ] || [ "$rc_head" -ne 0 ]; then
       log_error "CURL" "Streaming Modalita B pipeline failed (jq=${rc_jq}, dm=${rc_dm}, san=${rc_san}, head=${rc_head})"
-      rm -f "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
+      rm -f -- "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
       return "$BASH4LLM_ERR_CURL_FAILED"
     fi
     if ! _validate_response_syntax_file "$stream_buf"; then
       log_error "SYNTAX_VAL" "Response failed syntax validation."
-      rm -f "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
+      rm -f -- "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
       return "${BASH4LLM_ERR_PARSE:-13}"
     fi
     [ -z "${RESP:-}" ] && RESP="${RUN_TMPDIR%/}/resp.json"
     if [ -L "$RESP" ] || { [ -e "$RESP" ] && [ ! -f "$RESP" ]; } || ! _verify_path_no_symlinks "$RESP" 1; then
-      rm -f -- "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
+      rm -f -- "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
       log_error "SEC" "Symbolic link, unverifiable, or non-regular RESP path detected: $RESP"
       return "${BASH4LLM_ERR_SEC:-17}"
     fi
-    safe_mkdir "$(dirname "$RESP")" 700 || { rm -f -- "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true; return $?; }
-    resp_json_tmp="$(_tmpf file "$RUN_TMPDIR" resp.json 2>/dev/null)" || { rm -f -- "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    safe_mkdir "$(dirname "$RESP")" 700 || { rm -f -- "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true; return $?; }
+    resp_json_tmp="$(_tmpf file "$RUN_TMPDIR" resp.json 2>/dev/null)" || { rm -f -- "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
     if ! _run_clean_env jq -c -n --rawfile content "$stream_buf" --arg model "${MODEL:-unknown}" '{id:"stream-mode-b", object:"chat.completion", created:0, model:$model, choices:[{index:0, message:{role:"assistant", content:$content}, finish_reason:"stop"}]}' > "$resp_json_tmp" 2>/dev/null; then
-      rm -f -- "$resp_json_tmp" "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
+      rm -f -- "$resp_json_tmp" "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
       return "${BASH4LLM_ERR_PARSE:-13}"
     fi
-    chmod 600 "$resp_json_tmp" 2>/dev/null || { rm -f -- "$resp_json_tmp" "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    chmod 600 "$resp_json_tmp" 2>/dev/null || { rm -f -- "$resp_json_tmp" "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
     if [ -L "$RESP" ] || { [ -e "$RESP" ] && [ ! -f "$RESP" ]; }; then
-      rm -f -- "$resp_json_tmp" "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
+      rm -f -- "$resp_json_tmp" "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
       log_error "SEC" "Symbolic link or non-regular RESP path detected: $RESP"
       return "${BASH4LLM_ERR_SEC:-17}"
     fi
     if ! mv -f -- "$resp_json_tmp" "$RESP" 2>/dev/null; then
-      rm -f -- "$resp_json_tmp" "$stream_buf" "$err_flag" "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
+      rm -f -- "$resp_json_tmp" "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
       return "$BASH4LLM_ERR_TMP"
     fi
-    cat "$stream_buf"
-    rm -f "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$resp_json_tmp" 2>/dev/null || true
+    cat -- "$stream_buf"
+    rm -f -- "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$resp_json_tmp" 2>/dev/null || true
     now_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     api_json="$(_run_clean_env jq -c -n --argjson http "$http_num" --arg fr "stop" --argjson edge 0 --arg id "stream-mode-b" --arg ts "$now_ts" '{last_http_status:$http, last_finish_reason:$fr, last_edgecase_detected:$edge, last_req_id:$id, last_time_utc:$ts}')"
     ui_state_write "last_api.json" "$api_json" || true
     return 0
   fi
+
   local _b4l_tee_awk='
     BEGIN { lim = ENVIRON["B4L_RAW_LIM"] + 0; out = ENVIRON["B4L_RAW_FILE"]; cap = ENVIRON["B4L_RAW_CAP"]; sz = 0; opened = 0 }
     {
@@ -6751,64 +6783,14 @@ call_api_streaming_groq() {
   if is_truthy "${SANITIZE_OUTPUT:-0}"; then
     _exec_curl_secure "POST" "$provider_url" "$api_key" "$send_payload" "" "$curl_err_log" 1 "${hdr_opts[@]}" | \
     B4L_RAW_FILE="$resp_raw" B4L_RAW_CAP="$raw_cap" B4L_RAW_LIM="$raw_stream_limit" LC_ALL=C _run_clean_env awk "$_b4l_tee_awk" | \
-    _run_clean_env jq --unbuffered -r -R '
-      sub(([13]|implode) + "$"; "") |
-      if startswith("data:") then
-        sub("^data:[[:space:]]*"; "") |
-        select(. != "[DONE]") |
-        try (fromjson |
-          if type == "object" then
-            if (.error != null and .error != false) then
-              (("API Error: " + (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end)) | @base64)
-            elif ((.choices | type) == "array") and (.choices | length > 0) then
-              (.choices[0] | if type == "object" then ((.delta.content // .message.content // empty) | select(type == "string") | @base64) else empty end)
-            else empty end
-          else empty end
-        ) catch empty
-      else
-        try (fromjson |
-          if type == "object" then
-            if (.error != null and .error != false) then
-              (("API Error: " + (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end)) | @base64)
-            elif (.message | type) == "string" then
-              (("API Error: " + .message) | @base64)
-            else empty end
-          else empty end
-        ) catch empty
-      end
-    ' | \
+    _run_clean_env jq --unbuffered -r -R "$jq_san_a" | \
     _sanitize_ecma48_utf8 --sse-b64lines
     pipe_rc=("${PIPESTATUS[@]}")
     rc_san="${pipe_rc[3]:-0}"
   else
     _exec_curl_secure "POST" "$provider_url" "$api_key" "$send_payload" "" "$curl_err_log" 1 "${hdr_opts[@]}" | \
     B4L_RAW_FILE="$resp_raw" B4L_RAW_CAP="$raw_cap" B4L_RAW_LIM="$raw_stream_limit" LC_ALL=C _run_clean_env awk "$_b4l_tee_awk" | \
-    _run_clean_env jq --unbuffered -j -R '
-      sub(([13]|implode) + "$"; "") |
-      if startswith("data:") then
-        sub("^data:[[:space:]]*"; "") |
-        select(. != "[DONE]") |
-        try (fromjson |
-          if type == "object" then
-            if (.error != null and .error != false) then
-              ("API Error: " + (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end))
-            elif ((.choices | type) == "array") and (.choices | length > 0) then
-              (.choices[0] | if type == "object" then ((.delta.content // .message.content // empty) | select(type == "string")) else empty end)
-            else empty end
-          else empty end
-        ) catch empty
-      else
-        try (fromjson |
-          if type == "object" then
-            if (.error != null and .error != false) then
-              ("API Error: " + (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end))
-            elif (.message | type) == "string" then
-              ("API Error: " + .message)
-            else empty end
-          else empty end
-        ) catch empty
-      end
-    '
+    _run_clean_env jq --unbuffered -j -R "$jq_raw_a"
     pipe_rc=("${PIPESTATUS[@]}")
     rc_san=0
   fi
@@ -6816,61 +6798,48 @@ call_api_streaming_groq() {
   rc_tee="${pipe_rc[1]:-0}"
   rc_jq="${pipe_rc[2]:-0}"
   if [ "$rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
-    rm -f "$decoded_payload" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
+    rm -f -- "$decoded_payload" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
 
-  rm -f "$decoded_payload" 2>/dev/null || true
+  rm -f -- "$decoded_payload" 2>/dev/null || true
 
   if [ -s "$raw_cap" ]; then
     log_error "TMP" "Streaming raw buffer exceeded ${raw_stream_limit} bytes limit"
-    rm -f "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
+    rm -f -- "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
     return "${BASH4LLM_ERR_TMP:-15}"
   fi
 
-  # Ensure network errors (including broken pipe 141) return BASH4LLM_ERR_CURL_FAILED (12)
   if [ "$rc" -ne 0 ]; then
     log_error "CURL" "Streaming network call failed with code $rc"
     if [ -n "${ERRF:-}" ] && [ ! -L "$ERRF" ] && [ -s "$curl_err_log" ]; then
       cat -- "$curl_err_log" >> "$ERRF" 2>/dev/null || true
     fi
-    rm -f "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
+    rm -f -- "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
     return "$BASH4LLM_ERR_CURL_FAILED"
   fi
 
   http_code="$(LC_ALL=C _run_clean_env awk 'BEGIN{cr=sprintf("%c",13)} {sub(cr "$",""); if ($1 ~ /^HTTP\/[0-9.]+$/ && $2 ~ /^[0-9][0-9][0-9]$/) code=$2} END{print code}' "$hdr_dump" 2>/dev/null || true)"
-  rm -f "$hdr_dump" 2>/dev/null || true
-  if [[ "$http_code" =~ ^[0-9]{3}$ ]]; then http_num="$http_code"; else http_num=0; fi
+  rm -f -- "$hdr_dump" 2>/dev/null || true
+  if [[ "$http_code" =~ ^[0-9]{3}$ ]]; then http_num="$((10#$http_code))"; else http_num=0; fi
+  _B4L_LAST_HTTP_CODE="$http_num"
   if [ "$http_num" -lt 200 ] || [ "$http_num" -ge 300 ]; then
     log_error "API" "Streaming HTTP status code: ${http_code:-unknown}"
     now_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     api_json="$(_run_clean_env jq -c -n --argjson http "$http_num" --arg fr "error" --argjson edge 0 --arg id "" --arg ts "$now_ts" '{last_http_status:$http, last_finish_reason:$fr, last_edgecase_detected:$edge, last_req_id:$id, last_time_utc:$ts}')"
     ui_state_write "last_api.json" "$api_json" || true
-    rm -f "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
+    rm -f -- "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
     return "$BASH4LLM_ERR_API"
   fi
   if [ "$rc_tee" -ne 0 ] || [ "$rc_jq" -ne 0 ] || [ "$rc_san" -ne 0 ]; then
     log_error "CURL" "Streaming pipeline failed (tee=${rc_tee}, jq=${rc_jq}, san=${rc_san})"
-    rm -f "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
+    rm -f -- "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
     return "$BASH4LLM_ERR_CURL_FAILED"
   fi
 
   local _sse_err_msg=""
   if [ -s "$resp_raw" ]; then
-    _sse_err_msg="$(_run_clean_env jq -R -r '
-      sub(([13]|implode) + "$"; "") |
-      if startswith("data:") then sub("^data:[[:space:]]*"; "") else . end |
-      select(. != "" and . != "[DONE]") |
-      try (fromjson |
-        if type == "object" then
-          if (.error != null and .error != false) then
-            (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end)
-          elif (.message | type) == "string" and ((.choices | type) != "array") then
-            .message
-          else empty end
-        else empty end
-      ) catch empty
-    ' "$resp_raw" 2>/dev/null | _run_clean_env head -n1 || true)"
+    _sse_err_msg="$(_run_clean_env jq -R -r "$jq_err_scan" "$resp_raw" 2>/dev/null | _run_clean_env head -n1 || true)"
   fi
   if [ -n "$_sse_err_msg" ]; then
     log_error "API" "Streaming API error: $_sse_err_msg"
@@ -6892,32 +6861,10 @@ call_api_streaming_groq() {
 
   if [ -s "$resp_valid" ]; then
     _run_clean_env jq -s '.' "$resp_valid" > "$resp_chunks" 2>/dev/null || true
-    resp_json_tmp="$(_tmpf file "$RUN_TMPDIR" resp.json 2>/dev/null)"
-    
-    _run_clean_env jq -c '
-      if (length > 0) then
-        .[0] as $first |
-        .[-1] as $last |
-        {
-          id: ($last.id // $first.id // "synthetic"),
-          object: "chat.completion",
-          created: ($last.created // $first.created // 0),
-          model: ($last.model // $first.model // "unknown"),
-          choices: [{
-            index: 0,
-            message: {
-              role: "assistant",
-              content: (map(.choices[]?.delta?.content // .choices[]?.message?.content // "") | join(""))
-            },
-            finish_reason: ($last.choices[0]?.finish_reason // "stop")
-          }]
-        } | if $last.usage != null then . + {usage: $last.usage} else . end
-      else
-        {}
-      end
-    ' "$resp_chunks" > "$resp_json_tmp" 2>/dev/null || true
+    resp_json_tmp="$(_tmpf file "$RUN_TMPDIR" resp.json 2>/dev/null)" || { rm -f -- "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    _run_clean_env jq -c "$jq_synth" "$resp_chunks" > "$resp_json_tmp" 2>/dev/null || true
   else
-    resp_json_tmp="$(_tmpf file "$RUN_TMPDIR" resp.json 2>/dev/null)" || { rm -f -- "$resp_raw" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
+    resp_json_tmp="$(_tmpf file "$RUN_TMPDIR" resp.json 2>/dev/null)" || { rm -f -- "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true; return "$BASH4LLM_ERR_TMP"; }
     if _run_clean_env jq -e . "$resp_raw" >/dev/null 2>&1; then
       local _sr_rc=0
       _safe_copy_regular_file "$resp_raw" "$resp_json_tmp" || _sr_rc=$?
@@ -6929,7 +6876,7 @@ call_api_streaming_groq() {
     fi
   fi
 
-  rm -f "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" 2>/dev/null || true
+  rm -f -- "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" 2>/dev/null || true
 
   resp_tmp="$resp_json_tmp"
   [ -z "${RESP:-}" ] && RESP="${RUN_TMPDIR%/}/resp.json"
@@ -6965,17 +6912,374 @@ call_api_streaming_groq() {
   fi
 
   if ensure_run_tmpdir >/dev/null 2>&1; then
-    http_code="$http_num"
     finish_reason="$(_run_clean_env jq -r '.choices[0]?.finish_reason // empty' "${RESP}" 2>/dev/null || echo "")"
     req_id="$(_run_clean_env jq -r '.x_groq?.id // .id // empty' "${RESP}" 2>/dev/null || echo "")"
     edgecase=0
     if [ "${BASH4LLM_EDGE_EMPTY:-0}" -eq 1 ]; then edgecase=1; fi
     now_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    api_json="$(_run_clean_env jq -c -n --argjson http "$http_code" --arg fr "${finish_reason:-}" --argjson edge "$edgecase" --arg id "${req_id:-}" --arg ts "$now_ts" '{last_http_status:$http, last_finish_reason:$fr, last_edgecase_detected:$edge, last_req_id:$id, last_time_utc:$ts}')"
+    api_json="$(_run_clean_env jq -c -n --argjson http "$http_num" --arg fr "${finish_reason:-}" --argjson edge "$edgecase" --arg id "${req_id:-}" --arg ts "$now_ts" '{last_http_status:$http, last_finish_reason:$fr, last_edgecase_detected:$edge, last_req_id:$id, last_time_utc:$ts}')"
     ui_state_write "last_api.json" "$api_json" || { if [ "${DEBUG:-0}" -eq 1 ]; then log_warn "UI_STATE" "failed to write last_api.json (streaming)"; fi; }
   fi
 
   return 0
+}
+
+# Convenience wrapper for OpenAI-compatible SSE endpoints.
+# Usage: _b4l_provider_call_streaming_openai <url> <auth> [-- <extra_curl_opts...>]
+_b4l_provider_call_streaming_openai() {
+  local provider_url="${1:-}" api_key="${2:-}"
+  local -a extra_opts=()
+  if [ "$#" -ge 2 ]; then shift 2; else shift "$#"; fi
+  if [ "${1:-}" = "--" ]; then
+    shift
+    extra_opts=("$@")
+  elif [ "$#" -gt 0 ]; then
+    log_error "ARGS" "_b4l_provider_call_streaming_openai: extra curl options must follow '--'"
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+
+  local _jq_mb='
+    sub(([13]|implode) + "$"; "") |
+    if startswith("data:") then
+      sub("^data:[[:space:]]*"; "") |
+      select(. != "[DONE]") |
+      try (fromjson |
+        if type == "object" then
+          if (.error != null and .error != false) then
+            ("E " + (("API Error: " + (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end)) | @base64))
+          elif ((.choices | type) == "array") and (.choices | length > 0) then
+            (.choices[0] | if type == "object" then ((.delta.content // .message.content // empty) | select(type == "string") | ("C " + @base64)) else empty end)
+          else empty end
+        else empty end
+      ) catch empty
+    else
+      try (fromjson |
+        if type == "object" then
+          if (.error != null and .error != false) then
+            ("E " + (("API Error: " + (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end)) | @base64))
+          elif (.message | type) == "string" then
+            ("E " + (("API Error: " + .message) | @base64))
+          else empty end
+        else empty end
+      ) catch empty
+    end
+  '
+  local _jq_sa='
+    sub(([13]|implode) + "$"; "") |
+    if startswith("data:") then
+      sub("^data:[[:space:]]*"; "") |
+      select(. != "[DONE]") |
+      try (fromjson |
+        if type == "object" then
+          if (.error != null and .error != false) then
+            (("API Error: " + (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end)) | @base64)
+          elif ((.choices | type) == "array") and (.choices | length > 0) then
+            (.choices[0] | if type == "object" then ((.delta.content // .message.content // empty) | select(type == "string") | @base64) else empty end)
+          else empty end
+        else empty end
+      ) catch empty
+    else
+      try (fromjson |
+        if type == "object" then
+          if (.error != null and .error != false) then
+            (("API Error: " + (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end)) | @base64)
+          elif (.message | type) == "string" then
+            (("API Error: " + .message) | @base64)
+          else empty end
+        else empty end
+      ) catch empty
+    end
+  '
+  local _jq_ra='
+    sub(([13]|implode) + "$"; "") |
+    if startswith("data:") then
+      sub("^data:[[:space:]]*"; "") |
+      select(. != "[DONE]") |
+      try (fromjson |
+        if type == "object" then
+          if (.error != null and .error != false) then
+            ("API Error: " + (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end))
+          elif ((.choices | type) == "array") and (.choices | length > 0) then
+            (.choices[0] | if type == "object" then ((.delta.content // .message.content // empty) | select(type == "string")) else empty end)
+          else empty end
+        else empty end
+      ) catch empty
+    else
+      try (fromjson |
+        if type == "object" then
+          if (.error != null and .error != false) then
+            ("API Error: " + (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end))
+          elif (.message | type) == "string" then
+            ("API Error: " + .message)
+          else empty end
+        else empty end
+      ) catch empty
+    end
+  '
+  local _jq_es='
+    sub(([13]|implode) + "$"; "") |
+    if startswith("data:") then sub("^data:[[:space:]]*"; "") else . end |
+    select(. != "" and . != "[DONE]") |
+    try (fromjson |
+      if type == "object" then
+        if (.error != null and .error != false) then
+          (if (.error | type) == "object" and (.error.message | type) == "string" then .error.message elif (.error | type) == "string" then .error else (.error | tostring) end)
+        elif (.message | type) == "string" and ((.choices | type) != "array") then
+          .message
+        else empty end
+      else empty end
+    ) catch empty
+  '
+  local _jq_sy='
+    if (length > 0) then
+      .[0] as $first |
+      .[-1] as $last |
+      {
+        id: ($last.id // $first.id // "synthetic"),
+        object: "chat.completion",
+        created: ($last.created // $first.created // 0),
+        model: ($last.model // $first.model // "unknown"),
+        choices: [{
+          index: 0,
+          message: {
+            role: "assistant",
+            content: (map(.choices[]?.delta?.content // .choices[]?.message?.content // "") | join(""))
+          },
+          finish_reason: ($last.choices[0]?.finish_reason // "stop")
+        }]
+      } | if $last.usage != null then . + {usage: $last.usage} else . end
+    else
+      {}
+    end
+  '
+
+  if [ "${#extra_opts[@]}" -gt 0 ]; then
+    _b4l_provider_call_streaming "$provider_url" "$api_key" "$_jq_mb" "$_jq_sa" "$_jq_ra" "$_jq_es" "$_jq_sy" -- "${extra_opts[@]}"
+  else
+    _b4l_provider_call_streaming "$provider_url" "$api_key" "$_jq_mb" "$_jq_sa" "$_jq_ra" "$_jq_es" "$_jq_sy"
+  fi
+}
+
+# Performs an authenticated GET expecting HTTP 2xx and valid JSON in <out_file>.
+# Usage: _b4l_provider_fetch_json <url> <auth> <out_file> <err_file> [-- <extra_curl_opts...>]
+_b4l_provider_fetch_json() {
+  local api_url="${1:-}" api_key="${2:-}" out="${3:-}" errf="${4:-}"
+  local http_code="" rc=0
+  local -a extra_opts=() curl_opts=()
+
+  if [ "$#" -ge 4 ]; then shift 4; else shift "$#"; fi
+  if [ "${1:-}" = "--" ]; then
+    shift
+    extra_opts=("$@")
+  elif [ "$#" -gt 0 ]; then
+    log_error "ARGS" "_b4l_provider_fetch_json: extra curl options must follow '--'"
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+
+  if ! enforce_network_policy >/dev/null 2>&1; then
+    log_error "NETWORK" "Network calls disabled; aborting JSON fetch."
+    return "$BASH4LLM_ERR_CURL_FAILED"
+  fi
+
+  if [ -z "$api_url" ] || [ -z "$out" ] || [ -z "$errf" ]; then
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+  if [ -L "$out" ] || [ -L "$errf" ]; then
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+
+  _B4L_LAST_HTTP_CODE=0
+  curl_opts=(-w "%{http_code}")
+  if [ "${#extra_opts[@]}" -gt 0 ]; then
+    curl_opts+=("${extra_opts[@]}")
+  fi
+  http_code="$(_exec_curl_secure "GET" "$api_url" "$api_key" "" "$out" "$errf" 0 "${curl_opts[@]}")" || rc=$?
+  if [[ "$http_code" =~ ^[0-9]{3}$ ]]; then
+    _B4L_LAST_HTTP_CODE="$((10#$http_code))"
+  fi
+
+  if [ "$rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if [ "$rc" -ne 0 ]; then
+    log_error "MODELREFRESH" "Failed to fetch models from $api_url"
+    if [ "${DEBUG:-0}" -eq 1 ]; then
+      if is_truthy "${JSON_DIAGNOSTICS:-0}"; then
+        emit_json_diagnostics "DEBUG" 0 "MODELREFRESH" "$(head -n 20 "$errf" 2>/dev/null || true)"
+      else
+        head -n 200 "$errf" >&2 || true
+      fi
+    fi
+    return "$BASH4LLM_ERR_API"
+  fi
+  if [[ ! "$http_code" =~ ^[0-9]{3}$ ]] || [ "$((10#$http_code))" -lt 200 ] || [ "$((10#$http_code))" -ge 300 ]; then
+    log_error "MODELREFRESH" "HTTP status code: ${http_code:-unknown} from $api_url"
+    return "$BASH4LLM_ERR_API"
+  fi
+  if ! _run_clean_env jq -e . "$out" >/dev/null 2>&1; then
+    log_error "MODELREFRESH" "Invalid JSON received from $api_url"
+    if [ "${DEBUG:-0}" -eq 1 ]; then
+      if is_truthy "${JSON_DIAGNOSTICS:-0}"; then
+        emit_json_diagnostics "DEBUG" 0 "MODELREFRESH" "$(head -n 20 "$errf" 2>/dev/null || true)"
+      else
+        head -n 200 "$errf" >&2 || true
+      fi
+    fi
+    return "$BASH4LLM_ERR_API"
+  fi
+  return 0
+}
+
+# Atomically stages base64 and writes refreshed model catalog under MODELS_LOCK.
+_b4l_provider_save_models() {
+  local src_file="${1:-}" dest_file="${2:-}"
+  if [ -z "$src_file" ] || [ -L "$src_file" ] || [ ! -f "$src_file" ] || [ ! -s "$src_file" ] || [ -z "$dest_file" ]; then
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+  if [ -L "$dest_file" ] || { [ -e "$dest_file" ] && [ ! -f "$dest_file" ]; } || ! _verify_path_no_symlinks "$dest_file" 1; then
+    log_error "SEC" "Symbolic link, unverifiable, or non-regular models destination rejected: $dest_file"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  safe_mkdir "$(dirname -- "$dest_file")" 700 || return $?
+  if ! b64_atomic_write "${dest_file}.b64" 10 < "$src_file"; then
+    log_error "MODELREFRESH" "failed to stage models file"
+    return "$BASH4LLM_ERR_TMP"
+  fi
+  if ! lock_exec "$MODELS_LOCK" 10 -- _locked_refresh_models_from_b64 "${dest_file}.b64" "$dest_file"; then
+    log_error "MODELREFRESH" "failed to write models file under lock"
+    return "$BASH4LLM_ERR_TMP"
+  fi
+  log_info_user "MODELREFRESH" "Models refreshed and saved to: $dest_file (max ${MAX_MODELS})"
+  return 0
+}
+
+# Validates provider API key via GET endpoint without /tmp or masked curl exit codes.
+# Return codes: 0=HTTP 200, 1=other HTTP/missing arg, 12=blocked by network policy, 17=security, 28=curl failure/timeout.
+# Usage: _b4l_provider_validate_key <url> <auth> [-- <extra_curl_opts...>]
+_b4l_provider_validate_key() {
+  local api_url="${1:-}" key="${2:-}" http_code="" curl_rc=0 tmpout="" errf=""
+  local -a extra_opts=() key_val_opts=()
+
+  if [ "$#" -ge 2 ]; then shift 2; else shift "$#"; fi
+  if [ "${1:-}" = "--" ]; then
+    shift
+    extra_opts=("$@")
+  elif [ "$#" -gt 0 ]; then
+    log_error "ARGS" "_b4l_provider_validate_key: extra curl options must follow '--'"
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+
+  if ! enforce_network_policy >/dev/null 2>&1; then
+    if [ "${DEBUG:-0}" -eq 1 ]; then
+      log_info "DRYRUN" "Network policy blocks provider key validation HTTP call"
+    fi
+    return "$BASH4LLM_ERR_CURL_FAILED"
+  fi
+
+  if [ -z "$api_url" ] || [ -z "$key" ]; then
+    return 1
+  fi
+
+  tmpout="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" b4l-key-diag 2>/dev/null)" || return "${BASH4LLM_ERR_TMP:-15}"
+  errf="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" b4l-key-err 2>/dev/null)" || { rm -f -- "$tmpout" 2>/dev/null || true; return "${BASH4LLM_ERR_TMP:-15}"; }
+
+  key_val_opts=(--max-time 10 -w "%{http_code}")
+  if [ "${#extra_opts[@]}" -gt 0 ]; then
+    key_val_opts+=("${extra_opts[@]}")
+  fi
+  http_code="$(_exec_curl_secure "GET" "$api_url" "$key" "" "$tmpout" "$errf" 0 "${key_val_opts[@]}")" || curl_rc=$?
+
+  rm -f -- "$tmpout" "$errf" 2>/dev/null || true
+
+  if [ "$curl_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if [ "$curl_rc" -ne 0 ]; then
+    return 28
+  fi
+  if [ "$http_code" = "200" ]; then
+    return 0
+  fi
+  return 1
+}
+
+# Selects the first supported model from config/model.<prov> or <models_file>.
+_b4l_provider_auto_select_model() {
+  local prov="${1:-${PROVIDER:-groq}}" file="${2:-${MODELS_FILE:-}}" line="" norm="" cnt=0 relative_mfile=""
+  if [ -n "$file" ] && { [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; }; then
+    log_error "SEC" "Symbolic link or non-regular models file rejected: $file"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if [ -f "$file" ] && [ -s "$file" ]; then
+    relative_mfile="$(canonical_model_file "$prov")"
+    _check_config_file_safe "$relative_mfile" || return "${BASH4LLM_ERR_SEC:-17}"
+    if [ -f "$relative_mfile" ] && [ -s "$relative_mfile" ]; then
+      norm="$(head -n1 "$relative_mfile" 2>/dev/null || true)"
+      norm="${norm%$'\015'}"
+      norm="$(_normalize_model_name "$norm")"
+      if [ -n "$norm" ] && is_supported_model "$norm"; then
+        printf '%s' "$norm"
+        return 0
+      fi
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%$'\015'}"
+      [ -z "$line" ] && continue
+      cnt=$((cnt+1))
+      norm="$(_normalize_model_name "$line")"
+      if is_supported_model "$norm"; then
+        printf '%s' "$norm"
+        return 0
+      fi
+      [ "$cnt" -ge "$MAX_MODELS" ] && break
+    done < "$file"
+  fi
+  return 1
+}
+
+# ======================================
+# Builtin Provider: groq (thin wrappers over _b4l_provider_*)
+# ======================================
+
+buildpayload_groq() {
+  _b4l_provider_build_payload_openai 1
+}
+
+call_api_groq() {
+  local api_key="" _rk_rc=0
+  if ! enforce_network_policy >/dev/null 2>&1; then
+    _b4l_provider_call_sync "${BASH4LLM_PROVIDER_URL:-}" "" ""
+    return $?
+  fi
+  _b4l_provider_resolve_key "groq" api_key || _rk_rc=$?
+  if [ "$_rk_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  _b4l_provider_call_sync "${BASH4LLM_PROVIDER_URL:-}" "$api_key" ""
+}
+
+call_api_streaming_groq() {
+  local api_key="" _rk_rc=0 _surl_rc=0
+  if { is_truthy "${VALIDATE_SML:-0}" || [ -n "${VALIDATE_REGEX:-}" ]; } && ! _has_head_c_bin; then
+    log_error "TMP" "Mode B streaming validation (--stream with --validate-sml/--validate-regex) requires a 'head -c' compatible binary (head or ghead; on OpenBSD install coreutils)."
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+  if ! enforce_network_policy >/dev/null 2>&1; then
+    _b4l_provider_call_streaming_openai "${BASH4LLM_PROVIDER_URL:-}" ""
+    return $?
+  fi
+  _b4l_provider_resolve_key "groq" api_key || _rk_rc=$?
+  if [ "$_rk_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+    return "${BASH4LLM_ERR_SEC:-17}"
+  elif [ "$_rk_rc" -ne 0 ] || [ -z "$api_key" ]; then
+    log_error "APIKEY" "GROQ_API_KEY is not set."
+    return "$BASH4LLM_ERR_NO_API_KEY"
+  fi
+  resolve_provider_url "${PROVIDER:-groq}" >/dev/null || _surl_rc=$?
+  if [ "$_surl_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  _b4l_provider_call_streaming_openai "${BASH4LLM_PROVIDER_URL:-}" "$api_key"
 }
 
 _locked_refresh_models_from_b64() {
@@ -7019,6 +7323,9 @@ _locked_refresh_models_from_b64() {
 }
 
 refresh_models_groq() {
+  local dest_file="${1:-${MODELS_FILE:-}}" api_key="" _rk_rc=0 _murl_rc=0 _fr_rc=0 _sm_rc=0
+  local workdir="" tmpd="" out="" errf="" api_url="" tmp_parsed="" tmp_trim="" origin=""
+
   if ! enforce_network_policy >/dev/null 2>&1; then
     if is_truthy "${DRY_RUN:-0}" || is_truthy "${BASH4LLM_SKIP_NETWORK:-0}"; then
       if [ "${DEBUG:-0}" -eq 1 ]; then
@@ -7029,33 +7336,24 @@ refresh_models_groq() {
     log_error "NETWORK" "Network calls disabled; aborting model refresh."
     return "$BASH4LLM_ERR_CURL_FAILED"
   fi
-  if [ -n "${PROVIDER_API_ENV_groq:-}" ]; then
-    local _rm_var="" _rm_rc=0
-    _rm_var="$(_resolve_provider_api_env_var "groq")" || _rm_rc=$?
-    if [ "$_rm_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
-      return "${BASH4LLM_ERR_SEC:-17}"
-    fi
-    if [ "$_rm_rc" -eq 0 ] && [ -n "$_rm_var" ] && declare -p "$_rm_var" >/dev/null 2>&1; then
-      GROQ_API_KEY="${!_rm_var:-}"
-    fi
-  fi
-  if [ -z "${GROQ_API_KEY:-}" ]; then
+  _b4l_provider_resolve_key "groq" api_key || _rk_rc=$?
+  if [ "$_rk_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+    return "${BASH4LLM_ERR_SEC:-17}"
+  elif [ "$_rk_rc" -ne 0 ] || [ -z "$api_key" ]; then
     log_error "APIKEY" "GROQ_API_KEY is required to refresh models."
     return "$BASH4LLM_ERR_NO_API_KEY"
   fi
 
   ensure_run_tmpdir || return "$BASH4LLM_ERR_TMP"
-  local workdir="" tmpd="" out="" errf="" api_url="" tmp_parsed="" tmp_trim="" tmpout="" rc=0 origin="" lockfile=""
   workdir="${RUN_TMPDIR:-}"
   [ -n "$workdir" ] || return "$BASH4LLM_ERR_TMP"
-  tmpd="$( ( umask 077; mktemp -d "$workdir/groq-models.XXXXXX" ) )" || return "$BASH4LLM_ERR_TMP"
+  tmpd="$( ( umask 077; mktemp -d "$workdir/models.XXXXXX" ) )" || return "$BASH4LLM_ERR_TMP"
   out="$tmpd/models.json"
   errf="$tmpd/curl.err"
 
-  local _murl_rc=0
-  resolve_provider_url "${PROVIDER:-}" >/dev/null || _murl_rc=$?
+  resolve_provider_url "${PROVIDER:-groq}" >/dev/null || _murl_rc=$?
   if [ "$_murl_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
-    rm -rf "$tmpd"
+    rm -rf -- "$tmpd"
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
   if [ -n "${BASH4LLM_PROVIDER_URL:-}" ]; then
@@ -7063,53 +7361,18 @@ refresh_models_groq() {
     api_url="${origin%/}/openai/v1/models"
   else
     log_error "MODELREFRESH" "no provider URL available to refresh models"
-    rm -rf "$tmpd"
+    rm -rf -- "$tmpd"
     return "$BASH4LLM_ERR_API"
   fi
 
-  rm -f "$out" "$errf" 2>/dev/null || true
-  _murl_rc=0
-  local refresh_http_code=""
-  local -a refresh_w_opts=(-w "%{http_code}")
-  refresh_http_code="$(_exec_curl_secure "GET" "${api_url}?limit=${MAX_MODELS}" "${GROQ_API_KEY}" "" "$out" "$errf" 0 "${refresh_w_opts[@]}")" || _murl_rc=$?
-  if [ "$_murl_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
-    rm -rf "$tmpd"
-    return "${BASH4LLM_ERR_SEC:-17}"
-  fi
-  if [ "$_murl_rc" -ne 0 ]; then
-    log_error "MODELREFRESH" "Failed to fetch models from $api_url"
-    if [ "${DEBUG:-0}" -eq 1 ]; then
-      if is_truthy "${JSON_DIAGNOSTICS:-0}"; then
-        emit_json_diagnostics "DEBUG" 0 "MODELREFRESH" "$(head -n 20 "$errf" 2>/dev/null || true)"
-      else
-        head -n 200 "$errf" >&2 || true
-      fi
-    fi
-    rm -rf "$tmpd"
-    return "$BASH4LLM_ERR_API"
-  fi
-  if [[ ! "$refresh_http_code" =~ ^[0-9]{3}$ ]] || [ "$refresh_http_code" -lt 200 ] || [ "$refresh_http_code" -ge 300 ]; then
-    log_error "MODELREFRESH" "HTTP status code: ${refresh_http_code:-unknown} from $api_url"
-    rm -rf "$tmpd"
-    return "$BASH4LLM_ERR_API"
-  fi
-
-  if ! _run_clean_env jq -e . "$out" >/dev/null 2>&1; then
-    log_error "MODELREFRESH" "Invalid JSON received from $api_url"
-    if [ "${DEBUG:-0}" -eq 1 ]; then
-      if is_truthy "${JSON_DIAGNOSTICS:-0}"; then
-        emit_json_diagnostics "DEBUG" 0 "MODELREFRESH" "$(head -n 20 "$errf" 2>/dev/null || true)"
-      else
-        head -n 200 "$errf" >&2 || true
-      fi
-    fi
-    rm -rf "$tmpd"
-    return "$BASH4LLM_ERR_API"
+  _b4l_provider_fetch_json "${api_url}?limit=${MAX_MODELS}" "$api_key" "$out" "$errf" || _fr_rc=$?
+  if [ "$_fr_rc" -ne 0 ]; then
+    rm -rf -- "$tmpd"
+    return "$_fr_rc"
   fi
 
   tmp_parsed="$tmpd/parsed_models.txt"
   : > "$tmp_parsed"
-
   _run_clean_env jq -r '
     if (has("data") and (.data|type) == "array") then
       .data[]? | (.id // .name // empty)
@@ -7122,14 +7385,7 @@ refresh_models_groq() {
 
   if [ ! -s "$tmp_parsed" ]; then
     log_error "MODELREFRESH" "models refresh: parsed list empty"
-    if [ "${DEBUG:-0}" -eq 1 ]; then
-      if is_truthy "${JSON_DIAGNOSTICS:-0}"; then
-        emit_json_diagnostics "DEBUG" 0 "MODELREFRESH" "$(head -n 20 "$errf" 2>/dev/null || true)"
-      else
-        head -n 200 "$errf" >&2 || true
-      fi
-    fi
-    rm -rf "$tmpd"
+    rm -rf -- "$tmpd"
     return "$BASH4LLM_ERR_API"
   fi
 
@@ -7143,33 +7399,13 @@ refresh_models_groq() {
 
   if [ ! -s "$tmp_trim" ]; then
     log_error "MODELREFRESH" "no valid model names after normalization"
-    rm -rf "$tmpd"
+    rm -rf -- "$tmpd"
     return "$BASH4LLM_ERR_API"
   fi
 
-  safe_mkdir "$(dirname "$MODELS_FILE")" 700
-  tmpout="$(_mktemp_in_dir "$(dirname "$MODELS_FILE")" 2>/dev/null)" || true
-  [ -n "$tmpout" ] || tmpout="$(_tmpf file "$(dirname "$MODELS_FILE")" models 2>/dev/null)"
-
-  cat "$tmp_trim" > "$tmpout"
-
-  if ! b64_atomic_write "${MODELS_FILE}.b64" 10 < "$tmpout"; then
-    log_error "MODELREFRESH" "failed to stage models file"
-    rm -f "$tmpout" 2>/dev/null || true
-    rm -rf "$tmpd"
-    return "$BASH4LLM_ERR_TMP"
-  fi
-
-  lockfile="$MODELS_LOCK"
-  lock_exec "$lockfile" 10 -- _locked_refresh_models_from_b64 "${MODELS_FILE}.b64" "$MODELS_FILE" \
-    || { log_error "MODELREFRESH" "failed to write models file under lock"; rm -f "$tmpout" 2>/dev/null || true; rm -rf "$tmpd"; return "$BASH4LLM_ERR_TMP"; }
-
-  log_info_user "MODELREFRESH" "Models refreshed and saved to: $MODELS_FILE (max ${MAX_MODELS})"
-
-  # Safe cleanup of the staged tmpout file to eliminate resource leak
-  [ -n "${tmpout:-}" ] && [ -f "$tmpout" ] && rm -f "$tmpout" 2>/dev/null || true
-  rm -rf "$tmpd"
-  return 0
+  _b4l_provider_save_models "$tmp_trim" "$dest_file" || _sm_rc=$?
+  rm -rf -- "$tmpd"
+  return "$_sm_rc"
 }
 
 validate_model_groq() {
@@ -7186,78 +7422,11 @@ validate_key_groq() {
   local base_url="${clean_url%/chat/completions}"
   base_url="${base_url%/}"
   local api_url="${base_url%/v1}/v1/models"
-  local http_code="" curl_rc=0
-  local tmpout="" errf=""
-
-  if ! enforce_network_policy >/dev/null 2>&1; then
-    if [ "${DEBUG:-0}" -eq 1 ]; then
-      log_info "DRYRUN" "Network policy blocks validate_key_groq HTTP call"
-    fi
-    return "$BASH4LLM_ERR_CURL_FAILED"
-  fi
-
-  if [ -z "$key" ]; then
-    return 1
-  fi
-
-  # Allocate isolated diagnostic output and error files
-  if type _mktemp_in_dir >/dev/null 2>&1; then
-    tmpout="$(_mktemp_in_dir "$BASH4LLM_TMPDIR" 2>/dev/null || true)"
-  fi
-  [ -n "$tmpout" ] || tmpout="$(_tmpf file "$BASH4LLM_TMPDIR" groq-key-diag 2>/dev/null)" || return "${BASH4LLM_ERR_TMP:-15}"
-  errf="${tmpout}.err"
-
-  # Execute API key validation GET request through the secure authoritative path
-  local -a key_val_opts=(--max-time 10 -w "%{http_code}")
-  http_code="$(_exec_curl_secure "GET" "$api_url" "$key" "" "$tmpout" "$errf" 0 "${key_val_opts[@]}")" || curl_rc=$?
-
-  # Immediately cleanup diagnostic temporary files
-  rm -f "$tmpout" "$errf" 2>/dev/null || true
-
-  if [ "$curl_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
-    return "${BASH4LLM_ERR_SEC:-17}"
-  fi
-  # Handle network failures or cURL timeout (exit code 28)
-  if [ "$curl_rc" -ne 0 ]; then
-    return 28
-  fi
-
-  # Validate HTTP response status
-  if [ "$http_code" = "200" ]; then
-    return 0
-  else
-    return 1
-  fi
+  _b4l_provider_validate_key "$api_url" "$key"
 }
 
 auto_select_model_groq() {
-  local file="$MODELS_FILE" line="" norm="" cnt=0 relative_mfile=""
-  if [ -n "$file" ] && { [ -L "$file" ] || { [ -e "$file" ] && [ ! -f "$file" ]; }; }; then
-    log_error "SEC" "Symbolic link or non-regular models file rejected: $file"
-    return "${BASH4LLM_ERR_SEC:-17}"
-  fi
-  if [ -f "$file" ] && [ -s "$file" ]; then
-    relative_mfile="$(canonical_model_file "groq")"
-    _check_config_file_safe "$relative_mfile" || return "${BASH4LLM_ERR_SEC:-17}"
-    if [ -f "$relative_mfile" ] && [ -s "$relative_mfile" ]; then
-      norm="$(_normalize_model_name "$(head -n1 "$relative_mfile" 2>/dev/null)")"
-      if [ -n "$norm" ] && is_supported_model "$norm"; then
-        printf '%s' "$norm"
-        return 0
-      fi
-    fi
-    while IFS= read -r line || [ -n "$line" ]; do
-      [ -z "$line" ] && continue
-      cnt=$((cnt+1))
-      norm="$(_normalize_model_name "$line")"
-      if is_supported_model "$norm"; then
-        printf '%s' "$norm"
-        return 0
-      fi
-      [ "$cnt" -ge "$MAX_MODELS" ] && break
-    done < "$file"
-  fi
-  return 1
+  _b4l_provider_auto_select_model "groq" "${MODELS_FILE:-}"
 }
 ########################################
 # SECTION: PROVIDER - END
@@ -7456,7 +7625,18 @@ _lock_security_guards() {
               _is_valid_b64_rfc4648 \
               _get_file_signature_tuple \
               _get_file_signature \
-              _safe_copy_regular_file 2>/dev/null || true
+              _safe_copy_regular_file \
+              _b4l_provider_resolve_key \
+              _b4l_provider_collect_messages \
+              _b4l_provider_finalize_payload \
+              _b4l_provider_build_payload_openai \
+              _b4l_provider_call_sync \
+              _b4l_provider_call_streaming \
+              _b4l_provider_call_streaming_openai \
+              _b4l_provider_fetch_json \
+              _b4l_provider_save_models \
+              _b4l_provider_validate_key \
+              _b4l_provider_auto_select_model 2>/dev/null || true
   readonly BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT BASH4LLM_HEAD_C_BIN 2>/dev/null || true
 }
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
@@ -8875,6 +9055,10 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
                  _get_file_signature_tuple \
                  _probe_head_c_candidate _init_head_subsystem _has_head_c_bin _b4l_is_tmpdir_readonly \
                  _is_valid_b64_rfc4648 _locked_refresh_models_from_b64 _safe_copy_regular_file \
+                 _b4l_provider_resolve_key _b4l_provider_collect_messages _b4l_provider_finalize_payload \
+                 _b4l_provider_build_payload_openai _b4l_provider_call_sync _b4l_provider_call_streaming \
+                 _b4l_provider_call_streaming_openai _b4l_provider_fetch_json _b4l_provider_save_models \
+                 _b4l_provider_validate_key _b4l_provider_auto_select_model \
                  diagnose_tls_connection emit_json_diagnostics _cleanup_sourced_env 2>/dev/null || true
     unset BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT BASH4LLM_HEAD_C_BIN _B4L_PATH_ERR_REASON _B4L_LAST_HTTP_CODE 2>/dev/null || true
   }
