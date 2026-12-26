@@ -78,14 +78,14 @@ class Job:
     sse_sequence: int = 0
 
 
-# Pydantic Schemas for API Payload Validation
+# Pydantic Schemas for API Payload Validation (v1/v2 compatible bounds)
 class ChatRequest(BaseModel):
     thread_id: str = Field(default="default", min_length=1, max_length=128)
-    prompt: str = Field(..., min_length=1)
+    prompt: str = Field(..., min_length=1, max_length=10485760)
     stream: bool = True
-    thread_window: int = Field(default=10, ge=0, le=100) # ge=0 allows N=0 for Byte-Budget Mode
-    provider: Optional[str] = None
-    model: Optional[str] = None
+    thread_window: int = Field(default=10, ge=0, le=100)  # ge=0 allows N=0 for Byte-Budget Mode
+    provider: Optional[str] = Field(default=None, max_length=64)
+    model: Optional[str] = Field(default=None, max_length=128)
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     max_tokens: Optional[int] = Field(default=None, ge=1, le=128000)
     system_prompt: Optional[str] = Field(default=None, max_length=10000)
@@ -101,12 +101,12 @@ class RenameThreadRequest(BaseModel):
 
 
 class VaultUnlockRequest(BaseModel):
-    master_password: str = Field(..., min_length=1)
+    master_password: str = Field(..., min_length=1, max_length=1024)
 
 
 class VaultKeyRequest(BaseModel):
     provider: str = Field(..., min_length=1, max_length=64)
-    api_key: str = Field(..., min_length=1)
+    api_key: str = Field(..., min_length=1, max_length=16384)
 
 
 class SetDefaultModelRequest(BaseModel):
