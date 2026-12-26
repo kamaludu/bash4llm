@@ -16,14 +16,121 @@ import hashlib
 import json
 import os
 import re
-import secrets
+import shutil
 import signal
+import stat
 import sys
+import tempfile
 import time
-from typing import Dict, Any, List, Optional
-from models import Job, JobState, TerminationCause
+from typing import Dict, Any, List, Optional, Tuple
 
-THREAD_ID_REGEX = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+from models import Job, JobState, TerminationCause
+from security import (
+    MAX_ATTACHMENTS,
+    MAX_RESPONSE_BYTES,
+    MAX_UPLOAD_BYTES,
+    MODEL_NAME_REGEX,
+    PROVIDER_NAME_REGEX,
+    TEMPLATE_NAME_REGEX,
+    THREAD_ID_REGEX,
+    VAULT_PROVIDER_REGEX,
+    is_path_no_symlinks,
+    read_safe_bytes,
+    resolve_verified_attachment_path,
+    validate_text_bytes,
+    verify_safe_regular_file,
+)
+
+_SAFE_IPC_ENV_KEYS = (
+    "PATH", "HOME", "TMPDIR", "USER", "LOGNAME", "SHELL", "TERM", "NO_COLOR", "TZ",
+    "LANG", "LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LC_NUMERIC", "LC_TIME",
+    "PREFIX", "ANDROID_DATA", "ANDROID_ROOT", "TERMUX_VERSION",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE",
+)
+
+
+def _build_ipc_bash_env(
+    bash4llm_dir: str,
+    tmp_dir: str,
+    config_dir: str,
+    history_dir: str,
+    extras_dir: str,
+    vault_enabled: bool
+) -> Dict[str, str]:
+    """Minimal allowlisted environment for Core-verified Bash IPC calls (zero ambient secrets)."""
+    env: Dict[str, str] = {}
+    for k in _SAFE_IPC_ENV_KEYS:
+        if k in os.environ:
+            env[k] = os.environ[k]
+    env["BASH4LLM_DIR"] = bash4llm_dir
+    env["BASH4LLM_TMPDIR"] = tmp_dir
+    env["BASH4LLM_CONFIG_DIR"] = config_dir
+    env["BASH4LLM_HISTORY_DIR"] = history_dir
+    env["BASH4LLM_EXTRAS_DIR"] = extras_dir
+    env["BASH4LLM_VAULT_ENABLED"] = "1" if vault_enabled else "0"
+    env["BASH4LLM_SOURCE_ONLY"] = "1"
+    env["DRY_RUN"] = "0"
+    env["DEBUG"] = "0"
+    return env
+
+
+async def _run_bash_ipc(
+    bash_code: str,
+    args: List[str],
+    env: Dict[str, str],
+    stdin_bytes: bytes = b"",
+    timeout: float = 30.0
+) -> Tuple[int, bytes, bytes]:
+    bash_bin = shutil.which("bash") or "bash"
+    popen_kwargs: Dict[str, Any] = {
+        "stdin": asyncio.subprocess.PIPE,
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+        "env": env,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+
+    proc = await asyncio.create_subprocess_exec(bash_bin, "-c", bash_code, "--", *args, **popen_kwargs)
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(input=stdin_bytes), timeout=timeout)
+        return (proc.returncode if proc.returncode is not None else 1), stdout, stderr
+    except asyncio.TimeoutError:
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3.0)
+        except Exception:
+            pass
+        return 124, b"", b"IPC timeout"
+
+
+def _fail_job_sync(job: Job, sse_queue: asyncio.Queue, code: int, reason: str) -> None:
+    job.state = JobState.FAILED
+    job.termination_cause = TerminationCause.CORE_EXIT
+    job.core_error_code = code
+    job.core_error_reason = reason[:1024]
+    job.completed_at = time.time()
+
+
+def _matches_thread_segment(fname: str, sha256_hex: str, thread_id: str, allow_gz: bool = False) -> bool:
+    ext_pat = r"\.ndjson(?:\.gz)?" if allow_gz else r"\.ndjson"
+    if fname == f"{sha256_hex}.ndjson":
+        return True
+    if fname.startswith(f"{sha256_hex}.") and (
+        fname.endswith(".ndjson") or (allow_gz and fname.endswith(".ndjson.gz"))
+    ):
+        return True
+    if fname == f"{thread_id}.ndjson":
+        return True
+    if re.fullmatch(rf"{re.escape(thread_id)}\.[0-9]+{ext_pat}", fname):
+        return True
+    return False
 
 
 def append_assistant_history_ndjson(
@@ -33,26 +140,74 @@ def append_assistant_history_ndjson(
     model: Optional[str] = None
 ) -> None:
     """
-    Safely appends the completed assistant response to the session/thread NDJSON
-    history, guaranteeing persistence across refreshes regardless of provider streaming quirks.
+    Fallback writer for history/threads/<sha256>.ndjson only (never creates history/sessions/).
+    Enforces symlink checks, O_NOFOLLOW, fstat, 0600 permissions, and bounded tail deduplication.
     """
     if not THREAD_ID_REGEX.match(thread_id) or not content or not content.strip():
         return
 
-    sha256_hex = hashlib.sha256(thread_id.encode('utf-8')).hexdigest()
-    
-    sessions_dir = os.path.join(history_dir, "sessions")
+    sha256_hex = hashlib.sha256(thread_id.encode("utf-8")).hexdigest()
     threads_dir = os.path.join(history_dir, "threads")
-    os.makedirs(sessions_dir, mode=0o700, exist_ok=True)
-    os.makedirs(threads_dir, mode=0o700, exist_ok=True)
+    if not is_path_no_symlinks(threads_dir, allow_nonexistent=True):
+        return
+    if not os.path.exists(threads_dir):
+        os.makedirs(threads_dir, mode=0o700, exist_ok=True)
+    if not is_path_no_symlinks(threads_dir, allow_nonexistent=False) or not os.path.isdir(threads_dir):
+        return
 
-    target_files = [
-        os.path.join(sessions_dir, f"{sha256_hex}.ndjson"),
-        os.path.join(threads_dir, f"{sha256_hex}.ndjson")
-    ]
+    target_file = os.path.join(threads_dir, f"{sha256_hex}.ndjson")
+    if not is_path_no_symlinks(target_file, allow_nonexistent=True):
+        return
+    if os.path.islink(target_file) or (os.path.exists(target_file) and not os.path.isfile(target_file)):
+        return
 
-    ts = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-    content_hash = hashlib.sha256(f"assistant|{content}".encode('utf-8')).hexdigest()
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    content_cmp = content.rstrip("\r\n")
+    already_appended = False
+
+    if os.path.exists(target_file):
+        try:
+            rfd = os.open(target_file, os.O_RDONLY | nofollow)
+            try:
+                st = os.fstat(rfd)
+                if not stat.S_ISREG(st.st_mode):
+                    return
+                if sys.platform != "win32" and (
+                    st.st_uid != os.geteuid() or (st.st_mode & 0o022) != 0 or st.st_nlink != 1
+                ):
+                    return
+                if st.st_size > 0:
+                    tail_cap = min(max(65536, len(content.encode("utf-8")) + 8192), MAX_RESPONSE_BYTES)
+                    if st.st_size > tail_cap:
+                        os.lseek(rfd, st.st_size - tail_cap, os.SEEK_SET)
+                    bufs: List[bytes] = []
+                    remaining = tail_cap
+                    while remaining > 0:
+                        chunk = os.read(rfd, min(65536, remaining))
+                        if not chunk:
+                            break
+                        bufs.append(chunk)
+                        remaining -= len(chunk)
+                    tail_lines = [ln.strip() for ln in b"".join(bufs).decode("utf-8", errors="replace").splitlines() if ln.strip()]
+                    if tail_lines:
+                        last_obj = json.loads(tail_lines[-1])
+                        if (
+                            isinstance(last_obj, dict)
+                            and last_obj.get("role") == "assistant"
+                            and isinstance(last_obj.get("content"), str)
+                            and last_obj["content"].rstrip("\r\n") == content_cmp
+                        ):
+                            already_appended = True
+            finally:
+                os.close(rfd)
+        except Exception:
+            return
+
+    if already_appended:
+        return
+
+    ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    content_hash = hashlib.sha256(f"assistant|{content}".encode("utf-8")).hexdigest()
     record = {
         "ts": ts,
         "role": "assistant",
@@ -65,30 +220,29 @@ def append_assistant_history_ndjson(
             "id": ""
         }
     }
-    line_to_write = json.dumps(record, separators=(',', ':')) + "\n"
+    line_bytes = (json.dumps(record, separators=(",", ":")) + "\n").encode("utf-8")
 
-    for target_file in target_files:
-        already_appended = False
-        if os.path.isfile(target_file) and os.path.getsize(target_file) > 0:
-            try:
-                with open(target_file, "r", encoding="utf-8", errors="replace") as f:
-                    lines = f.readlines()
-                    if lines:
-                        last_line = lines[-1].strip()
-                        if last_line:
-                            last_obj = json.loads(last_line)
-                            if last_obj.get("role") == "assistant" and last_obj.get("content") == content:
-                                already_appended = True
-            except Exception:
-                pass
-
-        if not already_appended:
-            try:
-                with open(target_file, "a", encoding="utf-8") as f:
-                    f.write(line_to_write)
-                os.chmod(target_file, 0o600)
-            except Exception:
-                pass
+    try:
+        wfd = os.open(target_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND | nofollow, 0o600)
+        try:
+            st = os.fstat(wfd)
+            if not stat.S_ISREG(st.st_mode):
+                return
+            if sys.platform != "win32":
+                if st.st_uid != os.geteuid() or st.st_nlink != 1:
+                    return
+                os.fchmod(wfd, 0o600)
+            view = memoryview(line_bytes)
+            written = 0
+            while written < len(line_bytes):
+                n = os.write(wfd, view[written:])
+                if n <= 0:
+                    break
+                written += n
+        finally:
+            os.close(wfd)
+    except Exception:
+        pass
 
 
 async def execute_job_subprocess(
@@ -99,74 +253,155 @@ async def execute_job_subprocess(
     sse_queue: asyncio.Queue
 ) -> None:
     """
-    Asynchronously invokes the bash4llm core script via pipe.
-    Writes stdin concurrently with stdout/stderr reads to prevent OS Pipe Deadlocks.
+    Asynchronously invokes bash4llm core without shell=True.
+    Validates all CLI parameters and confines attachments to gui_uploads/.
+    Combines attachments + prompt into a single 0600 temp file so Core never drops the prompt.
     """
-    safe_thread_id = job.thread_id if THREAD_ID_REGEX.match(job.thread_id) else "default"
-    cmd = [
-        "bash",
-        core_script_path,
-        "--thread", safe_thread_id,
-        "--thread-window", str(job.thread_window),
-        "--json-diagnostics"
-    ]
-
-    if job.stream:
-        cmd.append("--stream")
-
-    if job.provider:
-        cmd.extend(["--provider", job.provider])
-    if job.model and job.model.lower() != "default":
-        cmd.extend(["--model", job.model])
-    if job.system_prompt:
-        cmd.extend(["--system", job.system_prompt])
-    if job.temperature is not None:
-        cmd.extend(["--temperature", str(job.temperature)])
-    if job.max_tokens is not None:
-        cmd.extend(["--max", str(job.max_tokens)])
-    if job.template:
-        cmd.extend(["--template", job.template])
-    if job.validate_sml:
-        cmd.append("--validate-sml")
-    if job.sanitize_output:
-        cmd.append("--sanitize")
-
-    if job.attachments:
-        for att_path in job.attachments:
-            if os.path.isfile(att_path) and os.access(att_path, os.R_OK):
-                cmd.extend(["-f", att_path])
-
-    # Dynamic Environment Injection for Extras
-    sanitized_env["BASH4LLM_SESSION_ENGINE"] = "on"
-    if job.target_bytes is not None:
-        sanitized_env["BASH4LLM_SESSION_TARGET_BYTES"] = str(job.target_bytes)
-    sanitized_env["SANITIZE_OUTPUT"] = "1" if job.sanitize_output else "0"
-
-    job.state = JobState.STARTING
-    job.started_at = time.time()
-
+    combined_input_file: Optional[str] = None
     process = None
     stderr_lines: List[str] = []
 
     try:
-        process = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=sanitized_env,
-            cwd=runtime_dir
-        )
+        if not THREAD_ID_REGEX.match(job.thread_id or ""):
+            _fail_job_sync(job, sse_queue, 17, "Invalid thread_id rejected")
+            return
+        safe_thread_id = job.thread_id
+
+        if job.provider is not None:
+            if not PROVIDER_NAME_REGEX.match(job.provider) or job.provider == "list":
+                _fail_job_sync(job, sse_queue, 17, "Invalid provider identifier rejected")
+                return
+        if job.model is not None and job.model.lower() != "default":
+            if not MODEL_NAME_REGEX.match(job.model):
+                _fail_job_sync(job, sse_queue, 17, "Invalid model identifier rejected")
+                return
+        if job.template is not None:
+            if not TEMPLATE_NAME_REGEX.match(job.template):
+                _fail_job_sync(job, sse_queue, 17, "Invalid template name rejected")
+                return
+        if not is_path_no_symlinks(core_script_path, allow_nonexistent=False) or not os.path.isfile(core_script_path):
+            _fail_job_sync(job, sse_queue, 17, "Core script path failed security check")
+            return
+
+        bash_bin = shutil.which("bash") or "bash"
+        cmd = [
+            bash_bin,
+            core_script_path,
+            "--thread", safe_thread_id,
+            "--thread-window", str(job.thread_window),
+            "--json-diagnostics"
+        ]
+
+        if job.stream:
+            cmd.append("--stream")
+        if job.provider:
+            cmd.extend(["--provider", job.provider])
+        if job.model and job.model.lower() != "default":
+            cmd.extend(["--model", job.model])
+        if job.system_prompt:
+            cmd.extend(["--system", job.system_prompt])
+        if job.temperature is not None:
+            temp_str = f"{job.temperature:.6f}".rstrip("0").rstrip(".") or "0"
+            cmd.extend(["--temperature", temp_str])
+        if job.max_tokens is not None:
+            cmd.extend(["--max", str(job.max_tokens)])
+        if job.template:
+            cmd.extend(["--template", job.template])
+        if job.validate_sml:
+            cmd.append("--validate-sml")
+        if job.sanitize_output:
+            cmd.append("--sanitize")
+
+        stdin_payload = (job.prompt or "").encode("utf-8")
+
+        if job.attachments:
+            if len(job.attachments) > MAX_ATTACHMENTS:
+                _fail_job_sync(job, sse_queue, 15, f"Too many attachments (max {MAX_ATTACHMENTS})")
+                return
+            upload_dir = os.path.join(runtime_dir, "gui_uploads")
+            parts: List[str] = []
+            total_att_bytes = 0
+            for att_path in job.attachments:
+                try:
+                    att_real = resolve_verified_attachment_path(att_path, upload_dir, MAX_UPLOAD_BYTES)
+                    raw = read_safe_bytes(att_real, MAX_UPLOAD_BYTES, check_nlink=True)
+                except PermissionError as exc:
+                    _fail_job_sync(job, sse_queue, 17, f"Attachment rejected: {exc}")
+                    return
+                except ValueError as exc:
+                    _fail_job_sync(job, sse_queue, 15, f"Attachment rejected: {exc}")
+                    return
+                if not validate_text_bytes(raw):
+                    _fail_job_sync(job, sse_queue, 17, "Attachment rejected: binary, invalid UTF-8, or forbidden control/bidi bytes")
+                    return
+                total_att_bytes += len(raw)
+                if total_att_bytes > MAX_UPLOAD_BYTES:
+                    _fail_job_sync(job, sse_queue, 15, f"Combined attachments exceed {MAX_UPLOAD_BYTES} bytes")
+                    return
+                display_name = os.path.basename(att_real)[17:]
+                parts.append(f"--- FILE: {display_name} ---\n\n{raw.decode('utf-8', errors='strict')}")
+
+            if job.prompt:
+                if not validate_text_bytes(stdin_payload):
+                    _fail_job_sync(job, sse_queue, 17, "Prompt rejected: invalid UTF-8 or forbidden control/bidi bytes")
+                    return
+                parts.append(job.prompt)
+
+            combined_bytes = "\n\n".join(parts).encode("utf-8")
+            if len(combined_bytes) > MAX_UPLOAD_BYTES:
+                _fail_job_sync(job, sse_queue, 15, f"Combined input exceeds {MAX_UPLOAD_BYTES} bytes")
+                return
+
+            fd, combined_input_file = tempfile.mkstemp(prefix=".gui_combined_", dir=runtime_dir)
+            try:
+                if sys.platform != "win32":
+                    os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    fd = -1
+                    f.write(combined_bytes)
+                    f.flush()
+            finally:
+                if fd != -1:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+            cmd.extend(["-f", combined_input_file])
+            stdin_payload = b""
+
+        env = dict(sanitized_env)
+        env.pop("RUN_TMPDIR", None)
+        env["BASH4LLM_SESSION_ENGINE"] = "on"
+        if job.target_bytes is not None:
+            env["BASH4LLM_SESSION_TARGET_BYTES"] = str(job.target_bytes)
+        env["SANITIZE_OUTPUT"] = "1" if job.sanitize_output else "0"
+
+        job.state = JobState.STARTING
+        job.started_at = time.time()
+
+        popen_kwargs: Dict[str, Any] = {
+            "stdin": asyncio.subprocess.PIPE,
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+            "env": env,
+            "cwd": runtime_dir,
+        }
+        if os.name == "posix":
+            popen_kwargs["start_new_session"] = True
+
+        process = await asyncio.create_subprocess_exec(*cmd, **popen_kwargs)
         job.process_pid = process.pid
+        if os.name == "posix":
+            job.process_group_id = process.pid
         job.state = JobState.RUNNING
 
-        # Concurrent Stdin Writer with complete exception safety
         async def stdin_writer():
             try:
                 if process and process.stdin:
-                    prompt_bytes = (job.prompt or "").encode('utf-8')
-                    process.stdin.write(prompt_bytes)
-                    await process.stdin.drain()
+                    if stdin_payload:
+                        process.stdin.write(stdin_payload)
+                        await process.stdin.drain()
                     process.stdin.close()
                     try:
                         await process.stdin.wait_closed()
@@ -175,13 +410,27 @@ async def execute_job_subprocess(
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
 
-        # Incremental UTF-8 Decoder for stdout token streaming
         async def stdout_reader():
             if not process or not process.stdout:
                 return
-            decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
-            chunk_size = 1024
-            while chunk := await process.stdout.read(chunk_size):
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            total_out_bytes = 0
+            truncated = False
+            while chunk := await process.stdout.read(1024):
+                total_out_bytes += len(chunk)
+                if total_out_bytes > MAX_RESPONSE_BYTES:
+                    if not truncated:
+                        truncated = True
+                        job.core_error_code = 15
+                        job.core_error_reason = f"Output exceeded {MAX_RESPONSE_BYTES} bytes limit"
+                        try:
+                            if os.name == "posix" and job.process_group_id:
+                                os.killpg(job.process_group_id, signal.SIGTERM)
+                            else:
+                                process.terminate()
+                        except OSError:
+                            pass
+                    continue
                 segment = decoder.decode(chunk, final=False)
                 if segment:
                     job.prompt_response += segment
@@ -191,55 +440,57 @@ async def execute_job_subprocess(
                         "event": "token",
                         "data": json.dumps({"delta": segment})
                     })
-            tail = decoder.decode(b'', final=True)
-            if tail:
-                job.prompt_response += tail
-                job.sse_sequence += 1
-                await sse_queue.put({
-                    "id": job.sse_sequence,
-                    "event": "token",
-                    "data": json.dumps({"delta": tail})
-                })
+            if not truncated:
+                tail = decoder.decode(b"", final=True)
+                if tail:
+                    job.prompt_response += tail
+                    job.sse_sequence += 1
+                    await sse_queue.put({
+                        "id": job.sse_sequence,
+                        "event": "token",
+                        "data": json.dumps({"delta": tail})
+                    })
 
-        # Resilient JSON diagnostics and raw error parser for stderr
         async def stderr_reader():
             if not process or not process.stderr:
                 return
             async for line in process.stderr:
-                line_str = line.decode('utf-8', errors='replace').strip()
+                line_str = line.decode("utf-8", errors="replace").strip()
                 if not line_str:
                     continue
-                stderr_lines.append(line_str)
+                if len(stderr_lines) >= 200:
+                    stderr_lines.pop(0)
+                stderr_lines.append(line_str[:1024])
                 if "{" in line_str and "}" in line_str:
                     try:
                         start_idx = line_str.find("{")
                         end_idx = line_str.rfind("}") + 1
                         diag = json.loads(line_str[start_idx:end_idx])
-                        if diag.get("bash4llm_status") == "ERROR":
-                            job.core_error_code = diag.get("code")
+                        if isinstance(diag, dict) and diag.get("bash4llm_status") == "ERROR":
+                            code_val = diag.get("code")
+                            if isinstance(code_val, int):
+                                job.core_error_code = code_val
                             msg = diag.get("message")
                             reason = diag.get("reason")
-                            job.core_error_reason = msg if msg else reason
+                            chosen = msg if msg else reason
+                            if chosen is not None:
+                                job.core_error_reason = str(chosen)[:1024]
                     except Exception:
                         pass
 
-        # Concurrent Gather to guarantee deadlock-free pipe processing
         await asyncio.gather(stdin_writer(), stdout_reader(), stderr_reader(), process.wait())
 
         job.exit_code = process.returncode
 
-        # State Machine Resolution & Clear Descriptive Error Mapping
         if job.termination_requested or job.state == JobState.CANCEL_REQUESTED:
             job.state = JobState.CANCELLED
             if job.termination_cause is None:
                 job.termination_cause = TerminationCause.SIGTERM
-        elif process.returncode == 0:
+        elif process.returncode == 0 and job.core_error_code is None:
             job.state = JobState.COMPLETED
             job.termination_cause = TerminationCause.NATURAL
-            
-            # Persist assistant response directly to ensure history consistency
             if job.prompt_response and job.prompt_response.strip():
-                history_dir = sanitized_env.get("BASH4LLM_HISTORY_DIR")
+                history_dir = env.get("BASH4LLM_HISTORY_DIR")
                 if history_dir:
                     append_assistant_history_ndjson(
                         history_dir=history_dir,
@@ -250,32 +501,41 @@ async def execute_job_subprocess(
         else:
             job.state = JobState.FAILED
             job.termination_cause = TerminationCause.CORE_EXIT
-            
-            # Map canonical Core Error Code 10 (Missing API Key / Locked Vault)
             if job.core_error_code == 10:
                 job.core_error_reason = "Vault is locked or API key missing. Please unlock the Vault or save an API key."
+            elif job.core_error_code == 17 and not job.core_error_reason:
+                job.core_error_reason = "Request rejected by security policy (code 17)."
             elif not job.core_error_reason and stderr_lines:
-                error_candidates = [l for l in stderr_lines if "ERROR:" in l or "FATAL:" in l]
-                job.core_error_reason = error_candidates[-1] if error_candidates else stderr_lines[-1]
+                error_candidates = [ln for ln in stderr_lines if "ERROR:" in ln or "FATAL:" in ln]
+                job.core_error_reason = (error_candidates[-1] if error_candidates else stderr_lines[-1])[:1024]
 
     except Exception as exc:
         job.state = JobState.FAILED
         job.termination_cause = TerminationCause.UNKNOWN
-        job.core_error_reason = str(exc)
+        job.core_error_reason = str(exc)[:1024]
     finally:
-        # Zero Zombie Process Guarantee
         if process and process.returncode is None:
             try:
-                process.terminate()
-                await process.wait()
+                if os.name == "posix" and job.process_group_id:
+                    os.killpg(job.process_group_id, signal.SIGTERM)
+                else:
+                    process.terminate()
+                await asyncio.wait_for(process.wait(), timeout=3.0)
             except Exception:
                 try:
-                    process.kill()
+                    if os.name == "posix" and job.process_group_id:
+                        os.killpg(job.process_group_id, signal.SIGKILL)
+                    else:
+                        process.kill()
                 except Exception:
                     pass
+        if combined_input_file and not os.path.islink(combined_input_file):
+            try:
+                os.remove(combined_input_file)
+            except OSError:
+                pass
 
         job.completed_at = time.time()
-        # Broadcast final status event via SSE
         await sse_queue.put({
             "id": job.sse_sequence + 1,
             "event": "done",
@@ -306,16 +566,27 @@ async def cancel_job_process(job: Job) -> bool:
             await proc.wait()
             job.termination_cause = TerminationCause.SIGKILL
         else:
-            os.kill(job.process_pid, signal.SIGTERM)
+            def _send(sig: int) -> None:
+                if job.process_group_id:
+                    try:
+                        os.killpg(job.process_group_id, sig)
+                        return
+                    except ProcessLookupError:
+                        raise
+                    except OSError:
+                        pass
+                os.kill(job.process_pid, sig)
+
+            _send(signal.SIGTERM)
             job.termination_cause = TerminationCause.SIGTERM
-            
+
             for _ in range(50):
                 await asyncio.sleep(0.1)
                 if job.state == JobState.CANCELLED:
                     return True
-            
+
             try:
-                os.kill(job.process_pid, signal.SIGKILL)
+                _send(signal.SIGKILL)
                 job.termination_cause = TerminationCause.SIGKILL
             except ProcessLookupError:
                 pass
@@ -324,47 +595,47 @@ async def cancel_job_process(job: Job) -> bool:
         job.state = JobState.CANCELLED
         return True
     except Exception as exc:
-        job.core_error_reason = f"Cancellation failed: {exc}"
+        job.core_error_reason = f"Cancellation failed: {exc}"[:1024]
         return False
 
 
 def read_thread_history_ndjson(history_dir: str, thread_id: str) -> List[Dict[str, Any]]:
     """
-    Reads thread and session history across all canonical directories (sessions and threads)
-    supporting both plain-text IDs and SHA-256 hashed filenames.
+    Reads thread history from history/threads (and legacy history/sessions read-only).
+    Enforces symlink checks, O_NOFOLLOW, exact segment matching, and total byte cap.
     """
     if not THREAD_ID_REGEX.match(thread_id):
         return []
 
-    sha256_hex = hashlib.sha256(thread_id.encode('utf-8')).hexdigest()
-
+    sha256_hex = hashlib.sha256(thread_id.encode("utf-8")).hexdigest()
     candidate_dirs = [
+        os.path.join(history_dir, "threads"),
         os.path.join(history_dir, "sessions"),
-        os.path.join(history_dir, "threads")
     ]
 
     files_to_read: List[str] = []
-
     for d in candidate_dirs:
-        if not os.path.isdir(d):
+        if not is_path_no_symlinks(d, allow_nonexistent=False) or not os.path.isdir(d):
             continue
-        for base_name in (sha256_hex, thread_id):
-            base_path = os.path.join(d, f"{base_name}.ndjson")
-            if os.path.isfile(base_path) and os.access(base_path, os.R_OK):
-                if base_path not in files_to_read:
-                    files_to_read.append(base_path)
-
-            try:
-                seg_files = []
-                for fname in sorted(os.listdir(d)):
-                    if fname.startswith(f"{base_name}.") and fname.endswith(".ndjson"):
-                        full_p = os.path.join(d, fname)
-                        if full_p not in files_to_read and not fname.endswith(".gz"):
-                            seg_files.append(full_p)
-                files_to_read.extend(seg_files)
-            except Exception:
-                pass
-
+        try:
+            entries = sorted(os.listdir(d))
+        except OSError:
+            continue
+        base_matches = []
+        seg_matches = []
+        for fname in entries:
+            if fname.endswith(".gz"):
+                continue
+            if not _matches_thread_segment(fname, sha256_hex, thread_id, allow_gz=False):
+                continue
+            full_p = os.path.join(d, fname)
+            if not verify_safe_regular_file(full_p, check_nlink=True):
+                continue
+            if fname in (f"{sha256_hex}.ndjson", f"{thread_id}.ndjson"):
+                base_matches.append(full_p)
+            else:
+                seg_matches.append(full_p)
+        files_to_read.extend(base_matches + seg_matches)
         if files_to_read:
             break
 
@@ -372,26 +643,31 @@ def read_thread_history_ndjson(history_dir: str, thread_id: str) -> List[Dict[st
         return []
 
     messages: List[Dict[str, Any]] = []
+    total_read = 0
     for file_path in files_to_read:
+        remaining = MAX_RESPONSE_BYTES - total_read
+        if remaining <= 0:
+            break
         try:
-            with open(file_path, 'r', encoding='utf-8', errors='replace') as f:
-                for line in f:
-                    line_str = line.strip()
-                    if not line_str:
-                        continue
-                    try:
-                        msg_obj = json.loads(line_str)
-                        if isinstance(msg_obj, dict):
-                            role = msg_obj.get("role")
-                            content = msg_obj.get("content")
-                            if role is not None and content is not None:
-                                messages.append({"role": role, "content": content})
-                            else:
-                                messages.append(msg_obj)
-                    except Exception:
-                        continue
+            raw = read_safe_bytes(file_path, remaining, check_nlink=True)
         except Exception:
             continue
+        total_read += len(raw)
+        for line_str in raw.decode("utf-8", errors="replace").splitlines():
+            line_str = line_str.strip()
+            if not line_str:
+                continue
+            try:
+                msg_obj = json.loads(line_str)
+                if isinstance(msg_obj, dict):
+                    role = msg_obj.get("role")
+                    content = msg_obj.get("content")
+                    if role is not None and content is not None:
+                        messages.append({"role": role, "content": content})
+                    else:
+                        messages.append(msg_obj)
+            except Exception:
+                continue
 
     return messages
 
@@ -401,90 +677,103 @@ async def get_session_snapshot_ipc(
     config_dir: str,
     history_dir: str,
     tmp_dir: str,
-    thread_id: str
+    thread_id: str,
+    core_script_path: Optional[str] = None,
+    bash4llm_dir: Optional[str] = None
 ) -> Dict[str, Any]:
     """
-    Executes session_engine_snapshot or falls back to multi-directory calculation
-    guaranteeing accurate statistics for message counts, segments, and byte size.
+    Executes session_engine_snapshot after Core verify_module_integrity (Ed25519 + SHA-256)
+    on a staged copy, or falls back to safe local scan if session-engine.sh is absent.
+    Fails closed (_sec_error=True) on rc == 17.
     """
     if not THREAD_ID_REGEX.match(thread_id):
         return {"error": "Invalid thread_id format"}
 
+    sha256_hex = hashlib.sha256(thread_id.encode("utf-8")).hexdigest()
+    b4l_dir = bash4llm_dir or os.path.dirname(os.path.abspath(config_dir))
     session_engine_script = os.path.join(extras_dir, "session", "session-engine.sh")
-    
-    os.makedirs(os.path.join(history_dir, "threads"), mode=0o700, exist_ok=True)
-    os.makedirs(os.path.join(history_dir, "sessions"), mode=0o700, exist_ok=True)
 
-    sha256_hex = hashlib.sha256(thread_id.encode('utf-8')).hexdigest()
+    if os.path.lexists(session_engine_script):
+        if not core_script_path or not is_path_no_symlinks(core_script_path, allow_nonexistent=False):
+            return {"error": "Core script unavailable for Session Engine integrity check", "_sec_error": True}
+        if not is_path_no_symlinks(session_engine_script, allow_nonexistent=False) or not os.path.isfile(session_engine_script):
+            return {"error": "Session Engine path failed security check", "_sec_error": True}
 
-    if os.path.isfile(session_engine_script):
+        bash_code = """
+set -euo pipefail
+umask 077
+core_script="$1"
+extras_dir="$2"
+sid="$3"
+out_file="$4"
+[ -n "$core_script" ] && [ ! -L "$core_script" ] && [ -f "$core_script" ] && [ -r "$core_script" ] || exit 17
+BASH4LLM_SOURCE_ONLY=1
+BASH4LLM_VAULT_ENABLED=0
+# shellcheck source=/dev/null
+. "$core_script" >/dev/null || exit $?
+se_src="${extras_dir%/}/session/session-engine.sh"
+[ -L "$se_src" ] && exit 17
+[ -f "$se_src" ] && [ -r "$se_src" ] || exit 1
+validate_path_security "$se_src" || exit 17
+se_staged="$(_tmpf file "$BASH4LLM_TMPDIR" "staged.se" 2>/dev/null)" || exit 15
+trap '[ -n "${se_staged:-}" ] && [ ! -L "$se_staged" ] && rm -f -- "$se_staged" 2>/dev/null || true' EXIT
+_safe_copy_regular_file "$se_src" "$se_staged" || exit 17
+verify_module_integrity "$se_staged" "vendor" "session/session-engine.sh" || exit 17
+bash -n "$se_staged" >/dev/null 2>&1 || exit 17
+# shellcheck source=/dev/null
+. "$se_staged" >/dev/null || exit 17
+rm -f -- "$se_staged" 2>/dev/null || true
+se_staged=""
+session_engine_snapshot "$sid" "$out_file"
+"""
+        env = _build_ipc_bash_env(b4l_dir, tmp_dir, config_dir, history_dir, extras_dir, vault_enabled=False)
         for test_sid in (sha256_hex, thread_id):
-            out_file = os.path.join(tmp_dir, f"snapshot_{secrets.token_hex(8)}.json")
-
-            env = {**os.environ}
-            env["BASH4LLM_DIR"] = os.path.dirname(config_dir)
-            env["BASH4LLM_CONFIG_DIR"] = config_dir
-            env["BASH4LLM_HISTORY_DIR"] = history_dir
-            env["BASH4LLM_EXTRAS_DIR"] = extras_dir
-            env["RUN_TMPDIR"] = tmp_dir
-            env["BASH4LLM_TMPDIR"] = tmp_dir
-            env["B4L_IPC_THREAD_ID"] = test_sid
-            env["B4L_IPC_OUT_FILE"] = out_file
-            env["B4L_IPC_ENGINE_SCRIPT"] = session_engine_script
-
-            bash_code = """
-            source "$B4L_IPC_ENGINE_SCRIPT"
-            session_engine_snapshot "$B4L_IPC_THREAD_ID" "$B4L_IPC_OUT_FILE"
-            """
-
+            snap_dir = tempfile.mkdtemp(prefix="snap_", dir=tmp_dir)
             try:
-                proc = await asyncio.create_subprocess_exec(
-                    "bash", "-c", bash_code,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    env=env
+                if sys.platform != "win32":
+                    os.chmod(snap_dir, 0o700)
+                out_file = os.path.join(snap_dir, "snapshot.json")
+                rc, _, _ = await _run_bash_ipc(
+                    bash_code,
+                    [core_script_path, extras_dir, test_sid, out_file],
+                    env,
+                    timeout=20.0
                 )
-                await proc.communicate()
-
-                if os.path.isfile(out_file) and os.path.getsize(out_file) > 0:
-                    try:
-                        with open(out_file, "r", encoding="utf-8") as f:
-                            data = json.load(f)
-                        stats = data.get("stats", {})
-                        if stats.get("message_count", 0) > 0:
+                if rc == 17:
+                    return {"error": "Session Engine integrity verification failed", "_sec_error": True}
+                if rc == 0 and verify_safe_regular_file(out_file, check_nlink=True):
+                    raw = read_safe_bytes(out_file, MAX_REQUEST_BODY_BYTES, check_nlink=True)
+                    if raw:
+                        data = json.loads(raw.decode("utf-8", errors="strict"))
+                        if isinstance(data, dict) and data.get("stats", {}).get("message_count", 0) > 0:
                             return data
-                    finally:
-                        try:
-                            os.remove(out_file)
-                        except OSError:
-                            pass
             except Exception:
                 pass
+            finally:
+                shutil.rmtree(snap_dir, ignore_errors=True)
 
     messages = read_thread_history_ndjson(history_dir, thread_id)
-    
     total_size_bytes = 0
     segment_count = 0
-    candidate_dirs = [
-        os.path.join(history_dir, "sessions"),
-        os.path.join(history_dir, "threads")
-    ]
-    
     scanned_files = set()
-    for d in candidate_dirs:
-        if not os.path.isdir(d):
+    for d in (os.path.join(history_dir, "threads"), os.path.join(history_dir, "sessions")):
+        if not is_path_no_symlinks(d, allow_nonexistent=False) or not os.path.isdir(d):
             continue
-        for base_name in (sha256_hex, thread_id):
-            try:
-                for fname in os.listdir(d):
-                    if fname == f"{base_name}.ndjson" or (fname.startswith(f"{base_name}.") and (fname.endswith(".ndjson") or fname.endswith(".ndjson.gz"))):
-                        fpath = os.path.join(d, fname)
-                        if fpath not in scanned_files and os.path.isfile(fpath):
-                            scanned_files.add(fpath)
-                            segment_count += 1
-                            total_size_bytes += os.path.getsize(fpath)
-            except Exception:
-                pass
+        try:
+            entries = os.listdir(d)
+        except OSError:
+            continue
+        for fname in entries:
+            if not _matches_thread_segment(fname, sha256_hex, thread_id, allow_gz=True):
+                continue
+            fpath = os.path.join(d, fname)
+            if fpath not in scanned_files and verify_safe_regular_file(fpath, check_nlink=True):
+                scanned_files.add(fpath)
+                segment_count += 1
+                try:
+                    total_size_bytes += os.lstat(fpath).st_size
+                except OSError:
+                    pass
 
     return {
         "session_id": thread_id,
@@ -502,118 +791,189 @@ async def test_vault_unlock_ipc(
     extras_dir: str,
     config_dir: str,
     tmp_dir: str,
-    master_password: str
-) -> bool:
+    master_password: str,
+    core_script_path: Optional[str] = None,
+    bash4llm_dir: Optional[str] = None
+) -> Tuple[bool, int, Optional[str]]:
     """
-    Tests master password validity or bootstraps canonical vault triad (keys.enc, keys.rec, keys.dat)
-    if not existing on disk (Zero-State Clean Install).
+    Validates master password or bootstraps B4LV2 vault triad (keys.enc, keys.rec, keys.dat)
+    via Core-verified openssl-helper.sh. Passes master_password strictly on stdin (NUL-delimited).
+    Returns: (success, rc, one_time_recovery_key_if_initialized)
+      rc: 0=ok, 1=operational/partial-vault error, 2=bad password/MAC, 3=password too short, 17=security violation
     """
-    openssl_helper_script = os.path.join(extras_dir, "security", "openssl-helper.sh")
-    if not os.path.isfile(openssl_helper_script):
-        return False
+    if not master_password or any(c in master_password for c in ("\n", "\r", "\x00")) or not master_password.strip():
+        return False, 2, None
+    if not core_script_path or not is_path_no_symlinks(core_script_path, allow_nonexistent=False):
+        return False, 17, None
 
-    env = {**os.environ}
-    env["BASH4LLM_CONFIG_DIR"] = config_dir
-    env["RUN_TMPDIR"] = tmp_dir
-    env["BASH4LLM_TMPDIR"] = tmp_dir
-    env["_B4L_RT_CTX"] = master_password
-    env["B4L_IPC_HELPER_SCRIPT"] = openssl_helper_script
+    b4l_dir = bash4llm_dir or os.path.dirname(os.path.abspath(config_dir))
+    history_dir = os.path.join(b4l_dir, "history")
 
     bash_code = """
-    source "$B4L_IPC_HELPER_SCRIPT"
-    vault_file="${BASH4LLM_CONFIG_DIR}/keys.enc"
-    rec_file="${BASH4LLM_CONFIG_DIR}/keys.rec"
-    dat_file="${BASH4LLM_CONFIG_DIR}/keys.dat"
-
-    # Non-interactive Vault Bootstrap on Clean Install
-    if [ ! -f "$vault_file" ]; then
-        safe_mkdir "$BASH4LLM_CONFIG_DIR" 700
-        vault_key="$(openssl rand -hex 32 2>/dev/null || printf 'vk-%s-%s-%s' "$(date +%s)" "$RANDOM" "$RANDOM")"
-        recovery_key="$(openssl rand -hex 16 2>/dev/null || printf 'rec-%s-%s' "$(date +%s)" "$RANDOM")"
-
-        _vault_encrypt_to_file "$vault_key" "$vault_file" "$_B4L_RT_CTX" || exit 1
-        _vault_encrypt_to_file "$vault_key" "$rec_file" "$recovery_key" || exit 1
-        _vault_encrypt_to_file "{}" "$dat_file" "$vault_key" || exit 1
-        exit 0
-    fi
-
-    vault_key="$(_vault_decrypt_file "$vault_file" "$_B4L_RT_CTX" 2>/dev/null || true)"
-    if [ -n "$vault_key" ]; then
-        if [ -f "$dat_file" ]; then
-            payload="$(_vault_decrypt_file "$dat_file" "$vault_key" 2>/dev/null || true)"
-            if [ -n "$payload" ] && printf '%s' "$payload" | jq -e . >/dev/null 2>&1; then
-                exit 0
-            else
-                exit 1
-            fi
-        fi
-        exit 0
-    else
-        exit 1
-    fi
-    """
-
+set -euo pipefail
+umask 077
+core_script="$1"
+cfg_dir="$2"
+[ -n "$core_script" ] && [ ! -L "$core_script" ] && [ -f "$core_script" ] && [ -r "$core_script" ] || exit 17
+IFS= read -r -d '' master_pass || true
+case "$master_pass" in *$'\\n'*|*$'\r'*) exit 1 ;; esac
+[[ "$master_pass" =~ [^[:space:]] ]] || exit 2
+BASH4LLM_SOURCE_ONLY=1
+BASH4LLM_VAULT_ENABLED=1
+# shellcheck source=/dev/null
+. "$core_script" >/dev/null || exit $?
+[ "${BASH4LLM_OPENSSL_ACTIVE:-0}" -eq 1 ] || exit 1
+[ "${_BASH4LLM_VAULT_PBKDF2:-0}" -eq 1 ] || exit 17
+_v_cfg="${cfg_dir%/}"
+vault_file="${_v_cfg}/keys.enc"
+rec_file="${_v_cfg}/keys.rec"
+dat_file="${_v_cfg}/keys.dat"
+jq_bin="$(type -P jq 2>/dev/null || true)"
+[ -n "$jq_bin" ] || exit 1
+if [ -L "$_v_cfg" ] || [ -L "$vault_file" ] || [ -L "$rec_file" ] || [ -L "$dat_file" ]; then
+  exit 17
+fi
+if [ ! -e "$vault_file" ] && [ ! -e "$rec_file" ] && [ ! -e "$dat_file" ]; then
+  [ "${#master_pass}" -ge 11 ] || exit 3
+  ossl_bin="$(_resolve_openssl_bin "any" 2>/dev/null || true)"
+  [ -n "$ossl_bin" ] && [ -x "$ossl_bin" ] && [ ! -d "$ossl_bin" ] || exit 1
+  recovery_key="$(LC_ALL=C "$ossl_bin" rand -hex 16 2>/dev/null || true)"
+  recovery_key="${recovery_key,,}"
+  [[ "$recovery_key" =~ ^[0-9a-f]{32}$ ]] || exit 1
+  vault_key="$(LC_ALL=C "$ossl_bin" rand -hex 32 2>/dev/null || true)"
+  vault_key="${vault_key,,}"
+  [[ "$vault_key" =~ ^[0-9a-f]{64}$ ]] || exit 1
+  safe_mkdir "$_v_cfg" 700 || exit $?
+  _vault_encrypt_to_file "$vault_key" "$vault_file" "$master_pass" "enc" || exit 1
+  if ! _vault_encrypt_to_file "$vault_key" "$rec_file" "$recovery_key" "rec"; then
+    [ ! -L "$vault_file" ] && rm -f -- "$vault_file" 2>/dev/null || true
+    exit 1
+  fi
+  if ! _vault_encrypt_to_file '{}' "$dat_file" "$vault_key" "dat"; then
+    [ ! -L "$vault_file" ] && rm -f -- "$vault_file" 2>/dev/null || true
+    [ ! -L "$rec_file" ] && rm -f -- "$rec_file" 2>/dev/null || true
+    exit 1
+  fi
+  master_pass=""
+  vault_key=""
+  printf 'INIT\\t%s\\n' "$recovery_key"
+  exit 0
+fi
+if [ ! -f "$vault_file" ] || [ ! -f "$dat_file" ]; then
+  exit 1
+fi
+validate_path_security "$vault_file" || exit 17
+validate_path_security "$dat_file" || exit 17
+v_rc=0
+vault_key="$(_vault_decrypt_file "$vault_file" "$master_pass" "enc")" || v_rc=$?
+master_pass=""
+[ "$v_rc" -eq 17 ] && exit 17
+[ "$v_rc" -eq 0 ] && [[ "$vault_key" =~ ^[0-9a-f]{64}$ ]] || exit 2
+d_rc=0
+payload="$(_vault_decrypt_file "$dat_file" "$vault_key" "dat")" || d_rc=$?
+vault_key=""
+[ "$d_rc" -eq 17 ] && exit 17
+[ "$d_rc" -eq 0 ] && [ -n "$payload" ] && printf '%s' "$payload" | "$jq_bin" -e 'type == "object"' >/dev/null 2>&1 || exit 2
+printf 'OK\\n'
+exit 0
+"""
+    env = _build_ipc_bash_env(b4l_dir, tmp_dir, config_dir, history_dir, extras_dir, vault_enabled=True)
     try:
-        proc = await asyncio.create_subprocess_exec(
-            "bash", "-c", bash_code,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env
+        rc, stdout, _ = await _run_bash_ipc(
+            bash_code,
+            [core_script_path, config_dir],
+            env,
+            stdin_bytes=master_password.encode("utf-8") + b"\x00",
+            timeout=30.0
         )
-        await proc.wait()
-        return proc.returncode == 0
+        if rc == 0:
+            out_str = stdout.decode("utf-8", errors="replace").strip()
+            if out_str.startswith("INIT\t"):
+                rec = out_str[5:]
+                if re.fullmatch(r"[0-9a-f]{32}", rec):
+                    return True, 0, rec
+                return False, 1, None
+            if out_str == "OK":
+                return True, 0, None
+            return False, 1, None
+        return False, rc, None
     except Exception:
-        return False
+        return False, 1, None
 
 
 async def get_vault_keys_ipc(
     extras_dir: str,
     config_dir: str,
     tmp_dir: str,
-    master_password: str
-) -> List[str]:
+    master_password: str,
+    core_script_path: Optional[str] = None,
+    bash4llm_dir: Optional[str] = None
+) -> Tuple[List[str], int]:
     """
-    Extracts configured provider names from keys.dat using decrypted payload.
+    Extracts configured provider names from B4LV2 keys.dat using Core-verified openssl-helper.sh.
+    Passes master_password strictly on stdin (NUL-delimited).
     """
-    openssl_helper_script = os.path.join(extras_dir, "security", "openssl-helper.sh")
-    if not os.path.isfile(openssl_helper_script):
-        return []
+    if not master_password or any(c in master_password for c in ("\n", "\r", "\x00")) or not master_password.strip():
+        return [], 2
+    if not core_script_path or not is_path_no_symlinks(core_script_path, allow_nonexistent=False):
+        return [], 17
 
-    env = {**os.environ}
-    env["BASH4LLM_CONFIG_DIR"] = config_dir
-    env["RUN_TMPDIR"] = tmp_dir
-    env["BASH4LLM_TMPDIR"] = tmp_dir
-    env["_B4L_RT_CTX"] = master_password
-    env["B4L_IPC_HELPER_SCRIPT"] = openssl_helper_script
+    b4l_dir = bash4llm_dir or os.path.dirname(os.path.abspath(config_dir))
+    history_dir = os.path.join(b4l_dir, "history")
 
     bash_code = """
-    source "$B4L_IPC_HELPER_SCRIPT"
-    vault_file="${BASH4LLM_CONFIG_DIR}/keys.enc"
-    dat_file="${BASH4LLM_CONFIG_DIR}/keys.dat"
-    [ -f "$vault_file" ] && [ -f "$dat_file" ] || exit 0
-    
-    vault_key="$(_vault_decrypt_file "$vault_file" "$_B4L_RT_CTX" 2>/dev/null)"
-    [ -n "$vault_key" ] || exit 1
-    
-    payload="$(_vault_decrypt_file "$dat_file" "$vault_key" 2>/dev/null)"
-    [ -n "$payload" ] || exit 0
-    
-    printf '%s' "$payload" | jq -r 'keys[]' 2>/dev/null || true
-    """
-
+set -euo pipefail
+umask 077
+core_script="$1"
+cfg_dir="$2"
+[ -n "$core_script" ] && [ ! -L "$core_script" ] && [ -f "$core_script" ] && [ -r "$core_script" ] || exit 17
+IFS= read -r -d '' master_pass || true
+case "$master_pass" in *$'\\n'*|*$'\r'*) exit 1 ;; esac
+[[ "$master_pass" =~ [^[:space:]] ]] || exit 2
+BASH4LLM_SOURCE_ONLY=1
+BASH4LLM_VAULT_ENABLED=1
+# shellcheck source=/dev/null
+. "$core_script" >/dev/null || exit $?
+[ "${BASH4LLM_OPENSSL_ACTIVE:-0}" -eq 1 ] || exit 1
+[ "${_BASH4LLM_VAULT_PBKDF2:-0}" -eq 1 ] || exit 17
+_v_cfg="${cfg_dir%/}"
+vault_file="${_v_cfg}/keys.enc"
+dat_file="${_v_cfg}/keys.dat"
+jq_bin="$(type -P jq 2>/dev/null || true)"
+[ -n "$jq_bin" ] || exit 1
+if [ -L "$_v_cfg" ] || [ -L "$vault_file" ] || [ -L "$dat_file" ]; then
+  exit 17
+fi
+[ -f "$vault_file" ] && [ -f "$dat_file" ] || exit 0
+validate_path_security "$vault_file" || exit 17
+validate_path_security "$dat_file" || exit 17
+v_rc=0
+vault_key="$(_vault_decrypt_file "$vault_file" "$master_pass" "enc")" || v_rc=$?
+master_pass=""
+[ "$v_rc" -eq 17 ] && exit 17
+[ "$v_rc" -eq 0 ] && [[ "$vault_key" =~ ^[0-9a-f]{64}$ ]] || exit 2
+d_rc=0
+payload="$(_vault_decrypt_file "$dat_file" "$vault_key" "dat")" || d_rc=$?
+vault_key=""
+[ "$d_rc" -eq 17 ] && exit 17
+[ "$d_rc" -eq 0 ] && [ -n "$payload" ] && printf '%s' "$payload" | "$jq_bin" -e 'type == "object"' >/dev/null 2>&1 || exit 2
+printf '%s' "$payload" | "$jq_bin" -r 'keys[]'
+"""
+    env = _build_ipc_bash_env(b4l_dir, tmp_dir, config_dir, history_dir, extras_dir, vault_enabled=True)
     try:
-        proc = await asyncio.create_subprocess_exec(
-            "bash", "-c", bash_code,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env
+        rc, stdout, _ = await _run_bash_ipc(
+            bash_code,
+            [core_script_path, config_dir],
+            env,
+            stdin_bytes=master_password.encode("utf-8") + b"\x00",
+            timeout=30.0
         )
-        stdout, _ = await proc.communicate()
-        if proc.returncode == 0:
-            return [k.strip() for k in stdout.decode('utf-8', errors='replace').splitlines() if k.strip()]
-        return []
+        if rc == 0:
+            keys = [k.strip() for k in stdout.decode("utf-8", errors="replace").splitlines() if k.strip()]
+            return keys, 0
+        return [], rc
     except Exception:
-        return []
+        return [], 1
 
 
 async def save_vault_api_key_ipc(
@@ -622,67 +982,92 @@ async def save_vault_api_key_ipc(
     tmp_dir: str,
     master_password: str,
     provider: str,
-    api_key: str
-) -> bool:
+    api_key: str,
+    core_script_path: Optional[str] = None,
+    bash4llm_dir: Optional[str] = None
+) -> Tuple[bool, int]:
     """
-    Saves an API key into keys.dat securely via isolated env variables,
-    normalizing provider name and handling non-interactive vault creation.
+    Saves an API key into an already-initialized B4LV2 keys.dat fail-closed.
+    Passes master_password and api_key strictly on stdin (NUL-delimited); writes api_key via
+    0600 _tmpf + jq --rawfile (zero secrets in env or argv).
     """
-    openssl_helper_script = os.path.join(extras_dir, "security", "openssl-helper.sh")
-    if not os.path.isfile(openssl_helper_script):
-        return False
+    prov = (provider or "").strip().lower()
+    if not VAULT_PROVIDER_REGEX.match(prov):
+        return False, 1
+    if not master_password or any(c in master_password for c in ("\n", "\r", "\x00")) or not master_password.strip():
+        return False, 2
+    if not api_key or any(c in api_key for c in ("\n", "\r", "\x00")) or not api_key.strip():
+        return False, 1
+    if not core_script_path or not is_path_no_symlinks(core_script_path, allow_nonexistent=False):
+        return False, 17
 
-    env = {**os.environ}
-    env["BASH4LLM_CONFIG_DIR"] = config_dir
-    env["RUN_TMPDIR"] = tmp_dir
-    env["BASH4LLM_TMPDIR"] = tmp_dir
-    env["_B4L_RT_CTX"] = master_password
-    env["B4L_IPC_PROVIDER"] = provider
-    env["B4L_IPC_API_KEY"] = api_key
-    env["B4L_IPC_HELPER_SCRIPT"] = openssl_helper_script
+    b4l_dir = bash4llm_dir or os.path.dirname(os.path.abspath(config_dir))
+    history_dir = os.path.join(b4l_dir, "history")
 
     bash_code = """
-    source "$B4L_IPC_HELPER_SCRIPT"
-    vault_file="${BASH4LLM_CONFIG_DIR}/keys.enc"
-    rec_file="${BASH4LLM_CONFIG_DIR}/keys.rec"
-    dat_file="${BASH4LLM_CONFIG_DIR}/keys.dat"
-    
-    # Non-interactive Vault Initialization if not present
-    if [ ! -f "$vault_file" ]; then
-        safe_mkdir "$BASH4LLM_CONFIG_DIR" 700
-        vault_key="$(openssl rand -hex 32 2>/dev/null || printf 'vk-%s-%s-%s' "$(date +%s)" "$RANDOM" "$RANDOM")"
-        recovery_key="$(openssl rand -hex 16 2>/dev/null || printf 'rec-%s-%s' "$(date +%s)" "$RANDOM")"
-
-        _vault_encrypt_to_file "$vault_key" "$vault_file" "$_B4L_RT_CTX" || exit 1
-        _vault_encrypt_to_file "$vault_key" "$rec_file" "$recovery_key" || exit 1
-        _vault_encrypt_to_file "{}" "$dat_file" "$vault_key" || exit 1
-    fi
-
-    vault_key="$(_vault_decrypt_file "$vault_file" "$_B4L_RT_CTX" 2>/dev/null)"
-    [ -n "$vault_key" ] || exit 1
-    
-    current_payload=""
-    if [ -f "$dat_file" ]; then
-        current_payload="$(_vault_decrypt_file "$dat_file" "$vault_key" 2>/dev/null)"
-    fi
-    [ -n "$current_payload" ] || current_payload="{}"
-    
-    prov="$(printf '%s' "$B4L_IPC_PROVIDER" | tr '[:upper:]' '[:lower:]')"
-    
-    updated_payload="$(printf '%s' "$current_payload" | jq --arg p "$prov" --arg k "$B4L_IPC_API_KEY" '.[$p] = $k' 2>/dev/null)"
-    [ -n "$updated_payload" ] || exit 1
-    
-    _vault_encrypt_to_file "$updated_payload" "$dat_file" "$vault_key"
-    """
-
+set -euo pipefail
+umask 077
+core_script="$1"
+cfg_dir="$2"
+prov="$3"
+[ -n "$core_script" ] && [ ! -L "$core_script" ] && [ -f "$core_script" ] && [ -r "$core_script" ] || exit 17
+[[ "$prov" =~ ^[a-z0-9_][a-z0-9_-]*$ ]] || exit 1
+IFS= read -r -d '' master_pass || true
+IFS= read -r -d '' api_key || true
+case "$master_pass" in *$'\\n'*|*$'\r'*) exit 1 ;; esac
+case "$api_key" in *$'\\n'*|*$'\r'*) exit 1 ;; esac
+[[ "$master_pass" =~ [^[:space:]] ]] || exit 2
+[[ "$api_key" =~ [^[:space:]] ]] || exit 1
+BASH4LLM_SOURCE_ONLY=1
+BASH4LLM_VAULT_ENABLED=1
+# shellcheck source=/dev/null
+. "$core_script" >/dev/null || exit $?
+[ "${BASH4LLM_OPENSSL_ACTIVE:-0}" -eq 1 ] || exit 1
+[ "${_BASH4LLM_VAULT_PBKDF2:-0}" -eq 1 ] || exit 17
+_v_cfg="${cfg_dir%/}"
+vault_file="${_v_cfg}/keys.enc"
+dat_file="${_v_cfg}/keys.dat"
+jq_bin="$(type -P jq 2>/dev/null || true)"
+[ -n "$jq_bin" ] || exit 1
+if [ -L "$_v_cfg" ] || [ -L "$vault_file" ] || [ -L "$dat_file" ]; then
+  exit 17
+fi
+[ -f "$vault_file" ] && [ -f "$dat_file" ] || exit 1
+validate_path_security "$vault_file" || exit 17
+validate_path_security "$dat_file" || exit 17
+v_rc=0
+vault_key="$(_vault_decrypt_file "$vault_file" "$master_pass" "enc")" || v_rc=$?
+master_pass=""
+[ "$v_rc" -eq 17 ] && exit 17
+[ "$v_rc" -eq 0 ] && [[ "$vault_key" =~ ^[0-9a-f]{64}$ ]] || exit 2
+d_rc=0
+current_payload="$(_vault_decrypt_file "$dat_file" "$vault_key" "dat")" || d_rc=$?
+[ "$d_rc" -eq 17 ] && exit 17
+[ "$d_rc" -eq 0 ] && [ -n "$current_payload" ] && printf '%s' "$current_payload" | "$jq_bin" -e 'type == "object"' >/dev/null 2>&1 || exit 2
+tmp_k="$(_tmpf file "$BASH4LLM_TMPDIR" "vault.k" 2>/dev/null)" || exit 15
+trap '[ -n "${tmp_k:-}" ] && [ ! -L "$tmp_k" ] && rm -f -- "$tmp_k" 2>/dev/null || true' EXIT
+printf '%s' "$api_key" > "$tmp_k"
+api_key=""
+updated_payload="$(printf '%s' "$current_payload" | "$jq_bin" -c --arg p "$prov" --rawfile k "$tmp_k" '.[$p] = $k' 2>/dev/null || true)"
+rm -f -- "$tmp_k" 2>/dev/null || true
+tmp_k=""
+[ -n "$updated_payload" ] && printf '%s' "$updated_payload" | "$jq_bin" -e 'type == "object"' >/dev/null 2>&1 || exit 1
+_vault_encrypt_to_file "$updated_payload" "$dat_file" "$vault_key" "dat" || exit 1
+vault_key=""
+current_payload=""
+updated_payload=""
+exit 0
+"""
+    env = _build_ipc_bash_env(b4l_dir, tmp_dir, config_dir, history_dir, extras_dir, vault_enabled=True)
+    stdin_data = master_password.encode("utf-8") + b"\x00" + api_key.encode("utf-8") + b"\x00"
     try:
-        proc = await asyncio.create_subprocess_exec(
-            "bash", "-c", bash_code,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env
+        rc, _, _ = await _run_bash_ipc(
+            bash_code,
+            [core_script_path, config_dir, prov],
+            env,
+            stdin_bytes=stdin_data,
+            timeout=30.0
         )
-        await proc.wait()
-        return proc.returncode == 0
+        return (rc == 0), rc
     except Exception:
-        return False
+        return False, 1
