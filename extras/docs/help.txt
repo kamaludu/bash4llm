@@ -99,9 +99,8 @@ Maintenance & Runtime Controls:
   --install-extras [dir]   Verify Ed25519 manifest and atomically install extras
                            into BASH4LLM_DIR (alias: --install-extra;
                            also: --install-extras=<dir>, --install-extra=<dir>)
-  --test                   SUSPENDED (pending Test Suite v2); verifies/executes
-                           extras/test/run-all-tests.sh only if installed and signed
-                           (aliases: --run-all-test, --run-all-tests)
+  --test                   Reserved for future Test Suite v2 (verifies/executes
+                           extras/test/run-all-tests.sh only if installed and signed)
   --bootstrap-only         Run bootstrap/checks and exit without API request
   --dry-run                Build payload locally without network calls
                            (cannot be combined with --validate-sml, --validate-regex,
@@ -110,6 +109,8 @@ Maintenance & Runtime Controls:
   --debug                  Enable verbose debug logs on stderr
   --version                Print script name, version, and release date
   -h, --help               Display this help message
+  --man                    Display verified English manual (docs/manual-en.txt)
+  --man-it                 Display verified Italian manual (docs/manual-it.txt)
 
 Key Environment Variables:
   BASH4LLM_REQUIRE_VAULT=1       Reject env API keys; require encrypted Vault
