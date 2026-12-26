@@ -415,6 +415,9 @@ Key flows and functions (documented)
   Load allowed models into the global whitelist string $ALLOWED_MODELS.
 - is_tty_out()
   Check if stdout is a real interactive terminal (TTY).
+- _display_manual_cli(lang)
+  Stage and verify docs/manual-<lang>.txt via verify_module_integrity (Ed25519 + SHA-256),
+  then display with less (LESSSECURE=1 inside _run_clean_env on TTY) or cat fallback.
 - _cleanup_sourced_env()
   Unset internal core helper functions when script is sourced in interactive shell sessions to prevent namespace pollution.
 
@@ -427,8 +430,8 @@ Blocks of Code / Flows
 - CORE_SETUP_NORM_FLAGS: Validates API callers, normalizes flag booleans, and dynamically populates provider lists.
 - CORE_SETUP_ACTIONS: Static/raw listings, --install-extras (writes strictly inside BASH4LLM_DIR,
   verifies Ed25519 manifest + closed allowlist, applies 700 dirs / 600 files / 700 on output-sanitizer.sh,
-  tui-repl.sh, gui-py/gui-py.sh, atomic swap with rollback), --test/--run-all-tests (SUSPENDED pending
-  Test Suite v2; verified if installed), --gui/--webapp delegation (verified gui-py/gui-py.sh), and thread ops.
+  tui-repl.sh, gui-py/gui-py.sh, atomic swap with rollback), --test (reserved for Test Suite v2;
+  verified if installed), --man/--man-it (Ed25519-verified manual pager), --gui/--webapp delegation, and thread ops.
 
 ----------------------------------------
 CORE_PROVIDER (discovery, selection, persistence)
@@ -586,7 +589,7 @@ OPERATIONAL TIPS (concise)
 ----------------------------------------
 - To add a provider: install bash4llm.d/extras/providers/<prov>.sh implementing buildpayload_<prov> and call_api_<prov>.
 - To refresh models: bash4llm --refresh-models (dispatches to refresh_models_<prov>).
-- Automated test suite (--test/--run-all-tests): SUSPENDED pending Test Suite v2 (extras/test/ excluded).
+- Automated test suite (--test): reserved for future Test Suite v2 (extras/test/ excluded).
 - To launch the Python WebApp GUI: bash4llm --gui or --webapp (requires Python >= 3.10 + fastapi, uvicorn, pydantic, python-multipart; on Termux/PEP 668 activate a venv, e.g. PATH="$HOME/.venv/bin:$PATH" ./bash4llm --gui).
 - To debug model selection: check bash4llm.d/config/model.<provider>, bash4llm.d/models/models.txt, and MODEL env.
 - Preflight checklist before release: verify perms (700/600), ensure _tmpf rejects /tmp, run static checks (--check-config), test enforce_network_policy with DRY_RUN.
@@ -596,7 +599,7 @@ OPERATIONAL TIPS (concise)
 CHANGE NOTES (summary)
 ----------------------------------------
 This document provides the reference core notes aligned to:
-- bash4llm (v2.9.0.0, 2026-12-20) — post-C2 hardened Core, 11 P-NEUTRAL helpers, mandatory Ed25519 manifest snapshot, B4LV2 Encrypt-then-MAC Vault, hardened WebApp GUI (extras/gui-py/).
+- bash4llm (v2.9.0.0, 2026-12-20) — post-C3 hardened Core (--man/--man-it with Ed25519 verification; legacy test aliases removed), 11 P-NEUTRAL helpers, mandatory Ed25519 manifest snapshot, B4LV2 Encrypt-then-MAC Vault, hardened WebApp GUI (extras/gui-py/).
 - Tested runtime: Termux aarch64 (bash 5.3.20, OpenSSL 4.1.1, lockdir); other OSes/versions remain [UNKNOWN].
 All critical primitives, structures, aliases, and invariants from the SPEC are documented above.
 
