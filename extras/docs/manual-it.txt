@@ -1,662 +1,834 @@
 ================================================================================
-BASH4LLM(1)                      Manuale Bash4LLM                   BASH4LLM(1)
+BASH4LLM(1)                     Manuale di Bash4LLM                   BASH4LLM(1)
 ================================================================================
 
 NOME
-    bash4llm - Wrapper Bash nativo, resiliente e sicuro per interrogare provider 
-    LLM esterni (v2.8.5)
-    
-SINTASSI
+    bash4llm - Wrapper Bash-first resiliente e sicuro per interrogare provider
+    LLM esterni (v2.9.0.0, 2026-12-20)
+
+SINOSSI
     bash4llm [OPZIONI] [PROMPT]
     bash4llm -f FILE [OPZIONI]
     echo "prompt" | bash4llm [OPZIONI]
-    bash4llm --batch BATCH_FILE [OPZIONI]
+    bash4llm --batch FILE_BATCH [OPZIONI]
     bash4llm --chat [OPZIONI]
     bash4llm --gui [OPZIONI]
     bash4llm --vault
 
 DESCRIZIONE
-    bash4llm è un'utility da riga di comando per ambienti shell nativi progettata 
-    per l'integrazione flessibile, l'automazione e l'orchestrazione delle 
-    interazioni con modelli linguistici di grandi dimensioni (LLM) forniti da 
-    servizi esterni quali Groq, Gemini e HuggingFace.
+    bash4llm è un'utility a riga di comando nativa per shell progettata per
+    integrare, automatizzare e orchestrare in modo flessibile le interazioni con
+    modelli linguistici di grandi dimensioni (LLM) offerti da servizi esterni
+    come Groq, Gemini, HuggingFace, Mistral e OpenRouter, oltre a provider
+    locali gestiti dall'utente.
 
-    Il runtime opera sotto vincoli di esecuzione restrittivi (set -euo 
-    pipefail) per garantire la risoluzione immediata delle pipeline in caso di 
-    comandi non validi o variabili non inizializzate. L'architettura è interamente 
-    progettata per isolare le operazioni di sistema dall'esecuzione remota, 
-    proibendo qualsiasi interpretazione dinamica o esecuzione locale del codice 
-    generato (politica zero eval) ed escludendo l'uso di directory condivise di 
-    sistema come /tmp per mitigare gli attacchi basati su collegamenti simbolici 
-    (mitigazione degli attacchi symlink).
+    Il runtime opera sotto vincoli restrittivi di esecuzione (set -euo pipefail
+    quando eseguito direttamente) per garantire l'interruzione immediata in caso
+    di comandi non validi o variabili non inizializzate. L'architettura applica
+    una rigorosa politica zero-eval, esclude directory temporanee condivise come
+    /tmp per i dati di runtime, impone il rifiuto dei collegamenti simbolici
+    segmento per segmento e il controllo di singolo hard-link sui file regolari
+    (nlink == 1; incompatibile con cp -l / backup a hardlink), verifica
+    obbligatoriamente la firma Ed25519 del manifest sugli extra vendor e
+    protegge le credenziali API tramite un Key Vault OpenSSL B4LV2 Encrypt-then-MAC.
+
+REQUISITI DI SISTEMA E INSTALLAZIONE PACCHETTI
+    Stato di verifica runtime:
+        Solo Termux (Android aarch64, bash 5.3.20, OpenSSL 4.1.1, lockdir) è
+        attualmente verificato a runtime. Il supporto per le altre piattaforme
+        elencate di seguito è implementato per progetto nei probe di avvio del
+        Core e resta non verificato a runtime ([UNKNOWN]) finché non viene
+        testato sullo specifico sistema operativo host.
+
+    Ambienti esclusi:
+        Bash < 4.0 (incluso /bin/bash 3.2 su macOS), shell non-Bash (sh/zsh/
+        dash/fish) ed ambienti MSYS2 / MinGW / Git Bash su Windows (rifiutati
+        esplicitamente con rc=15; usare WSL 2 o Cygwin).
+
+    Requisiti Core (verificati al boot):
+        - bash >= 4.0, builtin di shell printf
+        - stat (con fallback gnustat/gstat; dialetto GNU o BSD con supporto
+          nlink %h/%l; probe lstat sui symlink saltato solo se ln è assente)
+        - 30 utility di base in PATH: bash jq curl mktemp base64 find awk sed
+          grep tr sort head wc tee date mv chmod cp rm cat basename dirname id
+          mkdir touch sleep uname cut tail fold
+        - jq >= 1.6 con --rawfile (raccomandato >= 1.8.2 per CVE-2026-49839),
+          sed -E, fold -w 64, mktemp -d atomico
+
+    Strumenti richiesti su domanda (On-Demand):
+        - head / ghead -c: validazione in streaming Modalità B (--stream insieme
+          a --validate-sml o --validate-regex); su OpenBSD richiede coreutils.
+        - stty: input TTY nascosto (read_secure_input).
+        - comm: confronto simboli dei provider esterni (load_provider_module).
+        - readlink: verifica /var -> private/var su macOS.
+        - sha256sum | openssl | shasum: hashing SHA-256 e anonimizzazione thread.
+        - ssh-keygen: verifica opzionale di manifest firmati SSHSIG.
+        - flock: Linux/WSL 2/Cygwin; Termux/macOS/BSD usano lockdir atomico.
+        - OpenSSL: la verifica Ed25519 del manifest richiede `pkeyutl -rawin`
+          (OpenSSL >= 1.1.1 / 3.x o eopenssl); il Vault B4LV2 richiede
+          primitive PBKDF2 (`enc -aes-256-cbc -pbkdf2`) e HMAC-SHA256.
+
+    Installazione pacchetti Core per sistema operativo:
+        Debian / Ubuntu (incl. WSL 2 ext4):
+            sudo apt install bash coreutils findutils mawk sed grep curl jq \
+              util-linux openssl ca-certificates
+            (Nota Ubuntu 26.04: assicurare compatibilità GNU coreutils/stat se
+             uutils-coreutils presenta anomalie: coreutils-from-gnu.)
+
+        Fedora (incl. WSL 2 ext4):
+            sudo dnf install bash coreutils findutils gawk sed grep curl jq \
+              util-linux openssl ca-certificates
+
+        macOS (Homebrew prima di /bin in PATH):
+            brew install bash jq curl openssl@3
+            (Assicurarsi che la directory bin di Homebrew preceda /bin in PATH
+             così da risolvere bash >= 4.0 e OpenSSL 3 con -rawin.)
+
+        Cygwin (Cygwin Setup):
+            Installare: bash coreutils findutils gawk sed grep curl jq
+              util-linux openssl ca-certificates
+            (Nota: i percorsi UNC //server/share sono rifiutati; i mount acl
+             applicano controlli stretti, i mount noacl/FAT de-escalano
+             ownership/permessi a WARN.)
+
+        Termux (Android):
+            pkg install bash coreutils findutils gawk sed grep curl jq \
+              util-linux openssl-tool ca-certificates
+
+        OpenBSD 7.9 / 8.0 (amd64):
+            pkg_add bash jq curl base64 coreutils openssl
+            (coreutils fornisce ghead per la Modalità B; security/openssl
+             fornisce eopenssl con -rawin.)
+
+        FreeBSD >= 14:
+            pkg install bash jq curl openssl
+            (Aggiungere base64 se < 14; pacchetto OpenSSL 3 se la base non
+             supporta -rawin.)
+
+        NetBSD >= 10:
+            pkgin install bash jq curl base64 mozilla-rootcerts
+
+        DragonFly BSD:
+            pkg install bash jq curl openssl
+
+    Dipendenze Python per la WebApp GUI (--gui / --webapp):
+        bash4llm applica una rigorosa politica Zero-Automatisms (nessuna
+        installazione automatica via pip). È richiesto Python >= 3.10 con questi
+        quattro pacchetti:
+            fastapi uvicorn pydantic python-multipart
+
+        Installazione raccomandata in ambiente virtuale isolato (evita errori
+        PEP 668 externally-managed-environment e conflitti di sistema su Termux):
+            python3 -m venv ~/.venv
+            ~/.venv/bin/python3 -m pip install fastapi uvicorn pydantic python-multipart
+
+        Avvio della WebApp con l'ambiente virtuale:
+            source ~/.venv/bin/activate && ./bash4llm --gui
+          oppure senza attivare globalmente:
+            PATH="$HOME/.venv/bin:$PATH" ./bash4llm --gui
 
 OPZIONI
-    Le opzioni dello script sono raggruppate per categoria funzionale. I parametri 
-    possono essere passati in qualsiasi ordine arbitrario, eccetto che per il 
-    marcatore di fine opzioni.
+    Le opzioni dello script sono raggruppate per categoria funzionale. I
+    parametri possono essere passati in qualsiasi ordine, salvo il delimitatore
+    di fine opzioni.
 
   Sezione 1: Gestione Input e Prompt
     -f FILE
-        Aggiunge il file specificato come fonte di contesto per l'elaborazione. 
-        Può essere specificato più volte per concatenare sequenzialmente più file 
-        di input. I singoli file sono separati da demarcatori visivi strutturati 
-        per consentire al modello di distinguere chiaramente le fonti.
+        Aggiunge il file specificato come fonte di contesto per l'elaborazione.
+        Può essere specificato più volte per concatenare più file di input in
+        sequenza. I singoli file sono separati da demarcatori visivi strutturati
+        per consentire al modello di distinguere le fonti.
 
     --json-input JSON
-        Invia una stringa con payload JSON strutturato, utile per definire 
-        direttamente un elenco di messaggi personalizzati con ruoli specifici. Se 
-        impostato su '-', lo script legge dallo standard input (stdin). L'uso di 
-        questa opzione esclude ed azzera la risoluzione generica della variabile prompt.
+        Invia una stringa oggetto JSON strutturata (mai trattata come percorso
+        di file), oppure '-' per leggere un oggetto JSON da stdin non
+        interattivo (entro il limite BASH4LLM_MAX_INPUT_BYTES). Campi "api_key"
+        al primo livello sono rifiutati (rc=17). Non può essere combinata con
+        --thread o --batch (rc=15). L'uso di questa opzione azzera il normale
+        assemblaggio testuale del prompt.
 
-    --template NOME
-        Indica il template di testo da applicare al prompt utente, prelevato dalla 
-        directory dei template utente. Il file template deve contenere il 
-        segnaposto "{{CONTENT}}" che viene sostituito a runtime con il testo di 
-        input utente assemblato.
+    --template NAME
+        Indica il nome di file relativo del template dentro
+        BASH4LLM_TEMPLATES_DIR (attraversamenti di path, backslash e symlink
+        sono rifiutati con rc=17). Le occorrenze di "{{CONTENT}}" vengono
+        sostituite a runtime dal prompt assemblato (output limitato a
+        BASH4LLM_MAX_INPUT_BYTES).
 
     --batch FILE
-        Attiva la modalità di elaborazione batch. Lo script analizza il file 
-        specificato ed esegue una chiamata API distinta per ogni riga non vuota, 
-        escludendo i commenti (righe che iniziano con un carattere cancelletto). 
-        Un errore in un singolo prompt non blocca la sequenza batch complessiva.
+        Attiva l'elaborazione batch. Legge un file di testo UTF-8 validato
+        riga per riga (ignorando righe vuote e commenti '#') ed esegue una
+        chiamata API per ciascuna riga; restituisce il codice di uscita di
+        gravità massima incontrato e registra gli errori in
+        $BASH4LLM_HISTORY_DIR/batch-errors.log. Non può essere combinata con
+        --json-input (rc=15).
+
+    --
+        Delimitatore di fine opzioni. Tutti gli argomenti successivi vengono
+        trattati rigorosamente come testo letterale del prompt.
 
     PROMPT (Argomenti Posizionali)
-        Tutti gli argomenti posizionali non catturati da flag specifici sono trattati 
-        come frammenti di testo. Se un argomento corrisponde al percorso di un file 
-        regolare e leggibile su disco, lo script lo espande leggendone ed 
-        incorporandone il contenuto; altrimenti, lo interpreta come testo letterale 
-        da appendere al prompt principale.
+        Tutti gli argomenti posizionali non catturati da opzioni vengono
+        concatenati come stringhe di testo letterale (separate da righe vuote)
+        e aggiunti al prompt. Gli argomenti posizionali non vengono mai letti
+        come file su disco; usare -f FILE per includere il contenuto di file.
 
-  Sezione 2: Parametri del Modello e di Generazione
-    -m, --model MODELLO
-        Specifica il nome del modello LLM da interrogare. Questa impostazione ha 
-        precedenza assoluta sui modelli predefiniti salvati localmente.
+  Sezione 2: Parametri del Modello e Generazione
+    -m, --model MODEL
+        Specifica il nome del modello LLM da interrogare. Questa impostazione
+        ha precedenza assoluta sui modelli predefiniti salvati localmente.
 
-    --system TESTO
-        Definisce o sovrascrive il prompt di sistema (system prompt), che 
-        istruisce o condiziona il comportamento, il tono e il contesto operativo 
-        del modello linguistico.
+    --system TEXT
+        Definisce o sovrascrive il system prompt che istruisce o condiziona il
+        comportamento, il tono e il contesto operativo del modello linguistico.
 
-    --temperature VALORE, --ture VALORE
-        Imposta la temperatura decimale di campionamento (solitamente compresa tra 
-        0.0 e 2.0). Entrambi i flag si collegano e si sincronizzano in modo 
-        bidirezionale con le variabili interne "TURE" e "TEMPERATURE", unificando 
-        la loro risoluzione interna prima della trasmissione.
+    --temperature VALUE, --ture VALUE
+        Imposta la temperatura decimale di campionamento (tipicamente tra 0.0
+        e 2.0). Entrambi i flag si collegano e sincronizzano bidirezionalmente
+        alle variabili interne "TURE" e "TEMPERATURE", unificandone la
+        risoluzione interna prima della trasmissione.
 
-    --max NUMERO
-        Imposta il limite massimo di token da generare nella risposta del modello 
-        (variabile interna "MAX_TOKENS").
+    --max NUMBER
+        Imposta il limite massimo di token da generare nella risposta del
+        modello (variabile interna "MAX_TOKENS").
 
-  Sezione 3: Gestione Thread e Conversazione
+  Sezione 3: Gestione Thread e Conversazioni
     --thread THREAD_ID
-        Abilita la persistenza del contesto di chat multi-turno associando lo 
-        storico a un identificativo univoco. L'ID viene formalmente convalidato e 
-        anonimizzato crittograficamente tramite SHA-256 ($SAFE_THREAD_ID) per 
-        prevenire il leakage di PII su disco. L'ID deve corrispondere alla regex 
-        ^[A-Za-z0-9._-]{1,128}$.
+        Abilita la persistenza del contesto multi-turno associando la
+        cronologia a un identificativo univoco. L'ID viene validato (pattern
+        ^[A-Za-z0-9._-]{1,128}$, rifiutando ".", "..", CR, LF e "-" iniziale
+        da CLI) e sottoposto ad hash SHA-256 ($SAFE_THREAD_ID; fallback MD5
+        rimosso) prima di ogni accesso su disco per prevenire esposizione di PII.
+        L'accesso concorrente allo stesso thread è bloccato da un lock esclusivo.
 
-    --thread-window [FINESTRA]
-        Specifica il numero massimo di messaggi storici precedenti da recuperare 
-        dal file dello storico del thread per comporre la finestra di contesto. Se 
-        il flag viene specificato senza argomenti, il valore predefinito è 10. 
-        Per ottimizzare le prestazioni ed evitare di saturare il contesto del 
-        modello, si raccomandano valori minori o uguali a 20; impostare valori 
-        superiori a 20 induce il runtime ad emettere un avviso diagnostico.
+    --thread-window [WINDOW]
+        Specifica il numero massimo di messaggi precedenti da recuperare dal
+        file di cronologia del thread per comporre la finestra di contesto. Se
+        specificato senza argomenti, il valore predefinito è 10. Per evitare di
+        saturare il contesto sono raccomandati valori <= 20; valori > 20
+        emettono un avviso diagnostico.
 
     --init-thread (Richiede --thread <id>)
-        Consente a componenti esterni (come un'interfaccia grafica CGI) o a 
-        script di automazione di pre-registrare un nuovo thread nel sistema 
-        prima di inviare il primo prompt. Questa opzione esegue la registrazione 
-        locale del thread e termina immediatamente l'esecuzione (exit 0) senza 
+        Consente a componenti esterni o script di automazione di pre-registrare
+        un nuovo thread nel sistema prima di inviare il primo prompt. Esegue la
+        registrazione locale del thread e termina immediatamente (exit 0) senza
         effettuare chiamate API.
 
     --delete-thread THREAD_ID
-        Elimina permanentemente i file dello storico del thread attivo (.ndjson), 
-        i file di lock, i file dei metadati (.json) e rimuove la voce dell'ID 
-        thread dall'indice globale dei thread sotto un lock esclusivo.
+        Elimina definitivamente i file di cronologia (.ndjson), i file di lock,
+        i metadati (.json) e la voce corrispondente dall'indice globale dei
+        thread sotto lock esclusivo.
 
     --rename-thread THREAD_ID
-        Aggiorna il titolo visibile all'utente del thread specificato all'interno 
-        del suo file di metadati. Deve essere utilizzato in combinazione con 
-        --title <testo>.
+        Aggiorna il titolo visibile all'utente del thread specificato dentro il
+        relativo file di metadati. Deve essere usato insieme a --title <text>.
 
-    --title TESTO
-        Specifica la nuova stringa del titolo visibile all'utente durante 
-        l'esecuzione della ridenominazione del thread tramite --rename-thread.
+    --title TEXT
+        Specifica la nuova stringa del titolo durante l'esecuzione della
+        rinomina del thread tramite --rename-thread.
 
   Sezione 4: Output e Formattazione
     --json
-        Disabilita l'estrazione del testo e visualizza il payload JSON grezzo di 
-        risposta del provider esattamente come ricevuto dall'API esterna.
+        Disabilita l'estrazione del testo e visualizza il payload JSON grezzo
+        della risposta esattamente come ricevuto dall'API esterna.
 
     --no-color
-        Disabilita l'uso dei colori ANSI e degli stili di testo sia sullo standard 
-        output sia sullo standard error, garantendo log puliti nelle sessioni non 
-        interattive.
+        Disabilita l'uso di colori e stili ANSI sia su stdout che su stderr,
+        garantendo log puliti in sessioni non interattive.
 
     --pretty
-        Esegue la formattazione strutturata (pretty-print) sulla risposta JSON 
-        prima di visualizzarla sullo standard output.
+        Formatta in modo leggibile (pretty-print via jq) la risposta JSON prima
+        di visualizzarla su standard output.
 
     --text
-        Seleziona la modalità di visualizzazione del testo standard (predefinita). 
-        Lo script estrae solo il corpo del messaggio testuale prodotto dal modello.
+        Seleziona la modalità standard di visualizzazione testuale (predefinita).
+        Lo script estrae solo il corpo testuale del messaggio prodotto dal modello.
 
     --raw
-        Restituisce solo il testo della risposta, escludendo qualsiasi carattere 
-        di newline finale aggiuntivo.
+        Restituisce esclusivamente il testo della risposta senza aggiungere il
+        carattere di newline finale.
 
-    --out PERCORSO
-        Salva la risposta finale nel percorso specificato. Se il percorso punta a 
-        una directory esistente, lo script genera al suo interno un file univoco 
-        denominato con un timestamp cronologico; se punta a un file, lo 
-        sovrascrive in modo transazionale e sicuro.
+    --out PATH
+        Salva la risposta finale nel percorso specificato. Se punta a una
+        directory esistente genera un file univoco con timestamp cronologico; se
+        punta a un file, lo sovrascrive atomicamente in modo sicuro (0600).
 
-    --threshold NUMERO
-        Imposta il limite di soglia, espresso in caratteri di testo (predefinito 
-        1000 caratteri), oltre il quale la risposta prodotta dall'LLM viene 
-        salvata automaticamente e permanentemente nella directory dello storico.
+    --threshold NUMBER
+        Imposta la soglia, espressa in byte/caratteri (predefinita: 1000),
+        oltre la quale la risposta viene salvata automaticamente nella
+        directory della cronologia delle interazioni.
 
     --save
-        Forza il salvataggio incondizionato del risultato testuale nella directory 
-        dello storico, ignorando il controllo del limite di soglia 
+        Forza il salvataggio incondizionato del risultato testuale nella
+        directory della cronologia, ignorando il controllo della soglia
         (FORCE_SAVE_MODE="save").
 
     --nosave
-        Disabilita tassativamente l'archiviazione automatica del risultato nello 
-        storico delle interazioni (FORCE_SAVE_MODE="nosave").
+        Disabilita completamente l'archiviazione automatica del risultato nella
+        cronologia (FORCE_SAVE_MODE="nosave").
 
     --validate-sml
-        Impone la validazione della struttura semantica SML v2.0 sul testo della 
-        risposta.
+        Applica la validazione strutturale SML v2.0 a macchina a stati del Core
+        sul testo della risposta (verifica le 5 sezioni obbligatorie con corpo
+        non vuoto, normalizza CRLF, rifiuta CR isolati o a metà riga; fallisce
+        in modalità fail-closed con rc=13 SYNTAX_VAL). La semantica completa
+        dell'enum epistemico EVIDENCE_TYPE e delle transizioni bloccanti in
+        PROPOSED_TRANSITION è applicata quando l'hook opzionale
+        extras/hooks/sml-gate.sh è abilitato tramite BASH4LLM_HOOK_MODULE=sml-gate
+        (rc=13/17). Incompatibile con --dry-run (rc=15).
 
     --validate-regex PATTERN
-        Convalida il testo della risposta rispetto all'espressione regolare 
-        estesa POSIX specificata.
+        Valida il testo di risposta rispetto all'espressione regolare estesa
+        POSIX specificata (grep -qE, rc=13 in caso di mancata corrispondenza).
+        Incompatibile con --dry-run.
 
     --sanitize
-        Rimuove i codici di escape ANSI e i caratteri di controllo non 
-        stampabili dall'output.
+        Attiva il sanificatore nativo a stati ECMA-48 / C0 / C1 / UTF-8 RFC 3629 /
+        controlli Bidi (_sanitize_ecma48_utf8). La rimozione estesa di invisibili/
+        smuggling e la redazione deterministica di segreti sono fornite dal
+        post-filtro opzionale extras/security/output-sanitizer.sh.
 
   Sezione 5: Flussi di Connessione e Rete
     --stream
-        Abilita la ricezione dei token in tempo reale (data streaming). Richiede 
-        che il provider attivo supporti l'interfaccia di connessione SSE 
-        (Server-Sent Events). Questa opzione è mutuamente esclusiva con i formati 
-        strutturati --json e --pretty.
+        Abilita la ricezione dei token in tempo reale via SSE (Server-Sent
+        Events). Incompatibile con --json e --pretty (via CLI, env o FORMAT in
+        config; rc=15). La Modalità A limita il flusso SSE grezzo a
+        BASH4LLM_MAX_STREAM_RAW_BYTES (predefinito 20 MiB); la Modalità B
+        (--stream combinato con --validate-sml o --validate-regex) bufferizza
+        fino a 10 MiB tramite head/ghead -c prima di emettere l'output validato
+        (fail-fast con rc=15 se manca un binario compatibile con head -c).
 
     --no-stream
-        Inibisce e disabilita esplicitamente la modalità di streaming dei token, 
-        ripristinando la ricezione sincrona e bloccante dell'intera risposta.
+        Disabilita esplicitamente lo streaming, ripristinando la ricezione
+        sincrona e bloccante dell'intera risposta.
 
     --dry-run
-        Simula la transazione senza effettuare connessioni di rete reali. Lo 
-        script compila la struttura del payload della richiesta JSON finale, 
-        visualizza le sue prime righe sullo standard error a scopi diagnostici e 
-        termina l'esecuzione con stato di successo.
+        Costruisce e valida il payload in una sandbox isolata senza effettuare
+        chiamate di rete né mutare config o cronologia persistenti. Con DEBUG=1,
+        registra un riepilogo redatto del payload (_redact_payload_summary; mai
+        prompt grezzi o segreti). Non può essere combinato con --validate-sml,
+        --validate-regex, comandi persistenti (--set-default, --init-thread,
+        --delete-thread, --rename-thread, --install-extras), --vault oppure
+        --provider interattivo (rc=15).
 
   Sezione 6: Selezione Moduli, Sicurezza e Installazione
-    --provider [NOME], --providers [NOME]
-        Se specificato con un nome, seleziona ed imposta il provider attivo, 
-        salvando la preferenza in modo permanente nella directory di configurazione. 
-        Se il valore passato è "list", o se il flag viene specificato senza 
-        alcun argomento in un TTY interattivo, apre un menu di selezione interattivo.
+    --provider [NAME], --providers [NAME]
+        Seleziona e salva il provider attivo solo dopo averne verificato e
+        caricato il modulo. Supporta prefissi espliciti di trust domain:
+        builtin:groq, vendor:<name>, local:<name> oppure <name> nudo (ordine di
+        risoluzione: vendor -> local -> builtin). Passare "list" oppure omettere
+        NAME apre un menu di selezione interattivo. Nota: "--provider=NAME" NON
+        è supportato.
 
     --vault
-        Lancia lo strumento consolle crittografico interattivo per gestire le 
-        chiavi API cifrate all'interno di keys.enc, supportando la creazione, 
-        modifica, eliminazione, cambio della master password e il ripristino di 
-        emergenza offline.
+        Avvia la console interattiva del Key Vault B4LV2 Encrypt-then-MAC
+        (keys.enc, keys.rec, keys.dat) per inizializzazione, gestione chiavi
+        API, cambio Master Password con rollback, recupero di emergenza e
+        cancellazione best-effort. Fallisce in modo chiuso (rc=17) se manca
+        OpenSSL PBKDF2.
 
-    --install-extras [FONTE], --install-extra [FONTE]
-        Installa ed estende il runtime copiando moduli e risorse dalla directory 
-        delle estensioni nella cartella estensioni utente permanente, eseguendo 
-        controlli di integrità stringenti del manifest SHA-256.
+    --install-extras [SOURCE], --install-extra [SOURCE]
+    --install-extras=SOURCE, --install-extra=SOURCE
+        Verifica firma Ed25519 obbligatoria del manifest, allowlist chiusa dei
+        file e digest SHA-256 in una directory di staging prima di installare
+        atomicamente gli extra in BASH4LLM_EXTRAS_DIR (che deve risiedere
+        strettamente dentro BASH4LLM_DIR). Applica 0700 alle directory, 0600 ai
+        file e 0700 a output-sanitizer.sh, tui-repl.sh e gui-py/gui-py.sh.
 
   Sezione 7: Gestione Modelli e Configurazione Rapida
     --refresh-models, --refresh-model
-        Forza una connessione immediata con l'API del provider attivo per 
-        sincronizzare l'elenco locale dei modelli disponibili, salvandolo in modo 
-        atomico e sicuro sotto un lock esclusivo nel file dei modelli.
+        Forza la connessione immediata all'API del provider attivo per
+        sincronizzare l'elenco locale dei modelli disponibili, salvandolo
+        atomicamente in Base64 sotto lock esclusivo.
 
     --list-models, --list-model
-        Visualizza un elenco formattato e leggibile dei modelli di testo 
-        attualmente disponibili e pronti per l'uso nel sistema locale.
+        Mostra un elenco leggibile dei modelli testuali attualmente disponibili
+        e supportati nel sistema locale.
 
-    --list-models-raw
-        Restituisce l'elenco grezzo dei modelli locali in formato macchina (un 
-        identificatore normalizzato per riga) per scopi di automazione.
+    --list-models-raw, --list-model-raw
+        Restituisce l'elenco grezzo dei modelli locali in formato macchina (un
+        identificativo normalizzato per riga) per automazione.
 
     --list-providers, --list-provider
-        Visualizza l'elenco dei moduli provider installati nel sistema.
+        Mostra l'elenco dei provider disponibili e dei relativi domini di
+        fiducia (builtin, vendor, local ed eventuali shadowing).
 
-    --list-providers-raw
-        Restituisce l'elenco dei provider installati in formato macchina, senza 
-        formattazione o intestazioni di testo.
+    --list-providers-raw, --list-provider-raw
+        Restituisce l'elenco dei provider disponibili in formato macchina,
+        senza formattazione né intestazioni testuali.
 
-    --set-default MODELLO
-        Imposta e archivia permanentemente il modello specificato come scelta 
-        predefinita per il provider attualmente attivo nel sistema.
+    --set-default MODEL
+        Imposta e salva in modo permanente il modello specificato come scelta
+        predefinita per il provider attualmente attivo.
 
-  Sezione 8: Interfacce Interattive, Diagnostica e Ispezione
+  Sezione 8: Interfacce Utente, Diagnostica e Ispezione
     --chat, --tui
-        Avvia la sessione REPL interattiva TUI a schermo intero per conversazioni 
-        continue da terminale.
+        Avvia la sessione interattiva TUI REPL a schermo intero per
+        conversazioni continue.
 
     --gui, --webapp
-        Avvia l'interfaccia grafica WebApp GUI locale nel browser web (basata 
-        sul runtime Python 3.10+ con FastAPI e Uvicorn in extras/gui-py).
-        Esegue il binding esclusivo sull'interfaccia di loopback (127.0.0.1) 
-        allocando dinamicamente una porta libera nell'intervallo 19970-20069, 
-        genera un token di autenticazione monouso (One-Time Auth URL) e protegge 
-        la sessione tramite cookie di sicurezza e token anti-CSRF.
+        Avvia l'adattatore WebApp GUI locale tramite il launcher verificato
+        extras/gui-py/gui-py.sh (richiede Python >= 3.10 con fastapi, uvicorn,
+        pydantic e python-multipart; nessuna installazione automatica pip; su
+        Termux/sistemi PEP 668 usare un virtualenv). Si lega esclusivamente a
+        127.0.0.1 (porte 19970-20069), applica lock kernel a istanza singola,
+        CSP restrittiva e controlli loopback Host/Origin/Fetch-Metadata/CSRF,
+        validazione upload UTF-8/10 MiB, confinamento allegati, IPC Vault B4LV2
+        e URL di autenticazione monouso con cookie HttpOnly SameSite=Strict.
 
     --quiet
-        Silenziatore di runtime. Inibisce tutte le stampe informative e gli 
-        avvisi non critici sullo standard error.
+        Silenziatore di runtime. Sopprime i messaggi informativi e gli avvisi
+        non critici su standard error.
 
     --debug
-        Abilita la modalità diagnostica avanzata per sviluppatori. Scrive messaggi 
-        di log dettagliati sullo standard error e conserva i file temporanei di runtime.
+        Abilita la diagnostica avanzata su stderr; con --dry-run o debug attivo
+        registra riepiloghi redatti senza esporre segreti.
 
     --show-config
-        Genera una vista tabellare strutturata dei parametri di runtime correnti 
-        (versioni del software, provider selezionato, modello attivo, percorsi 
-        operativi e stati dei file di sincronizzazione).
+        Genera una vista strutturata dei parametri attivi di runtime
+        (versione, provider selezionato, modello attivo, temperatura, token
+        massimi, formato e soglia di salvataggio).
 
     --check-config
-        Esegue un audit statico di sicurezza sul file di configurazione utente, 
-        verificando i permessi del filesystem per vulnerabilità di scrittura di 
-        gruppo/world ed eseguendo il linting delle variabili rispetto alle 
-        specifiche canoniche.
+        Esegue un audit di sicurezza statico sul file di configurazione utente,
+        verificando i permessi sul filesystem e controllando le chiavi rispetto
+        alle definizioni canoniche in core-notes.sh.
 
     --diagnostics, --diagnostic
-        Avvia un ciclo completo di ispezione automatica verificando cartelle 
-        fisiche, permessi di scrittura, integrità dei moduli provider, chiavi API 
-        e testando gli handshake di connessione TLS tramite OpenSSL.
+        Avvia un ciclo completo di ispezione verificando percorsi fisici,
+        stato del manifest, stato del Vault/PBKDF2 ed eseguendo test TLS
+        handshake via OpenSSL.
 
-    --explain-error CODICE_O_ALIAS
-        Spiega i codici di errore di uscita numerici (es. 15, 17) o gli alias 
-        stringa (es. BASH4LLM_ERR_SEC) utilizzando le definizioni documentate e i 
-        consigli operativi di mitigazione.
+    --explain-error CODE_OR_ALIAS
+        Spiega codici di uscita numerici (es. 15, 17) o alias stringa (es.
+        BASH4LLM_ERR_SEC) utilizzando le definizioni e i suggerimenti operativi
+        documentati in core-notes.sh.
 
     --print-config-dir
-        Stampa il percorso della directory di configurazione canonica sullo standard output.
+        Stampa il percorso canonico della directory di configurazione su stdout.
 
     --print-provider-file
-        Stampa il percorso del file di persistenza del provider attivo canonico sullo standard output.
+        Stampa il percorso canonico del file di persistenza del provider attivo.
 
-    --print-model-file PROVIDER
-        Stampa il percorso del file del modello predefinito canonico per il provider 
-        specificato sullo standard output.
+    --print-model-file PROVIDER, --print-model-file=PROVIDER
+        Stampa il percorso canonico del file del modello predefinito per il
+        provider specificato su standard output.
 
     --json-diagnostics
-        Emette errori strutturati JSON su riga singola sullo standard error.
+        Emette errori diagnostici strutturati su singola riga JSON su stderr.
 
     --test, --run-all-test, --run-all-tests
-        Esegue la test suite master automatizzata e verificata (run-all-tests.sh).
+        SOSPESO nella v2.9.0.0 (extras/test/ esclusa in attesa della Test
+        Suite v2). Il Core verifica la firma Ed25519 e delega a
+        extras/test/run-all-tests.sh solo se tale suite è presente e firmata.
 
     --bootstrap-only
         Esegue il bootstrap dell'ambiente ed esce senza effettuare chiamate API.
 
     --version
-        Stampa il nome identificativo dello script, la versione del software, la 
-        data di rilascio ed esce.
+        Stampa nome dello script, versione software, data di rilascio ed esce.
 
     -h, --help
-        Visualizza la guida rapida dell'interfaccia e termina.
+        Mostra la guida rapida di riferimento e termina.
 
     --
-        Marcatore di fine opzioni. Qualsiasi argomento posizionato dopo questo 
-        delimitatore viene interpretato come testo di prompt di input.
+        Delimitatore di fine opzioni. Ogni argomento successivo viene
+        interpretato come testo letterale del prompt di input.
 
 VARIABILI D'AMBIENTE
-    Il comportamento del runtime bash4llm è governato e può essere condizionato 
+    Il comportamento del runtime bash4llm è governato e può essere condizionato
     dalle seguenti variabili d'ambiente.
 
-  Sezione 1: Credenziali API e Sicurezza del Vault
+  Sezione 1: Credenziali API, URL e Sicurezza Vault
     GROQ_API_KEY
-        Chiave API predefinita per l'autenticazione delle chiamate di rete al 
+        Chiave API predefinita per autenticare le chiamate di rete verso il
         provider integrato Groq.
 
     PROVIDER_API_ENV_[PROVIDER]
-        Mappatura indiretta per provider esterni. Definisce il nome di una 
-        variabile d'ambiente alternativa contenente la chiave API per un dato 
-        provider personalizzato.
+        Mappatura indiretta per provider esterni. Definisce il nome di una
+        variabile d'ambiente alternativa contenente la chiave API per un dato
+        provider (rifiuta nomi protetti con rc=17).
 
     BASH4LLM_VAULT_ENABLED
-        Flag booleano (1 o 0) per controllare il sistema vault delle chiavi 
-        crittografiche. Impostare su 0 per disabilitare permanentemente o 
-        temporaneamente le ricerche nel vault (predefinito: 1).
+        Flag booleano (1 o 0) per abilitare o disabilitare il sistema Key Vault
+        crittografico (predefinito: 1).
 
     BASH4LLM_REQUIRE_VAULT
-        Impostare su 1 per imporre la politica di autenticazione obbligatoria via 
-        Vault, rifiutando qualsiasi chiave API non recuperata direttamente dal 
-        Vault cifrato.
+        Impostare a 1 per imporre la politica Vault obbligatoria, rifiutando
+        qualsiasi chiave API non caricata dal Vault cifrato.
 
-    BASH4LLM_REQUIRE_MANIFEST_SIG
-        Impostare su 1 per imporre la verifica obbligatoria della firma Ed25519 
-        sul manifest di integrità prima di caricare moduli estensione vendor.
+    BASH4LLM_API_URL / BASH4LLM_PROVIDER_URL
+        Sovrascrivono l'URL dell'endpoint API del provider attivo (altrimenti
+        letto da config/provider-url.<provider>). Deve usare HTTPS; HTTP è
+        consentito solo su loopback (127.0.0.1, localhost, [::1]) quando
+        BASH4LLM_ALLOW_INSECURE_LOOPBACK=1.
+
+    BASH4LLM_ALLOW_INSECURE_LOOPBACK
+        Impostare a 1 per consentire HTTP in chiaro esclusivamente verso
+        endpoint di loopback.
 
     _B4L_RT_CTX
-        Token di contesto della sessione offuscato conservato nella memoria della 
-        shell attiva per sbloccare la Master Vault Key ed evitare le richieste di 
-        password tra più esecuzioni.
+        Contesto di sessione mantenuto in memoria nella shell attiva quando il
+        Core viene caricato via source per sbloccare il Vault ed evitare prompt
+        ripetuti della Master Password.
 
     BASH4LLM_OPENSSL_ACTIVE
-        Flag di stato interno (1 o 0) che indica se l'estensione di sicurezza 
-        OpenSSL è caricata e attiva.
+        Flag interno di stato (1 o 0) che indica se l'estensione OpenSSL è
+        stata caricata ed è attiva.
 
   Sezione 2: Percorsi e Directory Isolate del Filesystem
     BASH4LLM_DIR
-        Directory radice permanente per le risorse e i dati di bash4llm. Il valore 
+        Directory radice persistente per dati e risorse di bash4llm. Il valore
         predefinito è "bash4llm.d" relativo alla posizione dello script.
 
     BASH4LLM_ROOT
-        Percorso alternativo utilizzato per derivare la directory radice se 
-        BASH4LLM_DIR non è dichiarata esplicitamente.
+        Percorso alternativo da cui derivare bash4llm.d se BASH4LLM_DIR non è
+        esplicitamente dichiarata.
 
     BASH4LLM_CORE_SCRIPT
-        Percorso assoluto o relativo esplicito dello script eseguibile core 
-        bash4llm, utilizzato dai wrapper e dall'adattatore GUI per la risoluzione 
-        deterministica a prova di fail-fast.
+        Percorso canonico autorevole dello script core bash4llm, utilizzato dai
+        wrapper e dall'adattatore GUI per la risoluzione fail-fast.
 
     BASH4LLM_CONFIG_DIR
-        Directory contenente le impostazioni utente permanenti (predefinito: $BASH4LLM_DIR/config).
+        Directory delle impostazioni utente persistenti (predefinita:
+        $BASH4LLM_DIR/config).
 
     BASH4LLM_MODELS_DIR
-        Directory contenente i modelli configurati e memorizzati nella cache 
-        (predefinito: $BASH4LLM_DIR/models).
+        Directory contenente i modelli configurati e in cache (predefinita:
+        $BASH4LLM_DIR/models).
 
     BASH4LLM_TEMPLATES_DIR
-        Directory contenente i file template utente (predefinito: $BASH4LLM_DIR/templates).
+        Directory contenente i file template dell'utente (predefinita:
+        $BASH4LLM_DIR/templates).
 
     BASH4LLM_HISTORY_DIR
-        Directory contenente lo storico delle risposte e i log dei thread 
-        (predefinito: $BASH4LLM_DIR/history).
+        Directory contenente cronologia risposte e log dei thread (predefinita:
+        $BASH4LLM_DIR/history).
 
     BASH4LLM_TMPDIR
-        Directory radice protetta per i dati temporanei dello script 
-        (predefinito: $BASH4LLM_DIR/tmp).
+        Directory radice protetta per i dati temporanei (predefinita:
+        $BASH4LLM_DIR/tmp). Deve risiedere strettamente dentro BASH4LLM_DIR e
+        non può essere un symlink né trovarsi in root temporanee condivise
+        vietate (/tmp, /var/tmp, /dev/shm, /private/tmp, /data/local/tmp,
+        $PREFIX/tmp). Nota: un TMPDIR preimpostato readonly provoca rc=15.
 
     BASH4LLM_RUN_DIR
-        Directory che ospita i file dei processi di runtime (predefinito: $BASH4LLM_DIR/var/run).
+        Directory dei file di processo runtime (predefinita:
+        $BASH4LLM_DIR/var/run).
 
     BASH4LLM_LOCKS_DIR
-        Directory isolata contenente i file di lock (predefinito: $BASH4LLM_RUN_DIR/locks).
+        Directory isolata dei file di lock (predefinita: $BASH4LLM_RUN_DIR/locks).
 
     BASH4LLM_RATES_DIR
-        Directory isolata per il tracciamento dei timestamp delle transazioni di 
-        rate-limiting (predefinito: $BASH4LLM_TMPDIR/rates).
+        Directory isolata per il tracciamento temporale del rate limiting
+        (predefinita: $BASH4LLM_TMPDIR/rates).
 
     BASH4LLM_EXTRAS_DIR
-        Directory attiva per l'accesso alle estensioni utente 
-        (predefinito: $BASH4LLM_DIR/extras).
+        Directory attiva per le estensioni vendor (predefinita:
+        $BASH4LLM_DIR/extras).
 
     PROVIDERS_DIR
-        Directory contenente i moduli provider esterni 
-        (predefinito: $BASH4LLM_EXTRAS_DIR/providers).
+        Directory dei moduli provider vendor (predefinita:
+        $BASH4LLM_EXTRAS_DIR/providers).
 
     BASH4LLM_LOCAL_EXTRAS_DIR
-        Directory attiva per le estensioni locali gestite dall'utente 
-        (predefinito: $BASH4LLM_DIR/local-extras).
+        Directory attiva per le estensioni locali gestite dall'utente
+        (predefinita: $BASH4LLM_DIR/local-extras).
 
     LOCAL_PROVIDERS_DIR
-        Directory contenente i moduli provider locali gestiti dall'utente 
-        (predefinito: $BASH4LLM_LOCAL_EXTRAS_DIR/providers).
+        Directory dei moduli provider locali gestiti dall'utente (predefinita:
+        $BASH4LLM_LOCAL_EXTRAS_DIR/providers).
 
     THREAD_CACHE_DIR
-        Directory che ospita le cache temporanee dei messaggi dei thread 
-        (predefinito: $BASH4LLM_CONFIG_DIR/thread_cache).
+        Directory delle cache temporanee dei thread (predefinita:
+        $BASH4LLM_CONFIG_DIR/thread_cache).
 
   Sezione 3: Configurazione Risorse e Sincronizzazione
     MODELS_FILE
-        Percorso del file locale contenente i modelli recuperati 
-        (predefinito: $BASH4LLM_MODELS_DIR/<provider>.txt).
+        Percorso del file locale dei modelli (predefinito:
+        $BASH4LLM_MODELS_DIR/<provider>.txt).
 
     MAX_MODELS
-        Limite numerico dei modelli gestibili localmente (predefinito: 200).
+        Limite numerico massimo di modelli gestibili localmente (predefinito: 200).
 
     PROVIDER_FILE
-        Percorso del file che persiste il nome del provider attivo.
+        Percorso del file che salva il nome del provider attivo.
 
     MODELS_LOCK
-        Lock esclusivo che regola gli aggiornamenti ai file dei modelli 
-        (predefinito: $BASH4LLM_LOCKS_DIR/models.lock).
+        Lock esclusivo per gli aggiornamenti ai file dei modelli (predefinito:
+        $BASH4LLM_LOCKS_DIR/models.lock).
 
     HISTORY_LOCK
-        Lock esclusivo che previene la corruzione durante le operazioni sullo 
-        storico e sui thread (predefinito: $BASH4LLM_HISTORY_DIR/history.lock).
+        Lock esclusivo per prevenire corruzione su cronologia e thread
+        (predefinito: $BASH4LLM_HISTORY_DIR/history.lock).
 
     TMP_LOCK
-        Lock esclusivo che regola l'allocazione della directory temporanea 
-        (predefinito: $BASH4LLM_LOCKS_DIR/tmp.lock).
+        Lock esclusivo per l'allocazione delle directory temporanee (predefinito:
+        $BASH4LLM_LOCKS_DIR/tmp.lock).
 
-    BASH4LLM_LOCK_TIMEOUT_TMP
-        Timeout in secondi per acquisire i lock della directory temporanea 
+    BASH4LLM_LOCK_TIMEOUT_TMP / MODELS / HISTORY
+        Timeout in secondi per l'acquisizione dei rispettivi lock
         (predefinito: 10).
 
-    BASH4LLM_LOCK_TIMEOUT_MODELS
-        Timeout in secondi per acquisire i lock del file dei modelli (predefinito: 10).
-
-    BASH4LLM_LOCK_TIMEOUT_HISTORY
-        Timeout in secondi per acquisire i lock dello storico e dei thread 
-        (predefinito: 10).
-
-  Sezione 4: Manutenzione Storico (Rotazione)
+  Sezione 4: Manutenzione Cronologia (Rotazione)
     BASH4LLM_ROTATE_HISTORY
-        Flag booleano (1 o 0) che abilita la rotazione periodica dei log dello 
-        storico (predefinito: 0).
+        Flag booleano (1 o 0) per abilitare la rotazione periodica dei log di
+        cronologia (predefinito: 0).
 
     BASH4LLM_HISTORY_MAX_FILES
-        Soglia massima del numero di file nella directory dello storico 
-        (predefinito: 100).
+        Numero massimo di file mantenuti in history (predefinito: 100).
 
     BASH4LLM_HISTORY_MAX_BYTES
-        Limite cumulativo di byte per i file dello storico 
-        (predefinito: 104857600, 100 MB).
+        Limite cumulativo in byte per i file di history (predefinito:
+        104857600, 100 MiB).
 
     BASH4LLM_HISTORY_KEEP_DAYS
-        Limite di conservazione espresso in giorni per i file dello storico 
-        (predefinito: 90 giorni).
+        Limite di conservazione in giorni per i file di history (predefinito: 90).
 
-  Sezione 5: Parametri, Rate Limiting e Politiche di Sicurezza
+  Sezione 5: Parametri, Rate Limiting e Policy di Sicurezza
     BASH4LLM_RATE_LIMIT
-        Limite numerico di richieste API consentite per thread all'interno di una 
-        finestra scorrevole di 30 secondi (predefinito: unlimited).
+        Limite intero positivo di richieste API consentite per thread in una
+        finestra mobile di 30 secondi (predefinito: unlimited). Richiede --thread.
 
-    BASH4LLM_AUTH_TOKEN
-        Token segreto di autorizzazione che supera i controlli di rate-limiting locali.
+    BASH4LLM_HOOK_MODULE
+        Nome esplicito (opt-in) del modulo hook vendor sotto
+        extras/hooks/<name>.sh eseguito in perform_request_once (es. sml-gate).
+        Nessun hook viene mai caricato implicitamente.
+
+    BASH4LLM_SESSION_ENGINE / BASH4LLM_SESSION_TARGET_BYTES
+        Impostare BASH4LLM_SESSION_ENGINE=off per disabilitare il modulo
+        opzionale session-engine.sh; impostare BASH4LLM_SESSION_TARGET_BYTES
+        per abilitare il budget in byte della finestra di contesto.
 
     BASH4LLM_GUI_NO_BROWSER
-        Flag booleano (1 o 0). Se impostato su 1, inibisce l'apertura automatica 
-        del browser web all'avvio del server WebApp GUI (disabilitata 
-        automaticamente anche su ambienti Termux/Android).
+        Flag booleano (1, true, yes) che inibisce l'apertura automatica del
+        browser all'avvio della WebApp GUI.
 
-    FALLBACK_PAYLOAD
-        Payload di fallback codificato in Base64 generato dagli hook post-esecuzione 
-        in caso di fallimento delle API.
+    BASH4LLM_MAX_INPUT_BYTES
+        Dimensione massima totale in byte consentita per file -f, stdin,
+        JSON_INPUT e template espansi (predefinito: 10485760, 10 MiB).
 
-    TRANSFORMED_PAYLOAD
-        Payload trasformato codificato in Base64 generato dagli hook post-esecuzione.
+    BASH4LLM_MAX_STREAM_RAW_BYTES
+        Limite massimo in byte del flusso SSE grezzo in Modalità A (predefinito:
+        20971520, 20 MiB).
+
+    FALLBACK_PAYLOAD / TRANSFORMED_PAYLOAD
+        Payload Base64 rigorosamente RFC 4648 importati esclusivamente dagli
+        hook opt-in registrati tramite BASH4LLM_HOOK_MODULE.
 
     BASH4LLM_LANG
-        Impostazione della lingua attiva dell'interfaccia (es. en, it, es, fr, de).
+        Lingua attiva dell'interfaccia per il TUI REPL (es. en, it, es, fr, de).
 
     BASH4LLM_SIG_HASH
-        Controlla l'inclusione dell'impronta crittografica SHA-256 in getfile_signature 
+        Controlla l'inclusione del digest SHA-256 in getfile_signature
         (predefinito: 1).
 
     NO_COLOR
-        Disabilita l'output dei colori ANSI sullo standard output e sullo standard error.
-
-    BASH4LLM_IGNORE_SEC_CHECKS
-        Impostare su 1 per ignorare i controlli rigorosi POSIX su proprietà e permessi 
-        dei file (utile per WSL, Cygwin o filesystem non standard).
+        Disabilita i colori ANSI su standard output e standard error.
 
     ALLOW_API_CALLS
-        Flag di controllo transazioni esterne. Se impostato su 0, blocca le chiamate di rete.
+        Gate esterno per le transazioni. Se impostato a 0 blocca le chiamate.
 
     BASH4LLM_SKIP_NETWORK
-        Inibisce le chiamate di rete e forza l'esecuzione simulata in modalità dry-run.
+        Inibisce le chiamate di rete e simula l'esecuzione offline.
 
     BASH4LLM_ENFORCE_NO_NETWORK_IF_QUIET
-        Se impostato su 1, blocca le connessioni esterne ogni volta che QUIET=1 è attivo.
+        Se impostato a 1, blocca le connessioni esterne quando QUIET=1 è attivo.
 
     MAX_STAGE_BYTES
-        Limite massimo in byte per lo staging in Base64 (predefinito: 10485760, 10 MB).
+        Limite massimo in byte per lo staging Base64 (predefinito: 10485760).
 
     DEBUG
-        Flag diagnostico. Impostare su 1 per abilitare i log dettagliati di debug su stderr.
+        Flag diagnostico. Impostare a 1 per abilitare log dettagliati su stderr.
 
     BASH4LLM_LOG
-        Percorso del file per il tracciamento cronologico strutturato dei log.
+        Percorso del file di log cronologico strutturato.
 
     BASH4LLM_SOURCE_ONLY
-        Guardia di sviluppo. Impostare su 1 per uscire immediatamente dopo il bootstrap 
-        per scopi di test.
+        Guardia di sviluppo/test: impostare a 1 per caricare le primitive e
+        uscire subito prima dell'esecuzione CLI.
+
+    Nota sulle variabili rimosse o disabilitate:
+        - BASH4LLM_AUTH_TOKEN viene eliminata con unset all'avvio (non aggira
+          mai il rate limiting).
+        - BASH4LLM_REQUIRE_MANIFEST_SIG è obsoleta (la verifica Ed25519 è
+          sempre obbligatoria).
+        - BASH4LLM_IGNORE_SEC_CHECKS è intenzionalmente ignorata da
+          validate_path_security; la de-escalation a WARN avviene in modo
+          automatico solo su mount WSL 2 Tier-2 privi di metadata e mount
+          Cygwin noacl/FAT/exFAT (le directory gestite su WSL 2 richiedono
+          Tier-1 ext4/tmpfs).
 
 CODICI DI USCITA
-    Il runtime adotta un insieme di codici numerici fisso per lo stato di uscita:
+    Il runtime adotta codici di uscita numerici fissi:
 
     10 (BASH4LLM_ERR_NO_API_KEY)
-        La chiave API richiesta è mancante dall'ambiente e dal Vault in sessione non interattiva.
+        Chiave API richiesta assente da ambiente e Vault in sessione non
+        interattiva.
 
     11 (BASH4LLM_ERR_BAD_MODEL)
-        Il modello selezionato non è valido, non è supportato o è multimodale non testuale.
+        Modello selezionato non valido, non supportato o non testuale.
 
     12 (BASH4LLM_ERR_CURL_FAILED)
-        La richiesta di rete tramite cURL è fallita a causa di problemi di connessione o timeout.
+        Richiesta di rete tramite curl fallita per errore di connessione o timeout.
 
     13 (BASH4LLM_ERR_PARSE)
-        Il payload della risposta o la configurazione hanno fallito l'analisi sintattica o i controlli di validazione.
+        Payload di risposta, JSON di input o validazione SML/regex falliti.
 
     14 (BASH4LLM_ERR_NO_PROMPT)
-        Non è stato fornito alcun testo di prompt o payload JSON.
+        Nessun testo prompt né payload JSON fornito.
 
     15 (BASH4LLM_ERR_TMP)
-        Impossibile allocare una directory temporanea sicura o fallimento nell'acquisizione del lock.
+        Impossibile allocare directory temporanea sicura, errore argomenti o
+        timeout di acquisizione lock.
 
     16 (BASH4LLM_ERR_API)
-        L'API del provider ha rifiutato la richiesta, ha restituito uno stato di errore HTTP o ha generato un completamento vuoto.
+        L'API del provider ha rifiutato la richiesta, restituito stato HTTP di
+        errore o generato un completamento vuoto.
 
     17 (BASH4LLM_ERR_SEC)
-        Violazione delle politiche di sicurezza: permessi di scrittura non sicuri di gruppo/world, 
-        collegamento simbolico rilevato su un percorso critico o fallimento del controllo di integrità 
-        del modulo SHA-256 rispetto a manifest.sha256.
+        Violazione della politica di sicurezza: permessi insicuri, symlink o
+        hardlink multipli (nlink != 1) rilevati, o verifica Ed25519/SHA-256
+        del manifest fallita.
 
 MODALITÀ OPERATIVE
     bash4llm implementa sette modalità operative principali:
 
   1. Richiesta Singola (Predefinita)
-    Acquisisce il prompt, risolve provider e modello, convalida le chiavi API, impone il 
-    rate limiting e gli hook di pre-esecuzione, esegue l'interrogazione ed emette la risposta.
+    Acquisisce il prompt, risolve provider e modello, verifica chiavi API,
+    applica rate limiting ed eventuali hook opt-in, esegue la query e stampa
+    la risposta.
 
-  2. Streaming di Token (--stream)
-    Stabilisce una connessione non confluita (unbuffered), analizza l'SSE riga per riga, 
-    emette immediatamente i delta di testo e salva la risposta JSON aggregata.
+  2. Streaming Token (--stream)
+    Apre una connessione non bufferizzata, analizza gli eventi SSE riga per
+    riga, emette i delta testuali in tempo reale e salva il JSON sintetizzato.
 
   3. Elaborazione Batch (--batch)
-    Scansiona il file dei prompt riga per riga, eseguendo chiamate API isolate per ciascun prompt.
+    Scansiona un file di prompt riga per riga eseguendo chiamate API isolate.
 
   4. Chat Interattiva (--chat, --tui)
-    Lancia la REPL TUI interattiva a schermo intero per conversazioni multi-turno.
+    Avvia il TUI REPL interattivo a schermo intero per conversazioni multi-turno.
 
-  5. Selezione Interattiva del Provider (--provider)
-    Apre il menu di selezione interattivo per scegliere e persistere il provider attivo.
+  5. Selezione Interattiva Provider (--provider)
+    Apre il menu interattivo per scegliere e salvare il provider attivo.
 
-  6. Sessione con Sourcing e Autocompletamento Shell (. ./bash4llm)
-    Il sourcing di bash4llm in una shell interattiva attiva sblocca la sessione del 
-    Vault in RAM ($_B4L_RT_CTX) e carica automaticamente bash4llm-completion.sh.
+  6. Sessione Caricata con source & Autocompletamento (. ./bash4llm)
+    Eseguire il sourcing di bash4llm nella shell interattiva sblocca la
+    sessione del Vault in RAM ($_B4L_RT_CTX) e carica automaticamente lo script
+    verificato bash4llm-completion.sh.
 
   7. Interfaccia Grafica WebApp (--gui, --webapp)
-    Avvia il server asincrono FastAPI/Uvicorn locale tramite il wrapper 
-    extras/gui-py/gui-py.sh. Fornisce una Single Page Application (SPA) con 
-    gestione completa di chat multi-thread persistenti, upload di allegati (-f), 
-    streaming di token in tempo reale via Server-Sent Events (SSE), sblocco in 
-    RAM e gestione del Vault OpenSSL (_B4L_RT_CTX), configurazione dei parametri 
-    a runtime e validazione dello schema SML Gate.
+    Avvia il server locale asincrono FastAPI/Uvicorn tramite il wrapper
+    verificato extras/gui-py/gui-py.sh. Espone una Single Page Application
+    (SPA) con thread persistenti multi-turno, allegati (-f), streaming SSE,
+    sblocco e gestione del Vault B4LV2 in memoria (_B4L_RT_CTX), parametri di
+    runtime configurabili e validazione SML Gate.
 
-DETTAGLI DI IMPLEMENTAZIONE INTERNA
-    Questa sezione descrive gli algoritmi principali e le logiche di sicurezza.
+DETTAGLI DI IMPLEMENTAZIONE INTERNI
+    Questa sezione descrive gli algoritmi centrali e le logiche di sicurezza.
 
-  1. Mediazione di Rete Sicura Centralizzata e Redazione dei Segreti in argv
-    Tutte le chiamate HTTP (sincrone, streaming, refresh dei modelli, validazione chiavi) 
-    vengono instradate tramite _exec_curl_secure. I token di autenticazione vengono scritti 
-    rigorosamente in file di intestazione temporanei privati (0600) e passati a cURL tramite 
-    reindirizzamento di File Descriptor, redigendo completamente le credenziali dai vettori 
-    degli argomenti dei processi (argv / ps aux).
+  1. Mediazione di Rete Centralizzata e Redazione dei Segreti in argv
+    Tutte le chiamate HTTP (sincrone, streaming, refresh modelli, validazione
+    chiavi) passano attraverso _exec_curl_secure dentro _run_clean_env. Gli URL
+    sono validati da _validate_provider_url (--max-redirs 0, --proto e
+    --proto-redir forzati). Gli header di autenticazione vengono scritti
+    esclusivamente in file temporanei privati 0600 dentro RUN_TMPDIR, passati a
+    curl con -H @"$hdr_file" (zero segreti in argv / ps) e rimossi subito dopo.
 
-  2. Integrità Crittografica dei Moduli, Verifica Manifest e Guardie di Funzioni Read-Only
-    I provider esterni, gli hook e le estensioni vengono sottoposti a verifica obbligatoria a 
-    due livelli tramite verify_module_integrity prima del caricamento: validazione della sicurezza del 
-    percorso (proprietà, nessuna scrittura di gruppo/world) e corrispondenza dell'hash SHA-256 
-    rispetto ad extras/manifest.sha256. Le discrepanze interrompono l'esecuzione con codice di uscita 17. 
-    Al termine del bootstrap, _lock_security_guards blocca le funzioni di sicurezza critiche come 
-    readonly -f per prevenire il hijacking delle funzioni in memoria.
+  2. Integrità Crittografica dei Moduli, Verifica Manifest e Funzioni Read-Only
+    Gli extra vendor (provider, hook, openssl-helper.sh, session-engine.sh,
+    bash4llm-completion.sh, tui-repl.sh, gui-py.sh) vengono validati tramite
+    validate_path_security (nessun symlink, proprietario EUID, nessuna
+    scrittura gruppo/altri, nlink == 1 su file regolari), copiati in staging
+    privato con _safe_copy_regular_file e verificati in modalità fail-closed
+    (rc=17) contro uno snapshot di manifest.sha256, della firma Ed25519
+    obbligatoria (.sig) e di official-ed25519.pub. Al termine del bootstrap,
+    _lock_security_guards blocca come readonly le funzioni critiche di
+    sicurezza/stat/P-NEUTRAL e i percorsi degli eseguibili verificati.
 
-  3. Anonimizzazione PII e Lock dei Thread
-    Gli ID dei thread grezzi vengono anonimizzati crittograficamente con SHA-256 tramite 
-    anonymize_thread_id producendo $SAFE_THREAD_ID. Tutti i file su disco (.ndjson, .json, lock) 
-    utilizzano questo hash anonimizzato, prevenendo la fuga di PII sensibili sul filesystem.
+  3. Anonimizzazione PII dei Thread e Locking
+    Gli ID thread grezzi vengono prima validati con thread_validate_id e poi
+    convertiti in digest SHA-256 a 64 caratteri esadecimali da
+    anonymize_thread_id ($SAFE_THREAD_ID; solo SHA-256). La cronologia risiede
+    in $BASH4LLM_HISTORY_DIR/threads/ con flock su Linux/WSL 2/Cygwin o lockdir
+    atomico su Termux/macOS/BSD.
 
-  4. Rate Limiting Locale a Finestra Scorrevole
-    check_local_rate_limit traccia i file di timestamp delle richieste in $BASH4LLM_RATES_DIR/$SAFE_THREAD_ID. 
-    Le richieste che superano $BASH4LLM_RATE_LIMIT all'interno di una finestra di 30 secondi vengono bloccate con codice di uscita 17.
+  4. Rate Limiting Locale a Finestra Mobile
+    check_local_rate_limit traccia marcatori temporali per ID thread hashato
+    sotto $BASH4LLM_RATES_DIR/$SAFE_THREAD_ID (richiede --thread). Le richieste
+    che superano $BASH4LLM_RATE_LIMIT in 30 secondi vengono bloccate con rc=17.
 
-  5. Architettura del Key Vault Crittografico
-    Quando OpenSSL è attivo, le chiavi API dei provider vengono cifrate utilizzando la Vault Key 
-    inviluppata da AES-256-CBC con PBKDF2 (100.000 iterazioni) e salt. Il token di contesto della sessione 
-    $_B4L_RT_CTX conserva le chiavi sbloccate del vault in RAM per evitare le richieste di password.
+  5. Architettura del Key Vault Crittografico (B4LV2 Encrypt-then-MAC)
+    I file del Vault (keys.enc, keys.rec, keys.dat) adottano il formato a riga
+    singola B4LV2 Encrypt-then-MAC con OpenSSL -pass fd:3 (zero segreti in env
+    o argv): keys.enc e keys.rec usano PBKDF2-SHA512 (220.000 iterazioni) +
+    AES-256-CBC + HMAC-SHA256; keys.dat deriva K_mac e K_enc tramite HMAC-SHA256
+    RFC 2104 dalla Vault Key a 64 hex. La verifica del MAC a 64 hex con confronto
+    a lunghezza costante precede sempre la decifratura; l'assenza di supporto
+    PBKDF2 provoca arresto fail-closed (rc=17). La variabile di sessione
+    _B4L_RT_CTX mantiene la password sbloccata in RAM quando si usa source.
 
-  6. Catena di Priorità per l'Assemblaggio del Prompt
-    Assemblaggio di $CONTENT: JSON strutturato ($JSON_INPUT) -> file via -f -> 
-    template ($TEMPLATE) -> standard input ($STDIN_CONTENT) -> argomenti posizionali.
+  6. Catena di Priorità nell'Assemblaggio del Prompt
+    Assemblaggio di $CONTENT: JSON strutturato ($JSON_INPUT) -> espansione del
+    template ($TEMPLATE con -f/stdin/args come {{CONTENT}}) -> file tramite -f
+    (+ args) -> standard input ($STDIN_CONTENT + args) -> argomenti posizionali.
 
-  7. Motore di Autocompletamento della Shell Interattiva
-    Se eseguito tramite sourcing (. ./bash4llm), il runtime carica automaticamente 
-    extras/docs/bash4llm-completion.sh, registrando il completamento con il tasto Tab 
-    per tutte le opzioni CLI, provider, modelli e codici di errore senza side-effect.
+  7. Motore di Autocompletamento Interattivo della Shell
+    Quando caricato tramite . ./bash4llm, il runtime mette in staging e verifica
+    extras/docs/bash4llm-completion.sh (Ed25519 + SHA-256) prima di eseguirlo
+    con source, registrando il completamento via Tab per tutte le opzioni CLI,
+    provider, modelli e codici di errore (invocando il Core sempre con
+    --dry-run e con Vault/rete disabilitati).
 
-  8. Architettura dell'Adattatore GUI WebApp Asincrono e Sicurezza T3
-    L'adattatore Python (extras/gui-py) implementa un'architettura rigorosamente 
-    isolata e asincrona:
-    - Process Isolation & T3 Tempdir: valida la cartella temporanea rifiutando 
-      i percorsi di sistema condivisi (/tmp, /var/tmp) e imponendo permessi 0700 
-      e verifica dell'UID proprietario.
-    - Single-Instance Advisory Lock: applica un lock non bloccante a livello 
-      kernel (0600) per impedire istanze concorrenti.
-    - Loopback Binding & CSRF Protection: accetta richieste esclusivamente su 
-      127.0.0.1, localhost o [::1], valida gli header Host/Origin ed esige un 
-      token anti-CSRF generato crittograficamente per ogni operazione mutante.
-    - Deadlock-Free Subprocess IPC: invoca il core bash4llm gestendo in modo 
-      concorrente (asyncio.gather) la scrittura su stdin UTF-8, la lettura a 
-      blocchi di stdout per lo streaming SSE dei token, il parsing delle diagnosi 
-      JSON su stderr e la chiusura sicura dei descrittori pipe.
-    - RAM Lifecycle & Graceful Shutdown: applica garbage collection in memoria 
-      sui job completati (TTL 2 ore, max 200 record) ed esegue l'auto-spegnimento 
-      pulito (SIGINT) dopo 120 secondi continui di inattività dei client.
+  8. Architettura Adattatore WebApp GUI Asincrona e Hardening T3
+    L'adattatore Python (extras/gui-py) implementa un'interfaccia asincrona
+    isolata:
+    - Isolamento Processi & Tmpdir T3: valida BASH4LLM_TMPDIR dentro
+      BASH4LLM_DIR (rifiutando symlink, /, /tmp, /var/tmp, /dev/shm,
+      /data/local/tmp, $PREFIX/tmp) con permessi 0700 e corrispondenza EUID.
+    - Lock Esclusivo a Istanza Singola: apre gui_adapter.lock con O_NOFOLLOW e
+      controlli fstat (S_ISREG, UID, nlink == 1) oltre a flock/msvcrt.
+    - Autenticazione Loopback, CSP & Protezione CSRF: ascolta su 127.0.0.1
+      (19970-20069), verifica singolo Host loopback, Origin, Sec-Fetch-Site e
+      token CSRF UTF-8 a tempo costante, imposta CSP rigorosa
+      (default-src 'none'), nosniff, DENY, no-referrer e Cache-Control: no-store,
+      popola l'interfaccia dinamica solo via textContent (zero innerHTML) e
+      applica rate-limit su /api/vault/unlock.
+    - Confinamento Allegati & IPC verso Subprocessi: applica limiti 10 MiB /
+      UTF-8 / C0/C1/Bidi agli upload scritti con O_EXCL | O_NOFOLLOW (0600) in
+      gui_uploads/, confina i percorsi -f a gui_uploads/, valida provider/
+      model/template/thread contro option injection, combina allegati e prompt
+      in un file temporaneo privato 0600 passato con -f, esegue il Core tramite
+      asyncio.gather (limite risposta 20 MiB), verifica Vault B4LV2 e
+      session-engine.sh tramite i controlli Ed25519 del Core (segreti su stdin
+      delimitati da NUL) e mappa in modo pulito i codici di errore del Core.
+    - Ciclo di Vita RAM & Arresto Controllato: elimina dalla memoria job, code
+      SSE e chiavi scadute (TTL 2 ore, max 200 record) e avvia l'auto-arresto
+      pulito (SIGINT) dopo 30 minuti (1800 secondi) di inattività continua in
+      assenza di client attivi e di job in corso.
 
 RISOLUZIONE PROBLEMI E DIAGNOSTICA
     Risposte Vuote Anomale (Empty Completion)
-        Rilevate automaticamente tramite detect_empty_edge_case quando viene restituito HTTP 200 
-        con zero token generati. Registra i dettagli diagnostici ed esce con codice 16.
+        Rilevata automaticamente tramite detect_empty_edge_case quando viene
+        restituito HTTP 200 con zero token generati. Registra i dettagli
+        diagnostici ed esce con codice 16.
 
-    Errori di Connessione o Timeout dei Lock
-        Se si verifica il codice di uscita 15 con messaggi di timeout, verificare che non vi siano 
-        istanze in background che mantengono i lock, oppure aumentare i valori delle variabili 
-        BASH4LLM_LOCK_TIMEOUT_TMP, BASH4LLM_LOCK_TIMEOUT_MODELS e BASH4LLM_LOCK_TIMEOUT_HISTORY.
+    Errori di Connessione o Timeout di Lock
+        Se si verifica il codice di uscita 15 con messaggi di timeout, verificare
+        che nessuna istanza in background stia mantenendo un lock, oppure
+        aumentare BASH4LLM_LOCK_TIMEOUT_TMP, BASH4LLM_LOCK_TIMEOUT_MODELS e
+        BASH4LLM_LOCK_TIMEOUT_HISTORY.
 
-AUTORE
+AUTORI
     Sviluppato e mantenuto da Cristian Evangelisti (opensource@cevangel.anonaddy.me).
     Repository ufficiale: https://github.com/kamaludu/bash4llm
 
 COPYRIGHT E LICENZA
     Copyright (C) 2026 Cristian Evangelisti.
     Licenza GPLv3+: GNU GPL versione 3 o successiva <https://gnu.org/licenses/gpl.html>.
-    Questo è software libero: si è liberi di modificarlo e ridistribuirlo. Non vi è ALCUNA GARANZIA.
+    Questo è software libero: sei libero di modificarlo e ridistribuirlo.
+    NON C'È ALCUNA GARANZIA.
 
-SEGNALAZIONE BUG
-    Segnalare problemi e richieste di miglioramento tramite issue tracker ufficiale:
+BUG E SEGNALAZIONI
+    Segnalare bug e richieste di funzionalità tramite l'issue tracker ufficiale:
     https://github.com/kamaludu/bash4llm/issues
     
