@@ -14,6 +14,7 @@ SYNOPSIS
     bash4llm --chat [OPTIONS]
     bash4llm --gui [OPTIONS]
     bash4llm --vault
+    bash4llm --man | --man-it
 
 DESCRIPTION
     bash4llm is a native shell-environment command-line utility designed for
@@ -404,8 +405,8 @@ OPTIONS
     --json-diagnostics
         Emits single-line structured JSON diagnostics on standard error.
 
-    --test, --run-all-test, --run-all-tests
-        SUSPENDED in v2.9.0.0 (extras/test/ excluded pending Test Suite v2).
+    --test
+        Reserved for future Test Suite v2 (extras/test/ is currently excluded).
         Core verifies Ed25519 signature and delegates to
         extras/test/run-all-tests.sh only if that suite is present and signed.
 
@@ -417,6 +418,17 @@ OPTIONS
 
     -h, --help
         Displays the quick start interface guide and terminates.
+
+    --man
+        Stages and cryptographically verifies extras/docs/manual-en.txt via
+        verify_module_integrity (mandatory Ed25519 signature + SHA-256; rc=17
+        on failure, rc=15 if missing) and displays it via less (LESSSECURE=1 in
+        _run_clean_env on TTY) with automatic fallback to cat.
+
+    --man-it
+        Same cryptographic verification and safe paging behavior as --man for
+        the Italian manual (extras/docs/manual-it.txt), with no silent fallback
+        if the file is missing.
 
     --
         End-of-options marker. Any argument positioned after this delimiter is 
