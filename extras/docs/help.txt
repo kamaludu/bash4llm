@@ -1,5 +1,5 @@
 ========================================
-Bash4LLM⁺ 2.x — Bash-first wrapper for the LLM
+Bash4LLM⁺ 2.9.0.0 — Bash-first wrapper for the LLM
 ========================================
 Usage:
   bash4llm "prompt"
@@ -7,113 +7,139 @@ Usage:
   bash4llm -f file.txt
   bash4llm --batch batch.txt
   bash4llm --chat
+  bash4llm --gui
 
 Options:
 `----------------------------------------`
 
 Input & Templates:
-  -f <file>              Add file content to prompt (repeatable)
-  --json-input <json>    Direct JSON input payload (literal string, not file)
-  --template <name>      Apply template from bash4llm.d/templates
-  --batch <file>         Batch processing (one prompt per non-empty line)
+  -f <file>                Append UTF-8 text file content to prompt (repeatable)
+  --json-input <json>      Literal JSON object payload, or - to read from stdin
+                           (cannot be combined with --thread or --batch)
+  --template <name>        Apply template from bash4llm.d/templates (replaces {{CONTENT}})
+  --batch <file>           Process one prompt per non-empty, non-comment line
+  --                       End of options; remaining args are literal prompt text
 
-Output Formatting & Storage:
-  --text                 Standard text output (default)
-  --raw                  Raw output without trailing newline formatting
-  --json                 Raw API JSON response payload
-  --pretty               Pretty-printed JSON response
-  --no-color             Disable ANSI color output in terminal
-  --out <path>           Save response output to specified file or directory
-  --save                 Force saving output to history regardless of size
-  --nosave               Disable saving output to history
-  --threshold <n>        Autosave threshold in bytes (default: 1000)
-  --validate-sml          Enforce strict SML v2.0 structure on response text
-  --validate-regex <PAT>  Validate response text against POSIX Extended Regex
-  --sanitize              Strip ANSI escape codes and unprintable characters
+Output Formatting & Validation:
+  --text                   Standard text output with trailing newline (default)
+  --raw                    Raw output without adding a trailing newline
+  --json                   Raw JSON response payload from provider
+  --pretty                 Pretty-printed JSON response via jq
+  --no-color               Disable ANSI colors in terminal output
+  --out <path>             Write response to file or directory (atomic 0600)
+  --save                   Always save text/raw output to history
+  --nosave                 Never save text/raw output to history
+  --threshold <bytes>      Autosave threshold in bytes (default: 1000)
+  --validate-sml           Enforce Core SML v2.0 structural markers (rc=13 on fail)
+                           (epistemic enum/blocks require opt-in sml-gate hook)
+  --validate-regex <regex> Validate response text with POSIX Extended Regex (rc=13)
+  --sanitize               Run native ECMA-48/C0/C1/UTF-8/Bidi output sanitizer
 
 Streaming:
-  --stream               Enable real-time SSE (Server-Sent Events) streaming
-  --no-stream            Disable streaming output
+  --stream                 Enable real-time SSE streaming
+                           (incompatible with --json/--pretty; Mode B requires head -c)
+  --no-stream              Disable streaming output
 
 Provider & Model Management:
-  --provider [name]      Select provider (alias: --providers)
-                         If name is omitted, opens interactive selection menu
-  -m, --model <name>     Select model for active execution
-  --set-default <m>      Persist model <m> as default for active provider
-  --refresh-models       Refresh local model cache from provider API (alias: --refresh-model)
-  --list-models          List available local models (interactive view) (alias: --list-model)
-  --list-models-raw      List available local models (raw format, one per line)
-  --list-providers       List supported providers (interactive view) (alias: --list-provider)
-  --list-providers-raw   List supported providers (raw format, one per line)
+  --provider [name]        Select provider (alias: --providers; no --provider= form)
+                           Domains: builtin:groq, vendor:<name>, local:<name>, or bare <name>
+                           Omit name (or pass list) for interactive selection menu
+  -m, --model <name>       Override model for the current run
+  --set-default <model>    Persist default model in config/model.<provider>
+  --refresh-models         Refresh local model catalog from API (alias: --refresh-model)
+  --list-models            List local models with support tags (alias: --list-model)
+  --list-models-raw        List normalized models, one per line (alias: --list-model-raw)
+  --list-providers         List available providers and domains (alias: --list-provider)
+  --list-providers-raw     List provider names, one per line (alias: --list-provider-raw)
 
 Thread & Session Management:
-  --thread <id>          Enable persistent thread context session
-  --thread-window [n]    Thread sliding window size (default: 10)
-  --init-thread          Safely initialize an empty thread (metadata/NDJSON)
-                         without invoking the API. Requires --thread <id>
-  --delete-thread <id>   Delete thread history, metadata, and index entry
-  --rename-thread <id>   Rename thread title (use with --title <text>)
-  --title <text>         Specify new title for thread renaming
+  --thread <id>            Enable persistent thread context (hashed via SHA-256)
+  --thread-window [num]    Sliding window message count (default: 10)
+  --init-thread            Create empty thread NDJSON and metadata without API call
+                           (requires --thread <id>)
+  --delete-thread <id>     Delete thread history, locks, metadata, and index entry
+  --rename-thread <id>     Rename thread title (use with --title <text>)
+  --title <text>           New thread title for --rename-thread
 
 Generation Parameters:
-  --system <text>        Set system prompt context
-  --temperature <n>      Set temperature parameter (alias: --ture)
-  --max <n>              Set maximum completion tokens
+  --system <text>          Set system prompt message
+  --temperature <num>      Set sampling temperature >= 0 (alias: --ture; default: 1.0)
+  --max <num>              Set maximum completion tokens (default: 4096)
 
 User Interfaces:
-  --chat, --tui          Launch full-screen TUI interactive REPL session
-  --gui, --webapp        Launch local WebApp GUI interactive Web interface
+  --chat, --tui            Launch verified TUI interactive REPL (chat/tui-repl.sh)
+  --gui, --webapp          Launch local WebApp GUI (gui-py/gui-py.sh)
+                           Requires Python >= 3.10 + fastapi, uvicorn, pydantic,
+                           python-multipart (no auto-install; on Termux/PEP 668 use a venv,
+                           e.g. PATH="$HOME/.venv/bin:$PATH" ./bash4llm --gui)
 
-Security Vault & Shell Autocompletion:
-  --vault                Launch interactive console tool to manage encrypted API keys
+Security Vault & Shell Integration:
+  --vault                  Open interactive B4LV2 Encrypt-then-MAC Key Vault console
+                           (AES-256-CBC + HMAC-SHA256, PBKDF2-SHA512; fail-closed)
 
-Enable Shell Autocompletion & Unlock Vault Session in active shell:
-  `. ./bash4llm` or `source ./bash4llm`
-  (exports _B4L_RT_CTX & auto-loads bash4llm-completion.sh)
+  Source Core to unlock Vault session (_B4L_RT_CTX) and auto-load completion:
+    `. ./bash4llm` or `source ./bash4llm`
 
-  Direct Sourcing of Completion Script:
-  `. bash4llm.d/extras/docs/bash4llm-completion.sh`
-  or `source bash4llm.d/extras/docs/bash4llm-completion.sh`
-
-  Enforce Mandatory Vault Policy (blocks non-vault API keys):
-  `export BASH4LLM_REQUIRE_VAULT=1`      (rejects env keys not loaded from Vault)
-
-  Disable or Bypass Vault:
-  `BASH4LLM_VAULT_ENABLED=0`             (add to config to disable permanently)
-  `export BASH4LLM_VAULT_ENABLED=0`      (disables vault for active terminal session)
-  `BASH4LLM_VAULT_ENABLED=0 ./bash4llm`  (disables vault for single command)
+  Direct sourcing of bash completion script only:
+    `. bash4llm.d/extras/docs/bash4llm-completion.sh`
 
 Diagnostics & Inspection:
-  --show-config          Display active runtime configuration variables
-  --check-config         Perform static security audit & linter on config file
-  --diagnostics          Display system diagnostics, directory states, and TLS status
-                         (alias: --diagnostic)
-  --explain-error <c>    Explain error code (e.g. 15, 17) or alias (e.g. BASH4LLM_ERR_SEC)
-  --print-config-dir     Print canonical config directory path
-  --print-provider-file  Print canonical active provider file path
-  --print-model-file <p> Print canonical model file path for provider <p>
-  --json-diagnostics      Emit single-line structured JSON errors on stderr
+  --show-config            Show active runtime settings and resolved model
+  --check-config           Audit config permissions and lint keys via core-notes.sh
+  --diagnostics            Show paths, manifest status, Vault and TLS check
+                           (alias: --diagnostic)
+  --explain-error <code_or_alias>
+                           Explain exit code (10..17) or BASH4LLM_ERR_* constant
+  --print-config-dir       Print canonical config directory path
+  --print-provider-file    Print canonical provider file path
+  --print-model-file <p>   Print canonical model file path (also: --print-model-file=<p>)
+  --json-diagnostics       Emit structured single-line JSON diagnostics on stderr
 
-Maintenance & Testing:
-  --install-extras [dir] Install or update extras components (alias: --install-extra)
-  --test                 Execute master automated test suite (alias: --run-all-test, --run-all-tests)
-  --bootstrap-only       Execute environment bootstrap and exit (no API calls)
-  --dry-run              Build payload and display diagnostics, skipping network call
-  --quiet                Suppress non-essential informational messages
-  --debug                Enable verbose debug logs on stderr
-  --version              Print Bash4LLM version and release date
-  -h, --help             Display this help message
+Maintenance & Runtime Controls:
+  --install-extras [dir]   Verify Ed25519 manifest and atomically install extras
+                           into BASH4LLM_DIR (alias: --install-extra;
+                           also: --install-extras=<dir>, --install-extra=<dir>)
+  --test                   SUSPENDED (pending Test Suite v2); verifies/executes
+                           extras/test/run-all-tests.sh only if installed and signed
+                           (aliases: --run-all-test, --run-all-tests)
+  --bootstrap-only         Run bootstrap/checks and exit without API request
+  --dry-run                Build payload locally without network calls
+                           (cannot be combined with --validate-sml, --validate-regex,
+                           persistent commands, --vault, or interactive --provider)
+  --quiet                  Suppress non-essential informational messages
+  --debug                  Enable verbose debug logs on stderr
+  --version                Print script name, version, and release date
+  -h, --help               Display this help message
 
-`----------------------------------------`
+Key Environment Variables:
+  BASH4LLM_REQUIRE_VAULT=1       Reject env API keys; require encrypted Vault
+  BASH4LLM_VAULT_ENABLED=0       Disable Vault loading for command/session
+  BASH4LLM_HOOK_MODULE=<name>    Opt-in vendor hook on sync requests (e.g. sml-gate)
+  BASH4LLM_RATE_LIMIT=<num>      Max requests per 30s (requires --thread)
+  BASH4LLM_SESSION_ENGINE=off    Disable optional session-engine.sh
+  BASH4LLM_SESSION_TARGET_BYTES  Byte budget for session-engine context window
+  BASH4LLM_SKIP_NETWORK=1        Block outbound HTTP (simulate offline)
+  BASH4LLM_MAX_INPUT_BYTES=<num> Max input/file size in bytes (default: 10485760)
+  BASH4LLM_ALLOW_INSECURE_LOOPBACK=1 Allow HTTP on loopback only (127.0.0.1/localhost/::1)
+  BASH4LLM_DIR / BASH4LLM_EXTRAS_DIR Override base or vendor extras directory
+  NO_COLOR=1                     Disable ANSI colors
 
 Examples:
   bash4llm "Summarize this text"
-  echo "hello" | bash4llm --model mixtral-8x7b
+  echo "hello" | bash4llm --model llama-3.1-8b-instant
   bash4llm -f prompt.txt --json
-  bash4llm --stream "Generate streaming response"
-  bash4llm --thread conversation1 "Continue thread"
-  bash4llm --rename-thread conversation1 --title "Project Discussion"
-  bash4llm --run-all-tests
+  printf '{"prompt":"Hi"}' | bash4llm --json-input -
+  bash4llm --provider vendor:gemini --stream "Explain this error"
+  bash4llm --template sml.txt --validate-sml "Analyze this change"
+  bash4llm --thread conv1 "Continue thread"
+  bash4llm --rename-thread conv1 --title "Project Discussion"
+  PATH="$HOME/.venv/bin:$PATH" ./bash4llm --gui
   bash4llm --explain-error 17
 
+Notes:
+  Exit codes: 10=NO_API_KEY, 11=BAD_MODEL, 12=CURL_FAILED, 13=PARSE,
+              14=NO_PROMPT, 15=TMP/ARGS, 16=API, 17=SEC.
+  Core requires regular single-link files (nlink=1), no symlinks, and strict
+  permissions (0700 dirs / 0600 files). Hardlinked files are rejected.
+  OpenBSD Mode B streaming (--stream + --validate-*) requires coreutils (ghead).
 ========================================
