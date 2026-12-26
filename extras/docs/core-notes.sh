@@ -60,39 +60,49 @@ Key primitives (documented)
   Pure POSIX/Bash space trimmer removing leading/trailing whitespaces and tabs via native parameter expansion.
 - _is_readonly_func(fn)
   Check whether a function exists and is marked read-only in the current shell execution space.
-- read_secure_input(target_var, [prompt_msg], [min_len], [allow_verify])
-  Prompt for sensitive values with hidden TTY input when interactive ([ -t 0 ]),
-  or read seamlessly from standard input when invoked in automated pipes.
+- read_secure_input(target_var, [prompt_msg], [min_len], [allow_verify], [preserve_ws])
+  Prompt strictly blind on /dev/tty with stty echo suppression (fails rc=15 if stty missing),
+  or read stdin when non-interactive. $4 is ignored for backward compatibility.
+  $5=0 trims whitespace (default); $5=1 preserves leading/trailing spaces and rejects embedded CR or whitespace-only input.
 - sync_models_file_path([provider])
   Sanitize active provider name and synchronize the $MODELS_FILE global path variable.
 - validate_file_input(path)
-  Validate file existence, readability, non-empty state, and reject any payload
-  containing null bytes, DEL (127), or unwanted C0 control characters (except tab, CR, LF).
+  Validate existence, readability, non-empty state, strict UTF-8 validity, and reject NUL,
+  DEL (127), disallowed C0 (except TAB/CR/LF), C1 (U+0080..U+009F), and Bidi control chars
+  (U+061C, U+200E..U+200F, U+202A..U+202E, U+2066..U+2069).
 - _normalize_model_name(name)
   Normalize model names natively (removing provider prefixes/spaces) and cache results
   in the associative array BASH4LLM_MODEL_CACHE to bypass expensive subshell parsing.
-- _get_perm_string(path) / _get_owner(path)
-  Retrieve file symbolic permissions and user ownership portably.
+- _get_mode_octal(path) / _get_perm_string(path) / _get_owner_uid(path) / _get_nlink(path)
+  Unified lstat helpers (no dereference) via probed stat/gnustat/gstat (GNU or BSD dialect).
+- _verify_path_no_symlinks(path, [allow_nonexistent])
+  Segment-by-segment lstat symlink validator (macOS /var -> private/var 5-condition exception;
+  Cygwin UNC // rejected). Returns 0=ok, 2=ENOENT, 1=symlink/error.
 - validate_path_security(target_file)
-  Enforce strict POSIX file system path security, verifying ownership matches current user
-  and disallowing world or group writable permissions on target files and parent directories.
+  Enforce POSIX path security via lstat: no symlinks, numeric EUID owner match, no group/world
+  write, no SUID/SGID/Sticky on regular files, no SUID or group-writable SGID on parent dirs,
+  and nlink == 1 on regular files (breaks cp -l/hardlink backups). De-escalated to WARN only
+  on WSL 2 Tier-2 without metadata or Cygwin noacl/FAT/exFAT mounts.
+- _safe_copy_regular_file(src, dst)
+  Symlink-safe single-file byte copy creating a 0600 temp file before atomic mv (avoids cp -f -P).
+- _resolve_openssl_bin([mode])
+  Resolve OpenSSL binary in "any" or "ed25519" (-rawin) mode across PATH and official OpenSSL 3 paths.
 - _core_sha256(file)
   Calculate SHA-256 digest portably using native system binaries (sha256sum, openssl, or shasum).
-- verify_module_integrity(target_file)
-  Verify file path security and cryptographic SHA-256 digest against extras/manifest.sha256.
-  Supports path normalization without trailing slashes and handles Windows CRLF and binary mode asterisk prefixes (*).
-  Return 0 on match, or BASH4LLM_ERR_SEC (17) on tamper detection or permission failure.
+- verify_module_integrity(target_file, [domain], [logical_rel_path])
+  Enforce path security for all domains. For "vendor" domain (fail-closed, rc=17): snapshot
+  manifest.sha256, .sig, and official-ed25519.pub in BASH4LLM_TMPDIR, verify mandatory Ed25519
+  signature, and verify unique SHA-256 entry. For "local" domain: path security only.
 - _verify_manifest_signature(manifest_file)
-  Verify Ed25519 cryptographic signature of extras manifest using openssl or ssh-keygen.
-  Return 0 on valid signature or missing optional sig file, BASH4LLM_ERR_SEC (17) on failure.
+  Verify mandatory detached Ed25519 signature via OpenSSL pkeyutl -rawin (or ssh-keygen -Y verify
+  for SSHSIG). Fail-closed: returns BASH4LLM_ERR_SEC (17) if signature, key, or verifier is missing/invalid.
 - _provider_env_snapshot() / _provider_env_restore()
   Snapshot and restore global shell environment variables (PATH, IFS, PWD, CDPATH, LANG, LC_ALL)
   to protect global execution context from ambient pollution by provider modules.
 - ensure_api_key_for_provider(provider)
-  Validate API key presence in Vault or Environment. If BASH4LLM_REQUIRE_VAULT=1 is set,
-  reject non-vault keys and fail with BASH4LLM_ERR_SEC (17). In interactive TTY, prompt,
-  sanitize input, export to env, and set a manual prompt flag to delegate showing permanent save
-  instructions to print_persistence_reminder on transaction success.
+  Retrieve API key from Vault (PBKDF2 mandatory, fail-closed rc=17) or environment (unless
+  BASH4LLM_REQUIRE_VAULT=1). Keeps loaded keys non-exported (export -n); scoped exports happen
+  only inside _with_scoped_provider_key_export. Sets manual prompt flag for print_persistence_reminder.
 - print_persistence_reminder()
   Print a friendly guide on how to persist manually entered API keys after a successful transaction
   (active only if the key was entered manually during this run).
@@ -134,11 +144,12 @@ Key primitives (documented)
 - stage_b64([src,] dst)
   Securely encode source (file or stdin) to Base64 under size limits ($MAX_STAGE_BYTES), writing atomically to dst with permissions 600.
 - lock_exec(lockfile, timeout -- command ...)
-  Acquire exclusive flock with timeout and run command in subshell using subshell-isolated FD 200 redirection to support nested lock operations safely without descriptor collisions; fail with status 124 on timeout.
+  Acquire exclusive lock using flock (FD 200) on Linux/WSL2/Cygwin, or atomic lockdir (mkdir +
+  owner.pid/owner.ts + dev|ino stale recovery) on Termux/Android, macOS, and BSD; rc=124 on timeout.
 - _mktemp_in_dir(root_dir, [prefix])
   Create unique temp file inside the designated root directory.
 - show_payload_head(path, [lines])
-  Extract and print first lines of payload for debugging; decodes base64 (.b64) payloads on the fly.
+  Log a redacted JSON payload summary (_redact_payload_summary) when DEBUG=1; never dumps raw prompts or secrets.
 - atomic_write(dest, [timeout])
   Write stdin to temp file inside dest's parent folder, apply mode 600, lock parent, and mv atomically to dest.
 - extract_text_from_resp()
@@ -159,26 +170,28 @@ Key primitives (documented)
 - _resolve_provider_module_path(raw_prov)
   Resolve raw provider string into physical path, trust domain (builtin, vendor, local), and canonical name.
 - load_provider_module(provider)
-  Safe-load external provider modules with checks (no group/world writable, belongs to owner, `bash -n` check,
-  cryptographic signatures check). Source in a subshell, verify interface functions buildpayload_<p> and call_api_<p>,
-  import into main environment, and write provider_capabilities.json via ui_state_write. Failures return BASH4LLM_ERR_SEC (17).
+  Validate source via validate_path_security, stage a private copy via _safe_copy_regular_file,
+  verify trust domain (vendor requires Ed25519 manifest + SHA-256), check bash -n, import only
+  whitelisted functions from an isolated secret-stripped subshell, check API version contract,
+  and write provider_capabilities.json. Failures return BASH4LLM_ERR_SEC (17).
 - _detect_base64_opts()
-  Detect system base64 flags (B64_WRAP_OPT and B64_DECODE_OPT) dynamically for GNU and macOS/BSD.
+  Detect system base64 decode flag (-d/-D) dynamically for GNU and macOS/BSD.
 - _file_mtime(file)
-  Get file modification time as a Unix timestamp.
-- jq_safe(filter, json_file)
-  Execute safe jq operations; write errors to ERRF on failure instead of crashing.
+  Get file modification time as a Unix timestamp via unified lstat subsystem.
 - run_static_config_check()
-  Verify configuration file permissions, warn if writable by group/others, and lint configuration keys.
+  Verify configuration file via validate_path_security and lint configuration keys against core-notes.sh.
 - explain_error_code(code_or_alias)
   Explain numerical error codes or string aliases using core-notes.sh documented definitions.
 - _exec_curl_secure(method, url, api_key, payload_file, out_file, err_file, is_streaming, [extra_opts])
-  Authoritative single code path for all network interactions. Writes sensitive authentication
-  headers strictly to private 0600 files in RUN_TMPDIR and uses unlinked FD redirection (/dev/fd/3)
-  to ensure zero secret exposure in process argument vectors (argv).
+  Authoritative single code path for all HTTP calls. Validates URL (HTTPS mandatory; HTTP loopback
+  only with BASH4LLM_ALLOW_INSECURE_LOOPBACK=1), writes auth headers to a 0600 temp file in RUN_TMPDIR
+  (curl -q ... -H @"$hdr_file", zero secrets in argv), enforces --max-redirs 0 and --proto/--proto-redir,
+  executes inside _run_clean_env, and deletes the header file immediately.
+- _run_clean_env(cmd...) / _strip_secret_vars()
+  Execute external binaries with exported functions and secret/ambient env variables stripped.
 - _lock_security_guards()
-  Mark critical security, mediation, and persistence functions as read-only (-f) at the conclusion
-  of Core bootstrap to prevent post-initialization function hijacking.
+  Mark critical security, stat, mount, copy, provider-neutral, and mediation functions (plus
+  BASH4LLM_STAT_BIN, BASH4LLM_STAT_DIALECT, BASH4LLM_HEAD_C_BIN) as read-only before request dispatch.
 
 Blocks of Code / Flows
 - PRECORE_BOOT_SETUP_SHELL: Set restrictive options (`set -euo pipefail`) only when executed directly.
@@ -200,34 +213,25 @@ Key primitives (documented)
   Rotate history under HISTORY_LOCK using BASH4LLM_HISTORY_MAX_FILES, MAX_BYTES, and KEEP_DAYS.
 - save_to_history(text)
   Atomically append/save history entry, update last_history.json via ui_state_write, call rotate_history.
-- manifest_create(manifest_path, [timeout])
-  Initialize new manifest JSON part-array and .b64 counterpart atomically with permissions 600.
-- manifest_add_part(manifest, part_name, src_file, mime_type, [timeout])
-  Stage source file as Base64, append details to manifest JSON under lock, and regenerate manifest.b64.
-- manifest_read(manifest)
-  Read and print manifest JSON contents, fallback to decoding .b64 if needed.
+- (manifest_create / manifest_add_part / manifest_read were removed in C2a.)
 - anonymize_thread_id(raw_id)
-  Cryptographically hash raw thread ID to SHA-256 ($SAFE_THREAD_ID) to prevent PII leakage to disk.
-- execute_isolated_hook(hook_type, module_name)
-  Validate file path security AND cryptographic integrity against manifest.sha256, execute
-  hook inside an isolated cleaned subshell (stripping API keys), and parse allowed environment variables.
+  Validate raw ID via thread_validate_id first, then hash to 64-hex SHA-256 ($SAFE_THREAD_ID;
+  idempotent if already 64-hex; SHA-256 only, no MD5 fallback).
+- execute_isolated_hook(hook_type, module_name, ...)
+  Explicit opt-in via BASH4LLM_HOOK_MODULE on perform_request_once only. Stages hook via
+  _safe_copy_regular_file, verifies Ed25519 manifest + SHA-256, runs in a secret-stripped subshell,
+  and imports only whitelisted keys (BASH4LLM_RATE_LIMIT, RFC 4648 FALLBACK_PAYLOAD/TRANSFORMED_PAYLOAD).
 - check_local_rate_limit()
-  Enforce sliding window rate limiting per thread ID inside BASH4LLM_RATES_DIR.
+  Enforce 30-second sliding-window rate limiting per thread ID under lock (requires --thread).
 - getfile_signature(path)
-  Generate integrity footprint: file system metadata (device, inode, size, mtime, permissions, uid, gid)
-  and optional SHA-256 hash when BASH4LLM_SIG_HASH is enabled (default 1).
-- _is_world_writable(path)
-  Check if a path is group/world writable (vulnerable to external writing).
-- make_tmpdir()
-  Create unique directory inside $BASH4LLM_TMPDIR under lock with permissions 700.
+  Single-lstat metadata tuple (dev|ino|size|ctime|mtime|uid|gid|oct_perm) plus SHA-256 hash
+  when BASH4LLM_SIG_HASH != 0.
 - _tmpf(mode, base_dir, [prefix])
-  Strict temp file (600) or directory (700) generator verifying path containment inside allowed tmp boundaries.
+  Strict temp file (600) or directory (700) generator verifying containment inside BASH4LLM_DIR/BASH4LLM_TMPDIR.
 - thread_validate_id(tid)
-  Validate thread ID structure (alphanumeric, ".", "-", "_" with length 1 to 128 characters).
+  Validate thread ID ([A-Za-z0-9._-]{1,128}, rejecting empty, ".", "..", CR, and LF).
 - thread_now_ts()
   Return current time as an ISO 8601 UTC timestamp.
-- thread_messages_tmp_path(thread_id)
-  Return path to temporary messages file inside RUN_TMPDIR.
 - thread_sanitize_cmd(cmd)
   Mask sensitive env variables, credentials, and API keys with [REDACTED], truncating strings to 256 characters.
 - _update_thread_index(thread_id)
@@ -246,7 +250,7 @@ Key primitives (documented)
   Idempotent append: generate unique message_id, manage block marker (.lockdir), lock thread file,
   append NDJSON line, update index, and write thread metadata via ui_state_write.
 - _thread_hash(string)
-  Generate SHA-256 hash or fallback to truncated Base64 if tools are missing.
+  Generate SHA-256 hash (or URL-safe Base64 if hashing tools are absent; fails closed if > 112 chars).
 - thread_cache_key(tid, params)
   Generate cache key matching tid and SHA-256 of parameters.
 - thread_cache_get(tid, params, [out_file])
@@ -275,37 +279,40 @@ emergency disaster recovery, offline recovery keys, session caching, and
 cryptographic host diagnostics.
 
 Key primitives (documented)
-- _vault_read_password([var_name], [prompt], [min_len], [allow_verify])
-  Securely read silent password input bypassing process trace using stty echo suppression.
-- _vault_set_opts([mode])
-  Configure openssl enc parameters using AES-256-CBC, PBKDF2 (100,000 iterations), and salt.
-- _vault_encrypt_to_file(payload, dest, key)
-  Symmetrically encrypt plain text payload and write atomically to target destination.
-- _vault_decrypt_file(src, key)
-  Decrypt target encrypted payload and return plain text to stdout.
+- _vault_read_password(var_name, [prompt], [min_len], [allow_verify], [preserve_ws])
+  Wrapper over read_secure_input defaulting to preserve_ws=1 (strictly blind, $4 ignored).
+- _vault_set_opts([mode], [role])
+  Configure B4LV2 parameters (zero env:, no legacy CBC fallback, -pass fd:3):
+  enc/rec use aes-256-cbc -md sha512 -pbkdf2 -iter 220000; dat uses -md sha256 -pbkdf2 -iter 1.
+- _vault_encrypt_to_file(payload, dest, key, [role])
+  Write single-line B4LV2 Encrypt-then-MAC record (8 pipe fields: B4LV2|role|cipher|kdf|iter|salt_mac|b64|hmac_sha256)
+  atomically (0600 pre-mv; zero credentials in argv/env). dat derives K_mac/K_enc via RFC 2104 HMAC-SHA256.
+- _vault_decrypt_file(src, key, [expected_role])
+  Verify path/symlink, size cap, B4LV2 header, and constant-length 64-hex HMAC-SHA256 BEFORE any enc -d.
 - vault_exists()
-  Return 0 if keys.enc and keys.dat exist on disk; 1 otherwise.
+  Return 0 if keys.enc and keys.dat exist OR if a symlink occupies either path (prevents silent bypass).
 - vault_init()
-  Initialize vault: prompt for Master Password, generate 32-character offline Recovery Key,
-  generate 64-character Vault Key, and write encrypted keys.enc, keys.rec, and empty keys.dat.
+  Refuse partial vault files, prompt blind Master Password (>= 11 chars), generate CSPRNG 32-hex Recovery Key
+  and 64-hex Vault Key (fail-closed, no weak fallback), and write keys.enc/keys.rec/keys.dat with rollback.
 - vault_load_keys()
-  Decrypt and return keys.dat JSON. Prioritizes session context token _B4L_RT_CTX.
+  Decrypt and validate keys.dat JSON object via B4LV2. Prioritizes session context _B4L_RT_CTX.
 - vault_change_password()
-  Change Master Password and regenerate emergency recovery tokens.
+  Re-wrap Vault Key with new Master Password and Recovery Key using same-filesystem backup rollback.
 - vault_destroy()
-  Securely shred/zero-fill keys.enc, keys.rec, keys.dat using dd/shred and unlink them.
+  Best-effort wipe via shred/dd (no symlinks) and clear session vars. Note: physical block erasure
+  cannot be guaranteed on COW, journaling, or flash/SSD/F2FS storage.
 - vault_recover()
-  Recover vault access using the offline 32-character hexadecimal Recovery Key.
+  Recover vault access using offline 32-hex Recovery Key (B4LV2 role rec).
 - vault_manage_keys()
-  Interactive manager to add, update, list, and delete provider API keys inside keys.dat.
+  Interactive manager for keys.dat; stages API key via 0600 _tmpf + jq --rawfile (zero key in argv).
 - vault_get_provider_key(provider, password)
-  Query specific provider key from keys.dat without user interaction if Vault Key is decrypted.
+  Query single provider key from keys.dat (strict provider regex, B4LV2 verified).
 - vault_console()
   Primary interactive CLI console entrypoint.
 - _secure_hash_sha256(path)
-  Calculate secure SHA-256 fingerprint for provider module integrity.
+  Symlink-safe, leading-dash-safe SHA-256 via resolved OpenSSL binary.
 - diagnose_tls_connection(url)
-  Diagnostically test connection handshakes to API endpoints using openssl s_client.
+  Verify strict https:// TLS handshake with custom port, IPv4/IPv6, -verify_return_error, and hostname/IP verification.
 
 ----------------------------------------
 PROVIDER (embedded: groq)
@@ -315,25 +322,28 @@ Provider-specific implementation for Groq-compatible API: payload builder,
 non-streaming and streaming calls, models refresh and validation.
 
 Key functions (documented)
+Builtin groq delegates to the 11 shared provider-neutral (P-NEUTRAL) Core helpers:
+  _b4l_provider_resolve_key, _b4l_provider_collect_messages, _b4l_provider_finalize_payload,
+  _b4l_provider_build_payload_openai, _b4l_provider_call_sync, _b4l_provider_call_streaming,
+  _b4l_provider_call_streaming_openai, _b4l_provider_fetch_json, _b4l_provider_save_models,
+  _b4l_provider_validate_key, _b4l_provider_auto_select_model.
 - buildpayload_groq()
-  Compile and write Groq-compatible JSON payload from variables (MODEL, TURE, MAX_TOKENS, and message sources:
-  JSON_INPUT, MESSAGES_JSON, BUILD_MESSAGES_FILE, or CONTENT). Perform Base64 staging.
+  Thin wrapper over _b4l_provider_build_payload_openai (JSON_INPUT, MESSAGES_JSON, BUILD_MESSAGES_FILE,
+  CONTENT via --rawfile; rejects top-level api_key; Base64 staging).
 - call_api_groq()
-  Synchronous HTTP call. Handles .b64 payload decoding, builds curl headers via unlinked descriptor (-H @"$hdr_target")
-  to prevent process list leakage, and writes RESP (600) or diagnostic JSON. In DRY_RUN or BASH4LLM_SKIP_NETWORK mode,
-  simulates success and returns status 0.
+  Delegates to _b4l_provider_call_sync using _exec_curl_secure (0600 temp header file; no argv secrets).
 - call_api_streaming_groq()
-  Streaming HTTP SSE call. Pipeline processing of SSE streams, incremental print of tokens to stdout, writes raw stream
-  and chunk accumulators under RUN_TMPDIR, compiles final RESP, and updates last_api.json. Correctly detects error JSON objects.
-  In DRY_RUN or BASH4LLM_SKIP_NETWORK mode, simulates success and returns status 0. On network failure, returns BASH4LLM_ERR_CURL_FAILED (12).
+  Delegates to _b4l_provider_call_streaming_openai (Mode A bounded 20 MiB raw cap; Mode B bounded
+  10 MiB buffer + head/ghead -c for --validate-sml/--validate-regex; returns rc=12 on network failure).
 - refresh_models_groq()
-  Query /openai/v1/models, normalize names, enforce MAX_MODELS, and write MODELS_FILE atomically under lock (10s) in Base64.
+  Fetches /openai/v1/models via _b4l_provider_fetch_json, normalizes names, enforces MAX_MODELS,
+  and persists atomically via _b4l_provider_save_models under MODELS_LOCK.
 - validate_model_groq(model)
-  Validate requested model against local MODELS_FILE and support checks (is_supported_model).
+  Validate requested model against local MODELS_FILE and is_supported_model().
 - validate_key_groq(key)
-  Test connection and validate Groq API Key with a GET request against the models endpoint (10s timeout).
+  Delegates to _b4l_provider_validate_key (GET /v1/models with 10s timeout via _exec_curl_secure).
 - auto_select_model_groq()
-  Extract first supported text-only model from local models file and print to stdout.
+  Delegates to _b4l_provider_auto_select_model (checks config/model.groq then MODELS_FILE).
 
 ----------------------------------------
 CORE_SETUP (CLI, model resolution, request orchestration)
@@ -376,8 +386,12 @@ Key flows and functions (documented)
 - finalize_and_output(mode, text)
   Format output (json/pretty/raw/text). Automatically save results via save_to_history if content exceeds character
   THRESHOLD or if FORCE_SAVE_MODE is active.
-- validate_response_syntax(text)
-  Validate response text against SML v2.0 structure (VALIDATE_SML) or POSIX Extended Regular Expression (VALIDATE_REGEX).
+- _validate_response_syntax_file(file) / _validate_sml_file(file)
+  Validate response file against Core SML v2.0 structural FSM (VALIDATE_SML; 5 mandatory sections,
+  non-empty bodies, CRLF normalized, lone/mid-line CR rejected, rc=13) or POSIX ERE (VALIDATE_REGEX).
+  Epistemic enum and blocking-transition checks live in opt-in extras/hooks/sml-gate.sh.
+- _sanitize_ecma48_utf8([--sse-b64lines])
+  Native stateful ECMA-48/C0/C1/UTF-8/Bidi output sanitizer (enabled via --sanitize / SANITIZE_OUTPUT=1).
 - perform_request_once()
   Execute call_api_once with linear backoff retry loops (up to MAX_RETRIES). Extract text, detect empty completions,
   parse errors, update last_api.json, and finalize outputs. In DRY_RUN or BASH4LLM_SKIP_NETWORK mode, short-circuits to return 0.
@@ -411,7 +425,10 @@ Blocks of Code / Flows
 - CORE_SETUP_CLI_PARSE: Evaluation of arguments and parameter mapping.
 - CORE_SETUP_SESSION_ENGINE: Pre-checks syntax and sources the external session-engine script.
 - CORE_SETUP_NORM_FLAGS: Validates API callers, normalizes flag booleans, and dynamically populates provider lists.
-- CORE_SETUP_ACTIONS: Execution of static listings, raw listing flags (--list-providers-raw, --list-models-raw), configuration check, installations (--install-extras with Least-Privilege chmod including gui-py/gui-py.sh), --run-all-tests master suite, WebApp GUI launcher delegation (--gui/--webapp), and thread creations.
+- CORE_SETUP_ACTIONS: Static/raw listings, --install-extras (writes strictly inside BASH4LLM_DIR,
+  verifies Ed25519 manifest + closed allowlist, applies 700 dirs / 600 files / 700 on output-sanitizer.sh,
+  tui-repl.sh, gui-py/gui-py.sh, atomic swap with rollback), --test/--run-all-tests (SUSPENDED pending
+  Test Suite v2; verified if installed), --gui/--webapp delegation (verified gui-py/gui-py.sh), and thread ops.
 
 ----------------------------------------
 CORE_PROVIDER (discovery, selection, persistence)
@@ -449,18 +466,15 @@ Key points
 - TTL enforced by expiry_epoch; invalidation via thread_cache_invalidate() when thread changes.
 
 ----------------------------------------
-HISTORY & MANIFEST (explicit)
+HISTORY (explicit)
 ----------------------------------------
 Purpose
-Persist conversation history and multimodal manifests safely.
+Persist conversation history safely under lock.
 
 Key points
-- save_to_history() writes entries atomically and updates last_history.json via ui_state_write.
+- save_to_history() writes entries atomically (0600) and updates last_history.json via ui_state_write.
 - rotate_history() enforces BASH4LLM_HISTORY_MAX_FILES, BASH4LLM_HISTORY_MAX_BYTES, BASH4LLM_HISTORY_KEEP_DAYS under HISTORY_LOCK.
-- manifest_create/add_part/read:
-  - manifest JSON contains "parts" array; each part staged as .b64 via stage_b64.
-  - manifest.b64 is the base64-encoded manifest; both manifest and manifest.b64 updated under lock.
-  - manifest_add_part requires source file existence and stages part atomically.
+- Unused multimodal manifest_create/manifest_add_part/manifest_read helpers were removed in C2a.
 
 ----------------------------------------
 NETWORK POLICY (centralized)
@@ -488,7 +502,8 @@ Key points
 - call_api_streaming_* writes raw stream to RUN_TMPDIR/resp.raw.
 - Parser extracts lines prefixed with "data:"; handles [DONE] sentinel.
 - Minimal unescape applied; JSON fragments validated before aggregation.
-- resp.chunks.json (array) and resp.text.txt (concatenated text) are produced; final RESP written atomically.
+- Mode A caps raw SSE stream at BASH4LLM_MAX_STREAM_RAW_BYTES (default 20 MiB) and builds resp.chunks.json;
+  Mode B (--validate-sml/--validate-regex) buffers up to 10 MiB via head/ghead -c and synthesizes RESP atomically.
 - Streaming emits incremental text to stdout but never executes content.
 - Network connection failures cleanly return canonical BASH4LLM_ERR_CURL_FAILED (12).
 
@@ -547,8 +562,10 @@ MAX_TOKENS, MODEL, AUTO_POLICY, SUPPORTED_PROVIDERS, PROVIDER, TURE (temperature
 TEMPERATURE (recommended alias), BASH4LLM_VAULT_ENABLED, BASH4LLM_REQUIRE_VAULT, _B4L_RT_CTX,
 BASH4LLM_OPENSSL_ACTIVE, BASH4LLM_VAULT_PASS, BASH4LLM_DECRYPTED_VAULT_JSON, C_BOLD, C_NOBOLD,
 C_UNDERLINE, C_NOUNDERLINE, BASH4LLM_KEY_MANUAL_PROMPT, DELETE_THREAD, DELETE_THREAD_ID, RENAME_THREAD,
-RENAME_THREAD_ID, RENAME_TITLE, INIT_THREAD, RUN_SUITE, VALIDATE_SML, VALIDATE_REGEX, SANITIZE_OUTPUT,
-JSON_DIAGNOSTICS, TRANSFORMED_PAYLOAD.
+RENAME_THREAD_ID, RENAME_TITLE, INIT_THREAD, VALIDATE_SML, VALIDATE_REGEX, SANITIZE_OUTPUT,
+JSON_DIAGNOSTICS, TRANSFORMED_PAYLOAD, BASH4LLM_STAT_BIN, BASH4LLM_STAT_DIALECT, BASH4LLM_HEAD_C_BIN,
+BASH4LLM_HOOK_MODULE, BASH4LLM_MAX_INPUT_BYTES, BASH4LLM_MAX_STREAM_RAW_BYTES,
+BASH4LLM_ALLOW_INSECURE_LOOPBACK, LOADED_PROVIDER_DOMAIN.
 
 Error Code Constants & Direct Alias Mappings:
 - BASH4LLM_ERR_NO_API_KEY (10) / BASH4LLMERR_NO_API_KEY
@@ -569,8 +586,8 @@ OPERATIONAL TIPS (concise)
 ----------------------------------------
 - To add a provider: install bash4llm.d/extras/providers/<prov>.sh implementing buildpayload_<prov> and call_api_<prov>.
 - To refresh models: bash4llm --refresh-models (dispatches to refresh_models_<prov>).
-- To run automated tests: bash4llm --run-all-tests (executes verified master test suite run-all-tests.sh).
-- To launch the Python WebApp GUI: bash4llm --gui or bash4llm --webapp (executes verified extras/gui-py/gui-py.sh launcher).
+- Automated test suite (--test/--run-all-tests): SUSPENDED pending Test Suite v2 (extras/test/ excluded).
+- To launch the Python WebApp GUI: bash4llm --gui or --webapp (requires Python >= 3.10 + fastapi, uvicorn, pydantic, python-multipart; on Termux/PEP 668 activate a venv, e.g. PATH="$HOME/.venv/bin:$PATH" ./bash4llm --gui).
 - To debug model selection: check bash4llm.d/config/model.<provider>, bash4llm.d/models/models.txt, and MODEL env.
 - Preflight checklist before release: verify perms (700/600), ensure _tmpf rejects /tmp, run static checks (--check-config), test enforce_network_policy with DRY_RUN.
 - To resolve BASH4LLM_ERR_SEC (17), secure your configuration files by running: chmod 600 bash4llm.d/config/config && chmod 700 bash4llm.d
@@ -579,7 +596,8 @@ OPERATIONAL TIPS (concise)
 CHANGE NOTES (summary)
 ----------------------------------------
 This document provides the reference core notes aligned to:
-- bash4llm (v2.8.5) — includes WebApp GUI launcher support (--gui/--webapp)
+- bash4llm (v2.9.0.0, 2026-12-20) — post-C2 hardened Core, 11 P-NEUTRAL helpers, mandatory Ed25519 manifest snapshot, B4LV2 Encrypt-then-MAC Vault, hardened WebApp GUI (extras/gui-py/).
+- Tested runtime: Termux aarch64 (bash 5.3.20, OpenSSL 4.1.1, lockdir); other OSes/versions remain [UNKNOWN].
 All critical primitives, structures, aliases, and invariants from the SPEC are documented above.
 
 ----------------------------------------
