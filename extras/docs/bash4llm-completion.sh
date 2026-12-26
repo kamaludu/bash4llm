@@ -36,8 +36,7 @@ _bash4llm_completions() {
     fi
 
     # Static list of all CLI options accepted by bash4llm Core (v2.9.0.0)
-    # Note: --test/--run-all-test/--run-all-tests remain accepted by Core parser
-    # though extras/test/ is suspended pending Test Suite v2.
+    # Note: --test is reserved for future Test Suite v2.
     local -a opts=(
         --no-color
         --init-thread
@@ -88,8 +87,6 @@ _bash4llm_completions() {
         --diagnostics
         --diagnostic
         --test
-        --run-all-test
-        --run-all-tests
         --provider
         --providers
         --install-extras
@@ -98,6 +95,8 @@ _bash4llm_completions() {
         --version
         -h
         --help
+        --man
+        --man-it
         --bootstrap-only
         --validate-sml
         --validate-regex
@@ -361,7 +360,7 @@ _bash4llm_completions() {
             fi
             return 0
             ;;
-        --thread|--delete-thread|--rename-thread|--title|--system|--json-input|--temperature|--ture|--max|--threshold|--validate-regex)
+        --thread|--delete-thread|--rename-thread|--title|--system|--json-input|--temperature|--ture|--max|--threshold|--validate-regex|--man|--man-it)
             return 0
             ;;
     esac
