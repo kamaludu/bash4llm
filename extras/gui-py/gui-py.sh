@@ -14,42 +14,75 @@
 set -euo pipefail
 
 # Environment Sanitization
-unset BASH_ENV ENV CDPATH GLOBIGNORE
+umask 077
+unset BASH_ENV ENV CDPATH GLOBIGNORE BASH4LLM_AUTH_TOKEN PS4 BASH_XTRACEFD BASH_LOADABLES_PATH PYTHONSTARTUP PYTHONPATH
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+_gui_src_dir="$(dirname -- "${BASH_SOURCE[0]}")"
+if [ -L "${_gui_src_dir%/}" ]; then
+  printf 'bash4llm-gui: FATAL ERROR: GUI directory must not be a symbolic link.\n' >&2
+  exit 17
+fi
+SCRIPT_DIR="$(cd -P -- "${_gui_src_dir}" >/dev/null 2>&1 && pwd -P)" || {
+  printf 'bash4llm-gui: FATAL ERROR: Cannot resolve GUI directory.\n' >&2
+  exit 15
+}
+unset _gui_src_dir
 
-# Deterministic Core Script Resolution (Closed-World Data Policy)
-if [ -n "${BASH4LLM_CORE_SCRIPT:-}" ] && [ -f "${BASH4LLM_CORE_SCRIPT}" ]; then
-  CORE_SCRIPT="${BASH4LLM_CORE_SCRIPT}"
-elif [ -f "${SCRIPT_DIR}/../../bash4llm" ]; then
-  CORE_SCRIPT="$(cd "${SCRIPT_DIR}/../../" >/dev/null 2>&1 && pwd)/bash4llm"
-elif [ -f "${SCRIPT_DIR}/../../../bash4llm" ]; then
-  CORE_SCRIPT="$(cd "${SCRIPT_DIR}/../../../" >/dev/null 2>&1 && pwd)/bash4llm"
+# Deterministic Core Script Resolution (Closed-World Data Policy, fail-closed on symlinks)
+if [ -n "${BASH4LLM_CORE_SCRIPT:-}" ]; then
+  if [ -L "${BASH4LLM_CORE_SCRIPT}" ] || [ ! -f "${BASH4LLM_CORE_SCRIPT}" ] || [ ! -r "${BASH4LLM_CORE_SCRIPT}" ]; then
+    printf 'bash4llm-gui: FATAL ERROR: BASH4LLM_CORE_SCRIPT is a symlink, non-regular, or unreadable.\n' >&2
+    exit 17
+  fi
+  _cs_dir="$(cd -P -- "$(dirname -- "${BASH4LLM_CORE_SCRIPT}")" >/dev/null 2>&1 && pwd -P)" || exit 17
+  CORE_SCRIPT="${_cs_dir%/}/$(basename -- "${BASH4LLM_CORE_SCRIPT}")"
+  unset _cs_dir
+  if [ -L "$CORE_SCRIPT" ] || [ ! -f "$CORE_SCRIPT" ] || [ ! -r "$CORE_SCRIPT" ]; then
+    printf 'bash4llm-gui: FATAL ERROR: Resolved BASH4LLM_CORE_SCRIPT is unsafe.\n' >&2
+    exit 17
+  fi
+elif [ -L "${SCRIPT_DIR}/../../bash4llm" ] || [ -L "${SCRIPT_DIR}/../../../bash4llm" ]; then
+  printf 'bash4llm-gui: FATAL ERROR: Core script candidate is a symbolic link.\n' >&2
+  exit 17
+elif [ -f "${SCRIPT_DIR}/../../bash4llm" ] && [ -r "${SCRIPT_DIR}/../../bash4llm" ]; then
+  CORE_SCRIPT="$(cd -P -- "${SCRIPT_DIR}/../../" >/dev/null 2>&1 && pwd -P)/bash4llm"
+elif [ -f "${SCRIPT_DIR}/../../../bash4llm" ] && [ -r "${SCRIPT_DIR}/../../../bash4llm" ]; then
+  CORE_SCRIPT="$(cd -P -- "${SCRIPT_DIR}/../../../" >/dev/null 2>&1 && pwd -P)/bash4llm"
 else
   printf 'bash4llm-gui: FATAL ERROR: Core script bash4llm not found at canonical path.\n' >&2
   exit 15
 fi
 export BASH4LLM_CORE_SCRIPT="${CORE_SCRIPT}"
 
-# 1. Python Interpreter Presence Check
-if ! command -v python3 >/dev/null 2>&1; then
+MAIN_PY="${SCRIPT_DIR}/main.py"
+if [ -L "$MAIN_PY" ] || [ ! -f "$MAIN_PY" ] || [ ! -r "$MAIN_PY" ]; then
+  printf 'bash4llm-gui: FATAL ERROR: main.py is missing, unreadable, or a symbolic link.\n' >&2
+  exit 17
+fi
+
+# 1. Python Interpreter Presence Check (physical executable only)
+PYTHON_BIN="$(type -P python3 2>/dev/null || true)"
+if [ -z "$PYTHON_BIN" ] || [ ! -x "$PYTHON_BIN" ]; then
   printf 'bash4llm-gui: FATAL ERROR: python3 is not installed or not available in PATH.\n' >&2
   printf 'Please install Python 3.10 or higher using your platform package manager.\n' >&2
   exit 15
 fi
 
 # 2. Python Version Check (>= 3.10 via native Python tuple comparison)
-if ! python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
-  PYTHON_VER="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || echo "unknown")"
+if ! "$PYTHON_BIN" -B -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; then
+  PYTHON_VER="$("$PYTHON_BIN" -B -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || echo "unknown")"
   printf 'bash4llm-gui: FATAL ERROR: Python 3.10 or superior is required (found %s).\n' "$PYTHON_VER" >&2
   exit 15
 fi
 
 # 3. Check Required Python Dependencies - ZERO AUTOMATISMS POLICY
 MISSING_DEPS=""
-python3 -c "import fastapi" 2>/dev/null || MISSING_DEPS="${MISSING_DEPS} fastapi"
-python3 -c "import uvicorn" 2>/dev/null || MISSING_DEPS="${MISSING_DEPS} uvicorn"
-python3 -c "import pydantic" 2>/dev/null || MISSING_DEPS="${MISSING_DEPS} pydantic"
+"$PYTHON_BIN" -B -c "import fastapi" 2>/dev/null || MISSING_DEPS="${MISSING_DEPS} fastapi"
+"$PYTHON_BIN" -B -c "import uvicorn" 2>/dev/null || MISSING_DEPS="${MISSING_DEPS} uvicorn"
+"$PYTHON_BIN" -B -c "import pydantic" 2>/dev/null || MISSING_DEPS="${MISSING_DEPS} pydantic"
+"$PYTHON_BIN" -B -c "import python_multipart" 2>/dev/null \
+  || "$PYTHON_BIN" -B -c "import multipart" 2>/dev/null \
+  || MISSING_DEPS="${MISSING_DEPS} python-multipart"
 
 if [ -n "$MISSING_DEPS" ]; then
   printf 'bash4llm-gui: FATAL ERROR: Missing required Python dependencies:%s\n' "$MISSING_DEPS" >&2
@@ -59,5 +92,5 @@ if [ -n "$MISSING_DEPS" ]; then
   exit 15
 fi
 
-# 4. Delegate Execution to Python Adapter Entrypoint
-exec python3 "${SCRIPT_DIR}/main.py" "$@"
+# 4. Delegate Execution to Python Adapter Entrypoint (-B avoids writing .pyc into signed extras)
+exec "$PYTHON_BIN" -B "${MAIN_PY}" "$@"
