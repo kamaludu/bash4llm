@@ -1,6 +1,6 @@
 [![Logo 320](docs/img/bash4llm320.png "Logo bash4llm")](README.md)
 
-[![License: GPLv3](https://img.shields.io/badge/License-GPLv3-green.svg)](LICENSE) [![Latest Release](https://img.shields.io/github/v/release/kamaludu/bash4llm?sort=semver&style=flat&color=4EAA25&label=version&labelColor=2B2B2B&logo=gnu-bash&logoColor=white)](https://github.com/kamaludu/bash4llm/releases) [![CLI](https://img.shields.io/badge/CLI-green?&logo=gnu-bash&logoColor=grey)](#) [![Bash](https://img.shields.io/badge/TUI-Bash4LLM-4EAA25?style=flat-square&logo=gnu-bash&logoColor=white)](extras/chat/SPEC-TUI.md) [![WebApp](https://img.shields.io/badge/GUI--WebApp-Python--3.10+-007acc?style=flat-square&logo=python&logoColor=white)](extras/gui-py/README-en.md)
+[![License: GPLv3](https://img.shields.io/badge/License-GPLv3-green.svg)](LICENSE) [![Latest Release](https://img.shields.io/github/v/release/kamaludu/bash4llm?sort=semver&style=flat&color=4EAA25&label=version&labelColor=2B2B2B&logo=gnu-bash&logoColor=white)](https://github.com/kamaludu/bash4llm/releases) [![CLI](https://img.shields.io/badge/CLI-green?&logo=gnu-bash&logoColor=grey)](#) [![Bash](https://img.shields.io/badge/TUI-Bash4LLM-4EAA25?style=flat-square&logo=gnu-bash&logoColor=white)](extras/chat/SPEC-TUI.md) [![WebApp](https://img.shields.io/badge/GUI--WebApp-Python--3.10+-007acc?style=flat-square&logo=python&logoColor=white)](extras/README.md#english-section)
   
 
 <!-- Release & General CI Badges -->
@@ -17,35 +17,37 @@
 [![Section Marker Integrity Audit](https://github.com/kamaludu/bash4llm/actions/workflows/section-integrity.yml/badge.svg)](https://github.com/kamaludu/bash4llm/actions/workflows/section-integrity.yml)  
 > 🛡️ **Core Verification Note:** The bottom row of security, sourcing isolation, section integrity, and API chaos badges executes **strictly and exclusively** on the `./bash4llm` executable core file to guarantee Zero-Leakage, Flat Architecture compliance, and Superior Resilience.
 
-# Bash4LLM⁺   [🇮🇹](README.md) 🇬🇧
+# Bash4LLM⁺ [🇮🇹](README.md) 🇬🇧
 
-A Bash-native wrapper for interfacing with OpenAI-compatible LLM APIs. It includes a built-in default provider (Groq) and is extensible to additional providers via modular drivers (e.g., Gemini, Mistral, HuggingFace).  
-It offers three interaction modes: direct command-line execution (**CLI**) and a fullscreen interactive terminal (**TUI REPL**) — both 100% Bash-native —, as well as a local browser-based graphical interface (**WebApp GUI**) provided as an optional extension (requires Python 3.10+).
+A Bash wrapper (`v2.9.0.0`) for secure interfacing with LLM APIs. It includes a built-in default provider (`groq`, OpenAI-compatible) and is extensible to additional providers via add-on modules (`gemini`, `huggingface`, `mistral`, `openrouter`, plus local modules `local:<name>`). It offers three interaction modes: direct command-line execution (**CLI**) and a fullscreen interactive terminal (**TUI REPL**) — both native in Bash 4.0+ —, as well as a local browser-based graphical interface (**WebApp GUI**) provided as an optional extension (requires Python >= 3.10).
 
-Native compatibility: Linux, macOS, WSL and Cygwin (Windows), Termux (Android), BSD.
+The project Core (`./bash4llm`) is a single standalone Bash script relying solely on standard system dependencies (Bash >= 4.0, `printf`, `stat`/`gnustat`/`gstat`, `curl`, `jq >= 1.6`, POSIX/core utilities), requiring no compilation or Python/Node runtime for CLI and TUI.
+
+Target compatibility: Linux (Debian/Ubuntu/Fedora), macOS (Homebrew Bash >= 4.0; `/bin/bash 3.2` excluded), WSL 2 (Tier-1 `ext4`/`tmpfs` filesystems only for managed directories), Cygwin (`acl`/`noacl`; UNC `//` paths rejected), Termux (Android), OpenBSD 7.9/8.0 `amd64`, FreeBSD >= 14, NetBSD >= 10, DragonFly BSD. Excluded: Bash < 4.0, non-Bash shells, MSYS2/MinGW/Git Bash (`rc=15`).
+> **Verification note:** Core `v2.9.0.0` (`post-C3`) empirically verified on **Termux `aarch64` (Bash 5.3.20 / `lockdir`)**; execution on all other target operating systems/architectures is currently classified as `[UNKNOWN]`.
 
 ---
 
 ## Technical features
 
-* **Dynamic model management**  
-  Querying user endpoints (`GET /v1/models`) to update the list of supported models, without hardcoded identifiers in the main script.
-* **Filesystem-level isolation**  
-  Temporary files are managed within dedicated process directories (`RUN_TMPDIR`) with restrictive `0700` permissions (`umask 077`). Shared directories like `/tmp` are not used.
-* **API key encryption (`--vault`)**  
-  Optional OpenSSL integration for local API key encryption. Uses the AES-256-CBC algorithm with key derivation via PBKDF2 (100,000 iterations) and Master Password. Supports an offline recovery key, session context reuse (`_B4L_RT_CTX`), and the mandatory vault policy `BASH4LLM_REQUIRE_VAULT`.
-* **Termux / Android support**  
-  Detection of the Android Termux environment with locking mechanism adaptation: where `flock` has system limitations, concurrency management is redirected to atomic directory locks (`mkdir`).
+* **Dynamic model management and per-provider URLs**  
+  Dynamic querying of provider endpoints (`GET .../models`) to update `models/<provider>.txt` without hardcoded identifiers in the Core, with dedicated per-provider URL files (`config/provider-url.<prov>`) and strict HTTPS validation (HTTP allowed on loopback only with `BASH4LLM_ALLOW_INSECURE_LOOPBACK=1`).
+* **Filesystem-level isolation and anti-leakage**  
+  Temporary files are confined under `BASH4LLM_TMPDIR` / `RUN_TMPDIR` (`0700`, `umask 077`, never in shared `/tmp`). Network transport (`_exec_curl_secure`) isolates authorization headers in a `0600` temp file (`-H @"$hdr_file"`, removed immediately afterward) inside a cleaned environment (`_run_clean_env`), with zero secrets in `argv` or `/dev/fd`.
+* **API key encryption (`--vault`, `B4LV2` format)**  
+  Optional OpenSSL extension using an **Encrypt-then-MAC (`B4LV2`)** scheme: master and recovery keys encrypted in `keys.enc` / `keys.rec` (`pbkdf2-sha512`, `220000` iterations) and encrypted payload in `keys.dat` with separate HMAC-SHA256 key derivation (RFC 2104) and constant-time MAC verification prior to `enc -d`. Uses `-pass fd:3` (zero `env:`/`argv`), fails closed (`rc=17`) without PBKDF2, and supports `_B4L_RT_CTX` (via `source ./bash4llm`) and the `BASH4LLM_REQUIRE_VAULT` policy.
+* **Portable locking (Linux/WSL2/Cygwin vs Termux/macOS/BSD)**  
+  Uses `flock` on Linux, WSL 2, and Cygwin; on Termux, macOS, and BSD uses atomic directory locks (`mkdir` `.lockdir`) with PID/identity-verified stale lock recovery.
 * **State data integration (`ui_state`)**  
-  Atomic writing of JSON files containing runtime operational metadata into the `ui_state` folder, for integration with external control panels or monitoring scripts.
-* **Session management, history, and PII protection**  
-  Management of multi-turn conversational context with history saving in NDJSON format and cryptographic anonymization of thread IDs (`anonymize_thread_id`) to prevent personal data leaks. With the optional `session-engine.sh` module, token tracking, rotation/compression of history segments, and local TTL caching are enabled.
-* **Extensible modules and cryptographic signature**  
-  Dynamic loading of external provider modules (`builtin`, `vendor`, `local`) into an anti-TOCTOU staging copy, with SHA-256 hash integrity verification and validation of the manifest's Ed25519 cryptographic signature (`manifest.sha256.sig`).
-* **Deterministic validation**  
-  Native support for response syntax validation (`--validate-sml` for SML v2.0, `--validate-regex`), zero-eval ANSI sanitization (`--sanitize`), structured JSON diagnostics (`--json-diagnostics`), function immutability guards (`readonly -f`), and local sliding-window rate limiting (30s).
-* **Local WebApp GUI interface (`--gui`, `--webapp`)**:
- Responsive WebApp based on a Python/FastAPI stack and a Vanilla JS/CSS frontend (Zero CDN). Features a *Thin Adapter / Domain-Stateless* architecture with real-time token streaming via SSE, exclusive loopback binding (`127.0.0.1`), One-Time URL authentication, `HttpOnly` / `SameSite=Strict` cookies, and constant-time Anti-CSRF protection.
+  Atomic writing of JSON files containing runtime operational metadata into `bash4llm.d/config/ui_state/`.
+* **Thread management, history, and PII protection**  
+  Multi-turn context stored in `history/threads/` (NDJSON) with SHA-256 anonymization of thread IDs (`anonymize_thread_id`, no MD5 fallback). The optional `session-engine.sh` module (Ed25519 + SHA-256 verified on a staging copy) enables segment rotation/compression, byte-budgeting, and TTL caching.
+* **Extensible modules, 11 shared `P-NEUTRAL` helpers, and Ed25519 signature**  
+  Loads driver modules (`builtin:groq`, `vendor:<p>`, `local:<p>`) backed by the shared Core helpers `_b4l_provider_*` (API v1), via staging copy (`_safe_copy_regular_file`), manifest snapshot + mandatory **Ed25519** signature (`manifest.sha256.sig` + `official-ed25519.pub`) + SHA-256 hash + `validate_path_security` (`nlink == 1`, zero symlinks), and `comm`-based function whitelist filtering.
+* **Deterministic validation and Mode A / Mode B streaming**  
+  Native support for `--validate-sml` (SML v2.0), `--validate-regex`, **Mode A** streaming (raw buffer up to 20 MiB) and **Mode B** streaming (`10 MiB` buffer with `head`/`ghead -c` for SML/regex validation), native ECMA-48/C0/C1/Bidi/UTF-8 filter (`--sanitize`), opt-in `BASH4LLM_HOOK_MODULE`, `--json-diagnostics`, `readonly -f` on 54 critical guards/helpers, startup `unset BASH4LLM_AUTH_TOKEN`, and per-thread sliding-window rate limiting (30s).
+* **Local WebApp GUI interface (`--gui`, `--webapp`):**  
+  Responsive WebApp based on Python >= 3.10 (FastAPI + Uvicorn) and HTML5/CSS/Vanilla JS frontend (zero CDN, zero `innerHTML` in `app.js`), SSE streaming, exclusive loopback binding (`127.0.0.1`), One-Time URL, `HttpOnly` / `SameSite=Strict` cookies, strict CSP `default-src 'none'`, `nosniff`, `DENY`, `no-referrer`, `Cache-Control: no-store`, Host/Origin/`Sec-Fetch-Site`/CSRF validation, confined uploads in `gui_uploads/` (`10 MiB` cap, UTF-8/C0/C1/Bidi validation, `O_EXCL|O_NOFOLLOW`), `/api/vault/unlock` rate-limiting, CLI option-injection blocking, `B4LV2` IPC via the Ed25519-verified Core (NUL-delimited `stdin` secrets), and automatic idle shutdown after **30 minutes (1800 s)**.
 
 📘 **Architectural Documentation**: For a detailed analysis of macro-sections, isolation mechanisms and memory layout, see the **[TECHNICAL SPECIFICATION OF THE BASH4LLM⁺ SYSTEM](docs/bash4llm-arch-spec-en.md)**.
 
@@ -53,49 +55,44 @@ Native compatibility: Linux, macOS, WSL and Cygwin (Windows), Termux (Android), 
 
 ## System requirements
 
-Required packages in `PATH`:
+* **Mandatory Core:** `bash >= 4.0`, builtin `printf`, `stat` (`gnustat`/`gstat` fallback, GNU/BSD dialect with `nlink` `%h`/`%l`), and **30 executables in `PATH`**: `bash`, `jq` (`>= 1.6` with `--rawfile`; **`>= 1.8.2` recommended** for `CVE-2026-49839`), `curl`, `mktemp` (`-d`), `base64`, `find`, `awk`, `sed` (`-E`), `grep`, `tr`, `sort`, `head`, `wc`, `tee`, `date`, `mv`, `chmod`, `cp`, `rm`, `cat`, `basename`, `dirname`, `id`, `mkdir`, `touch`, `sleep`, `uname`, `cut`, `tail`, `fold` (`-w 64`).
+* **On-demand:** `head`/`ghead -c` (Mode B streaming with `--validate-*` only; requires `coreutils` on OpenBSD), `stty` (hidden TTY prompt), `comm` (external providers), `readlink` (macOS `/var` exception), `sha256sum` / `openssl` / `shasum` (SHA-256), `ssh-keygen` (SSHSIG), `flock` (Linux/WSL2/Cygwin), **OpenSSL** with `pkeyutl -rawin` (Ed25519 for signed extras; e.g., `openssl@3` on macOS Homebrew, `openssl`/`eopenssl` on OpenBSD, `openssl` on DragonFly BSD) or `enc -aes-256-cbc -pbkdf2` (Key Vault).
+* **Explicitly excluded:** Bash `< 4.0` (e.g., macOS `/bin/bash 3.2`), non-Bash shells, MSYS2/MinGW/Git Bash (`rc=15`).
 
-* **bash** (version 4.0 or higher)
-* **coreutils** (`stat`, `chmod`, `mkdir`, `mv`, `rm`, `cp`, `mktemp`, `base64`, etc.)
-* **findutils**
-* **util-linux**
-* **awk**
-* **curl**
-* **jq**
-
-*Optional requirements for the GUI WebApp (`--gui`, `--webapp`):*  
-
-**Python** (version 3.10 or higher)  
-**Python Packages**: `fastapi`, `uvicorn`, `pydantic`
+*Optional requirements for the GUI WebApp (`--gui`, `--webapp`):*
+* **Python >= 3.10** and packages **`fastapi`**, **`uvicorn`**, **`pydantic`**, **`python-multipart`**.
+* Under the **Zero-Automatisms** policy, no packages are automatically installed via `pip`. On Termux and PEP 668 distributions, use an isolated virtualenv:
 ```sh
-  pip install --user fastapi "uvicorn[standard]" pydantic
+python3 -m venv ~/.venv
+~/.venv/bin/python3 -m pip install fastapi uvicorn pydantic python-multipart
+PATH="$HOME/.venv/bin:$PATH" ./bash4llm --gui
 ```
-
-*(CLI and TUI mode usage remains 100% native Bash/POSIX with no Python dependencies).*
+*(CLI and TUI mode usage remains 100% native Bash with no Python dependencies. For per-OS package commands, including the Ubuntu 26.04 `coreutils-from-gnu` note, see [INSTALL-en.md](INSTALL-en.md)).*
 
 ---
 
 ## Installation guide
 
 ### Quick installation ⏩
-With *Installation of optional Extras:*
+With *Installation of optional Extras (Ed25519 + SHA-256 verified):*
 
 ```sh
 # 1. Clone the repository
-git clone --depth 1 --branch main https://github.com/kamaludu/bash4llm.git repo-bash4llm  
+git clone --depth 1 --branch main https://github.com/kamaludu/bash4llm.git repo-bash4llm
 
-# 2. Copy executable to working folder
+# 2. Copy Core executable to working folder
 mkdir -p bash4llm
 cp repo-bash4llm/bin/bash4llm bash4llm/
 chmod +x bash4llm/bash4llm
 
-# 3. Initialization and model refresh
-cd bash4llm 
-./bash4llm --refresh-models
-
-# 4. Optional installation of Extras (additional providers, TUI, modules)
+# 3. Optional installation of Extras (omitting path defaults to ./extras; --install-extras=<dir> also supported)
+cd bash4llm
 ./bash4llm --install-extras ../repo-bash4llm/extras/
+
+# 4. Initialization and model refresh (requires API key for active provider)
+./bash4llm --refresh-models
 ```
+*(Note: `--install-extras` enforces a closed allowlist against `manifest.sha256` + mandatory `manifest.sha256.sig`; any staging or maintenance files not included in the manifest must be filtered out beforehand).*
 
 On first launch without an environment variable set, the script will prompt for interactive input of the API key (hidden input on screen).
 
@@ -107,54 +104,57 @@ Detailed instructions are available in **[INSTALL](INSTALL-en.md)**.
 
 Command-line prompt:
 ```sh
-./bash4llm "Fornisci una spiegazione del protocollo SSH."
+./bash4llm "Provide an explanation of the SSH protocol."
 ```
 
 Input from standard input (pipe):
 ```sh
-cat codice.sh | ./bash4llm "Analizza questo script"
+cat script.sh | ./bash4llm "Analyze this script"
 ```
 
 Selection of a specific model:
 ```sh
-./bash4llm -m llama-3.3-70b-versatile "Spiega il paradosso di Fermi."
+./bash4llm -m llama-3.3-70b-versatile "Explain the Fermi paradox."
 ```
 
 Test execution without network calls (Dry-Run):
 ```sh
-./bash4llm --dry-run "Test di generazione payload"
+./bash4llm --dry-run "Payload generation test"
 ```
 
 Use of a secondary provider:
 ```sh
-./bash4llm --provider gemini "Traduci il testo in inglese"
+./bash4llm --provider gemini "Translate the text into Italian"
 ```
 
 ---
 
 ## Extended Modules (*Extras*)
 
-While the Core `./bash4llm` executable is completely self-contained and zero-dependency (POSIX/Bash 4.0+ compliant), the `extras/` directory extends system capabilities via modular, opt-in components with targeted soft dependencies. All modules strictly enforce **Zero-Eval** design, workspace isolation (`RUN_TMPDIR`, zero `/tmp` pollution), and the Principle of Least Privilege (`0700` directories, `0600` files, with execution bits restricted strictly to the 4 authorized entrypoint categories).
+While the Core `./bash4llm` executable relies solely on standard system dependencies (Bash >= 4.0, `jq`, `curl`, `stat`, POSIX/core utilities), the `extras/` directory extends the runtime with optional modules and targeted soft dependencies. All modules adhere to **Zero-Eval**, workspace isolation (`BASH4LLM_TMPDIR` / `RUN_TMPDIR`, zero `/tmp` usage), and the Principle of Least Privilege (`0700` for directories and runtime entrypoints `chat/tui-repl.sh`, `gui-py/gui-py.sh`, `security/output-sanitizer.sh`, plus `test/*.sh` for upcoming Suite v2; `0600` for remaining regular files).
 
 * **Advanced User Interfaces**:
-  * **TUI REPL (`extras/chat/tui-repl.sh`)**: 100% native full-screen interactive Bash Terminal UI with multilingual localization (`--chat`, `--tui`).
-  * **WebApp GUI (`extras/gui-py/`)**: Python 3.10+ browser interface (FastAPI + Uvicorn) featuring real-time SSE streaming and CSRF protection (`--gui`, `--webapp`).
-* **Extended LLM Providers (`extras/providers/`)**: Subshell-isolated plug-and-play drivers for OpenAI-compatible endpoints including `gemini`, `mistral`, and `huggingface` (`--provider <name>`).
+  * **TUI REPL (`extras/chat/tui-repl.sh`)**: Native full-screen interactive Bash 4.0+ Terminal UI with multilingual support (`--chat`, `--tui`).
+  * **WebApp GUI (`extras/gui-py/`)**: Browser-based GUI in Python >= 3.10 (`fastapi`, `uvicorn`, `pydantic`, `python-multipart` in an isolated `venv`) with SSE streaming, strict CSP, `10 MiB` upload cap, `B4LV2` IPC, and 30-minute / `1800s` idle timeout (`--gui`, `--webapp`).
+* **Extended LLM Providers (`extras/providers/`)**: Subshell-isolated drivers using the 11 shared `P-NEUTRAL` helpers (`_b4l_provider_*`) for `gemini`, `huggingface`, `mistral`, and `openrouter` (`--provider [builtin:|vendor:|local:]<name>`).
 * **Security, Encryption & Sanitization (`extras/security/`)**:
-  * **OpenSSL Key Vault (`openssl-helper.sh`)**: Local symmetric API key vault using AES-256-CBC, PBKDF2 (100k iterations), Master Password, and a 32-char offline Recovery Key (`--vault`).
-  * **Output Sanitizer (`output-sanitizer.sh`)**: Zero-Eval stream filter removing ANSI escape sequences and non-printable characters (`--sanitize`).
-* **Advanced Session Engine (`extras/session/session-engine.sh`)**: Extended conversation context engine with size-based NDJSON segmentation (1MB), log rotation (`.gz`), deduplication, byte-budgeting, and TTL-governed memory caching.
-* **Semantic Safety Hooks (`extras/hooks/sml-gate.sh`)**: Post-execution safety gate validating *Structured Metadata Layout* (SML v2.0) response compliance (`--validate-sml`).
-* **Shell Autocompletion (`extras/docs/bash4llm-completion.sh`)**: Native Bash 4.0+ contextual completion module for CLI flags, cached local models, and error codes.
-* **Master Test Suite (`extras/test/run-all-tests.sh`)**: 6-level verification pyramid (Sanity, Compatibility, Regression, Hardening, Concurrency, Stress) paired with the `scintilla-t3.sh` suite for refactored safety validation (`--test`, `--run-all-tests`).
+  * **OpenSSL Key Vault (`openssl-helper.sh`)**: Local API key encryption in **`B4LV2` Encrypt-then-MAC** format (`keys.enc` / `keys.rec` with `pbkdf2-sha512` `220000` iterations + `keys.dat` RFC 2104 HMAC-SHA256, `-pass fd:3`, `rc=17` fail-closed without PBKDF2) (`--vault`).
+  * **Output Sanitizer (`output-sanitizer.sh`)**: Opt-in Zero-Eval post-filter built on `awk`/`tr`. The Core `--sanitize` flag uses the Core's built-in stateful filter (`_sanitize_ecma48_utf8`).
+* **Advanced Session Engine (`extras/session/session-engine.sh`)**: Loaded via staging copy and Ed25519 + SHA-256 verification (`BASH4LLM_SESSION_ENGINE=on` default), providing NDJSON segmentation, rotation (`.gz`), deduplication, byte-budgeting, and TTL caching.
+* **Semantic Safety Hooks (`extras/hooks/sml-gate.sh`)**: Isolated hook enabled explicitly via opt-in `BASH4LLM_HOOK_MODULE=sml-gate` (`--validate-sml` runs the Core's built-in SML v2.0 validator).
+* **Shell Autocompletion & Offline Documentation (`extras/docs/`)**: `bash4llm-completion.sh` (sourced on `. ./bash4llm` only after Ed25519 + SHA-256 verification), `help.txt`, `core-notes.sh`, `manual-en.txt` (`--man`), and `manual-it.txt` (`--man-it`).
+* **Test Suite v2 Entrypoint (`extras/test/run-all-tests.sh`)**: The `--test` flag is reserved for the verified orchestrator of the upcoming **Test Suite v2** *(legacy `extras/test/` is currently excluded and old `--run-all-test` / `--run-all-tests` flags have been removed)*.
 
 ### Supply Chain Integrity & Manifest
-Module loading enforces the **Manifest-Authorized** model: every component must match its registered SHA-256 hash in `extras/manifest.sha256` (tamper attempts fail-closed with exit code `17` / `BASH4LLM_ERR_SEC`). To update the manifest after local changes:
+Loading `vendor` modules enforces a fail-closed **Manifest-Authorized** model (`rc=17`): every component must pass `validate_path_security` (`nlink == 1`), appear in the `extras/manifest.sha256` closed allowlist, and be authenticated by a mandatory **Ed25519** signature (`manifest.sha256.sig` + `official-ed25519.pub`). Unsigned user-created modules belong in `bash4llm.d/local-extras/providers/` (`--provider local:<name>`).
 
 ```bash
-# Fast local SHA-256 manifest regeneration
-./extras/security/generate-manifest.sh --no-sign-if-missing-key
+# Generate Ed25519 key pair and sign manifest (mandatory for Core post-C3)
+./extras/security/generate-manifest.sh --generate-key
+# Or sign using an existing private key:
+./extras/security/generate-manifest.sh --key /path/to/private-key.pem
 ```
+*(Note: `--no-sign-if-missing-key` regenerates local checksums only, producing a manifest rejected by Core `v2.9.0.0` until signed with `.sig`).*
 
 > 📖 For comprehensive technical documentation on every module, refer to the [Extras Architecture Guide](extras/README.md).
 
@@ -178,11 +178,12 @@ To protect the `bash4llm` script from unauthorized modifications in shared envir
   ```bash
   chmod 500 ~/bash4llm
   ```
-* **WSL / Cygwin:**
+* **WSL 2 / Cygwin:**
   ```bash
   setfacl -b /path/to/bash4llm 2>/dev/null
   chmod 755 /path/to/bash4llm
   ```
+  * **Mount & link policy:** On **WSL 2**, all managed directories (`BASH4LLM_DIR`, etc.) must reside on a Tier-1 filesystem (`ext4` or `tmpfs`, e.g., under `~`); `drvfs`/`9p`/`virtiofs` mounts are rejected. On **Cygwin**, UNC paths (`//server/share`) are rejected. `BASH4LLM_IGNORE_SEC_CHECKS` is ignored (de-escalation to `WARN` happens only on permitted non-POSIX mounts such as WSL 2 Tier-2 without `metadata` or Cygwin `noacl`/FAT). `validate_path_security` requires `nlink == 1` on regular files (incompatible with `cp -l` hardlink backups) and `BASH4LLM_AUTH_TOKEN` is unset on startup.
 
 For detailed information on security policies, consult **[SECURITY](SECURITY-en.md)**.
 
@@ -206,27 +207,28 @@ The `./bash4llm` executable integrates continuous checks on code and execution e
 | Flag | Argument | Description |
 |------|-----------|-------------|
 | `--refresh-models`, `--refresh-model` | No | Synchronizes the model list of the active provider. |
-| `--list-models` | No | Lists available models for the active provider. |
-| `--list-models-raw` | No | Prints the model list in raw text format. |
-| `--list-providers` | No | Lists installed providers. |
-| `--list-providers-raw` | No | Prints the provider list in raw text format. |
+| `--list-models`, `--list-model` | No | Lists available models for the active provider. |
+| `--list-models-raw`, `--list-model-raw` | No | Prints the model list in raw text format. |
+| `--list-providers`, `--list-provider` | No | Lists available providers (builtin, vendor, local). |
+| `--list-providers-raw`, `--list-provider-raw` | No | Prints the provider list in raw text format. |
 | `--set-default <model>` | Yes | Sets default model for active provider. |
 | `-m <model>`, `--model <model>` | Yes | Specifies model for current execution. |
-| `--provider <name>` | Yes | Selects active provider for current execution. |
-| `--provider` | No | Opens interactive provider selection menu. |
+| `--provider <name>`, `--providers <name>` | Yes | Selects and persists provider (`[builtin:\|vendor:\|local:]<name>`; `--provider=` not supported). |
+| `--provider`, `--providers` | No | Opens interactive provider selection menu. |
 
 ### Input
 | Flag | Argument | Description |
 |------|-----------|-------------|
-| `-f <file>` | Yes | Adds file content to input prompt. |
-| `--json-input <json>` | Yes | Sends direct JSON structure with message array. |
-| `--template <name>` | Yes | Applies a template file from templates folder. |
+| `-f <file>` | Yes | Adds file content to input prompt (positional arguments are never read as files). |
+| `--json-input <json\|->` | Yes | Sends direct JSON structure or reads from `stdin` (`-`); cannot be combined with `--thread` or `--batch`. |
+| `--template <name>` | Yes | Applies a template file from `bash4llm.d/templates/`. |
 | `--batch <file>` | Yes | Executes a series of prompts from file (one prompt per line). |
+| `--` | No | Ends option parsing; subsequent arguments are treated as literal prompt text. |
 
 ### Thread and context management
 | Flag | Argument | Description |
 |------|-----------|-------------|
-| `--thread <id>` | Yes | Activates conversational context for specified ID. |
+| `--thread <id>` | Yes | Activates conversational context for specified ID (anonymized via SHA-256). |
 | `--thread-window [n]` | Optional | Sets maximum number of historical messages to include (default: 10). |
 | `--init-thread` | No | Initializes context files for a new thread and exits. |
 | `--delete-thread <id>` | Yes | Atomically deletes thread history and metadata. |
@@ -237,7 +239,7 @@ The `./bash4llm` executable integrates continuous checks on code and execution e
 | Flag | Argument | Description |
 |------|-----------|-------------|
 | `--system <text>` | Yes | Sets system prompt for execution. |
-| `--ture <n>`, `--temperature <n>` | Yes | Sets temperature value (from 0.0 to 2.0). |
+| `--ture <n>`, `--temperature <n>` | Yes | Sets temperature value (non-negative number). |
 | `--max <n>` | Yes | Sets maximum response token limit (default: 4096). |
 
 ### Output and saving
@@ -247,41 +249,45 @@ The `./bash4llm` executable integrates continuous checks on code and execution e
 | `--nosave` | No | Disables saving response in history. |
 | `--out <path>` | Yes | Saves output in specified file or directory. |
 | `--threshold <n>` | Yes | Minimum byte threshold for automatic saving (default: 1000). |
-| `--json` | No | Returns complete API JSON payload. |
-| `--pretty` | No | Returns formatted JSON payload. |
+| `--json` | No | Returns complete API JSON payload (cannot be combined with `--stream`). |
+| `--pretty` | No | Returns formatted JSON payload (cannot be combined with `--stream`). |
 | `--text` | No | Returns text-only response (default). |
 | `--raw` | No | Returns raw text without trailing newline. |
-| `--sanitize` | No | Filters and elides ANSI escape sequences and non-printable characters from output. |
+| `--sanitize` | No | Filters ECMA-48/ANSI sequences, C0/C1 control characters, Bidi, and malformed UTF-8 via Core's native filter. |
 
 ### Operating modes
 | Flag | Argument | Description |
 |------|-----------|-------------|
-| `--dry-run` | No | Simulates execution without making network calls. |
-| `--quiet` | No | Omits non-essential informational messages on stderr. |
-| `--stream` | No | Enables streaming reception (Server-Sent Events). |
+| `--dry-run` | No | Simulates execution without network calls (cannot be combined with `--validate-*`, persistent commands, or `--vault`). |
+| `--quiet` | No | Omits non-essential informational messages on `stderr`. |
+| `--no-color` | No | Disables ANSI terminal colors and formatting. |
+| `--stream` | No | Enables SSE streaming (Mode A up to 20 MiB; Mode B 10 MiB with `head`/`ghead -c` when paired with `--validate-*`). |
 | `--no-stream` | No | Disables streaming for current request. |
 | `--chat`, `--tui` | No | Launches interactive TUI/REPL interface. |
-| `--gui`, `--webapp` | No | Launch the local WebApp GUI in a browser. |
-| `--bootstrap-only` | No | Executes startup phase and checks filesystem, then exits. |
-| `--test`, `--run-all-tests` | No | Invokes the automated test suite orchestrator. |
+| `--gui`, `--webapp` | No | Launches local browser WebApp GUI. |
+| `--bootstrap-only` | No | Executes startup phase and filesystem checks, then exits. |
+| `--test` | No | Invokes the Ed25519-verified orchestrator in `extras/test/run-all-tests.sh` (reserved for upcoming Test Suite v2). |
 
-### Configuration and diagnostics
+### Configuration, maintenance, and documentation
 | Flag | Argument | Description |
 |------|-----------|-------------|
+| `--debug` | No | Enables detailed diagnostic logging on `stderr` (with payload redaction). |
 | `--check-config` | No | Performs permission checks and configuration linter. |
-| `--explain-error <code>` | Yes | Shows definition and mitigations for entered error code. |
+| `--explain-error <code>` | Yes | Shows definition and mitigations for entered error code or constant. |
 | `--show-config` | No | Prints active configuration variables. |
-| `--diagnostics` | No | Executes system diagnostic tests and TLS check. |
-| `--vault` | No | Launches encrypted Key Vault management console. |
-| `--validate-sml` | No | Validates LLM response against SML v2.0 syntax standard. |
+| `--diagnostics`, `--diagnostic` | No | Executes system diagnostic tests and TLS verification. |
+| `--vault` | No | Launches encrypted Key Vault management console (`B4LV2`). |
+| `--validate-sml` | No | Validates LLM response against SML v2.0 syntax standard (Core built-in validator). |
 | `--validate-regex <regex>` | Yes | Validates response against provided POSIX ERE regular expression. |
-| `--json-diagnostics` | No | Emits system and network errors in structured JSON format. |
-| `--print-config-dir` | No | Prints canonical path of configuration directory on screen. |
-| `--print-provider-file` | No | Prints path of active provider persistence file on screen. |
-| `--print-model-file [provider]` | Optional | Prints path of model file for provider on screen. |
-| `--version` | No | Shows script version. |
-| `--install-extras` | Optional | Installs the entire extras package into bash4llm.d/extras/ with integrity verification. Accepts the source directory path as an optional argument. |
-| `-h`, `--help` | No | Shows inline help. |
+| `--json-diagnostics` | No | Emits logs and system/network errors in structured JSON format on `stderr`. |
+| `--print-config-dir` | No | Prints canonical path of configuration directory. |
+| `--print-provider-file` | No | Prints path of active provider persistence file. |
+| `--print-model-file <provider>`, `--print-model-file=<provider>` | Yes | Prints path of model file for `<provider>` (`config/model.<provider>`). |
+| `--version` | No | Shows script version (`2.9.0.0`). |
+| `--install-extras [dir]`, `--install-extra [dir]`, `--install-extras=<dir>`, `--install-extra=<dir>` | Optional | Installs extras into `bash4llm.d/extras/` with Ed25519 and closed-allowlist verification (default: `./extras`). |
+| `-h`, `--help` | No | Shows inline help (`help.txt`). |
+| `--man` | No | Displays English user manual (`manual-en.txt`) after Ed25519 verification (`less` `LESSSECURE=1` on TTY or `cat`). |
+| `--man-it` | No | Displays Italian user manual (`manual-it.txt`) after Ed25519 verification (no cross-language fallback if missing). |
 
 ---
 
@@ -313,6 +319,8 @@ Generated files:
 | **15** | `BASH4LLM_ERR_TMP` | Filesystem, temporary allocation, or lock error. |
 | **16** | `BASH4LLM_ERR_API` | Error returned by API or empty completion. |
 | **17** | `BASH4LLM_ERR_SEC` | Security policy violation or module hash/signature mismatch. |
+
+*(Auxiliary exit codes: `2` for early CLI usage errors or empty raw catalog; `124` on lock acquisition timeout; `130` on user `SIGINT` interrupt).*
 
 ---
 
