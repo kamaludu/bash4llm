@@ -1,4 +1,4 @@
-[![Logo 320](img/bash4llm320.png "Logo bash4llm")](README.md)
+[![Logo 320](img/bash4llm320.png "Logo bash4llm")](../README.md)
 
 [![License: GPLv3](https://img.shields.io/badge/License-GPLv3-green.svg)](LICENSE) [![Latest Release](https://img.shields.io/github/v/release/kamaludu/bash4llm?sort=semver&style=flat&color=4EAA25&label=version&labelColor=2B2B2B&logo=gnu-bash&logoColor=white)](https://github.com/kamaludu/bash4llm/releases)
 
