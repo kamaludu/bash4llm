@@ -47,6 +47,9 @@ At startup, the Core verifies via `type -P` and functional probes that the follo
 - **Supported targets not yet tested (`[UNKNOWN]`):** Linux (Debian/Ubuntu/Fedora), macOS (Homebrew Bash >= 4.0), WSL 2 (managed directories on Tier-1 `ext4`/`tmpfs` only; `drvfs`/`9p`/`virtiofs` forbidden), Cygwin (`acl`/`noacl`; UNC `//` paths rejected), OpenBSD 7.9/8.0 `amd64` (other arches `[UNKNOWN]`), FreeBSD >= 14 (13 EOL), NetBSD >= 10 (9 EOL), DragonFly BSD.
 - **Explicitly excluded:** Bash `< 4.0` (e.g., macOS `/bin/bash 3.2`), non-Bash shells, **MSYS2 / MinGW / Git Bash** (`rc=15`).
 
+**See also: [Bash4LLM COMPATIBILITY
+](COMPATIBILITY.md)**
+
 ---
 
 ## 2. Installation Procedure
