@@ -61,17 +61,6 @@ extras/
 │   └── struttura.md
 ├── templates/                  
 │   └── sml.txt               # Structured Metadata Layout v2.0 prompt template 
-├── test/                     # Automated Verification Test Suites
-│   ├── README-tests.md
-│   ├── compatibility.sh
-│   ├── concurrency.sh
-│   ├── hardening.sh
-│   ├── help-test.txt
-│   ├── regression.sh
-│   ├── run-all-tests.sh      # Master Unified Automated Test Suite (chmod 700)
-│   ├── sanity.sh
-│   ├── scintilla-t3.sh       # SCINTILLA Core — T3 TEST SUITE FOR BASH4LLM
-│   └── stress.sh
 ├── manifest.sha256           # SHA-256 Cryptographic Module Integrity Manifest
 ├── manifest.sha256.sig       # Ed25519 Cryptographic Signature
 └── official-ed25519.pub      # Official Ed25519 Public Key
@@ -80,7 +69,9 @@ extras/
 
 **Installazione / Installation**
 
-`./bash4llm --install-extras </path/to/extras/>`
+`./bash4llm --install-extras [</path/to/extras/>]` *(opzionale; default `./extras`; supportati anche `--install-extra` e la forma `=<dir>`)*
+
+> **Nota / Note:** `extras/security/generate-manifest.sh` è uno strumento di manutenzione del repository escluso dal bundle runtime distribuito/installato in `bash4llm.d/extras/`. La directory `extras/test/` è riservata alla futura **Test Suite v2** (`./bash4llm --test`).
 
 ## [🇮🇹 Italiano](#sezione-italiana) / [🇬🇧 English](#english-section)
 
@@ -91,13 +82,13 @@ extras/
 <a id="sezione-italiana"></a>
 ### 🇮🇹 Sezione Italiana
 
-La cartella `extras/` ospita l'ecosistema di estensioni modulari e opzionali per **Bash4LLM⁺**. L'architettura è rigorosamente segregata: il Core `./bash4llm` rimane un componente fidato, minimale e a dipendenze zero (POSIX/Bash 4.0+), mentre gli *extras* estendono le capacità operative integrando dipendenze opzionali e circoscritte (*soft dependencies* come OpenSSL o Python 3.10+).
+La cartella `extras/` ospita l'ecosistema di estensioni modulari e opzionali per **Bash4LLM⁺** (`v2.9.0.0`, dominio di fiducia `vendor`). L'architettura è rigorosamente segregata: il Core `./bash4llm` rimane un componente autonomo basato sulle sole dipendenze di sistema standard (Bash 4.0+, `printf`, `stat`/`gnustat`/`gstat` e 30 utilità POSIX/core quali `jq`, `curl`, `awk`, `sed`), mentre gli *extras* estendono le capacità operative integrando dipendenze opzionali e circoscritte (*soft dependencies* come OpenSSL >= 1.1.1/3+ con `-rawin`/PBKDF2 o Python >= 3.10). I moduli personalizzati non firmati dall'utente risiedono invece nel dominio separato `bash4llm.d/local-extras/` (`--provider local:<nome>`).
 
 Tutti i componenti in `extras/` operano in conformità a quattro invarianti architetturali primarie:
 1. **Zero-Eval**: Nessun uso del comando dinamico `eval` sui flussi di input, payload o risposte generate.
-2. **Isolamento Workspace**: Nessuna allocazione nella directory condivisa `/tmp`. I file temporanei risiedono esclusivamente in `RUN_TMPDIR` con permessi `0700` (`umask 077`).
-3. **Principio del Minimo Privilegio**: I file sono impostati a `0600` e le directory a `0700`. Il bit di esecuzione (`0700`) è concesso rigorosamente ed esclusivamente ai 4 entrypoint autorizzati: `chat/tui-repl.sh`, `gui-py/gui-py.sh`, `security/output-sanitizer.sh` e `test/*.sh`.
-4. **Modello Manifest-Authorized**: Nessun modulo o test viene caricato o eseguito implicitamente; ogni risorsa deve essere registrata e validata nel manifest crittografico SHA-256 (`extras/manifest.sha256`). In caso di mismatch, il sistema applica una politica *fail-closed* immediata restituendo il codice di errore `17` (`BASH4LLM_ERR_SEC`).
+2. **Isolamento Workspace**: Nessuna allocazione nella directory condivisa `/tmp`. I file temporanei risiedono esclusivamente sotto `BASH4LLM_TMPDIR` / `RUN_TMPDIR` con permessi `0700` (`umask 077`).
+3. **Principio del Minimo Privilegio**: Dopo la verifica di `--install-extras`, le directory sono impostate a `0700` e i file regolari a `0600`. Il bit di esecuzione (`0700`) è concesso esclusivamente agli entrypoint runtime autorizzati (`chat/tui-repl.sh`, `gui-py/gui-py.sh`, `security/output-sanitizer.sh`), oltre agli script `.sh` sotto `test/` quando presenti per la futura Test Suite v2.
+4. **Modello Manifest-Authorized (Ed25519 + SHA-256)**: Nessun modulo `vendor` viene caricato o eseguito implicitamente; ogni risorsa deve superare `validate_path_security` (`nlink == 1`, assenza di symlink, proprietà UID, permessi non scrivibili da gruppo/altri), essere registrata in `extras/manifest.sha256` (*closed allowlist* durante `--install-extras`) e superare la verifica obbligatoria della firma **Ed25519** (`manifest.sha256.sig` + `official-ed25519.pub`) su copia di staging isolata. Qualsiasi firma mancante/invalida, mismatch SHA-256 o violazione di percorso applica una politica *fail-closed* immediata restituendo `17` (`BASH4LLM_ERR_SEC`).
 
 ---
 
@@ -111,8 +102,7 @@ extras/
 ├── hooks/         # Gate semantici e filtri post-esecuzione (SML Gate)
 ├── providers/     # Moduli driver per provider LLM OpenAI-compatibili
 ├── security/      # Key Vault cifrato OpenSSL, sanitizzazione ANSI e generatore manifest
-├── session/       # Advanced Session Engine (NDJSON segmentato, rotazione e cache)
-└── test/          # Master Test Suite unificata (6 livelli + SCINTILLA T3)
+└── session/       # Advanced Session Engine (NDJSON segmentato, rotazione e cache)
 ```
 
 ---
@@ -122,23 +112,23 @@ extras/
 ### 1. Interfacce Utente (`chat/` e `gui-py/`)
 * **Interactive TUI REPL (`extras/chat/tui-repl.sh`)**
   * **Invocazione Core:** `bash4llm --chat` oppure `bash4llm --tui`
-  * **Caratteristiche:** Terminal User Interface interattiva a schermo intero nativa in Bash (zero dipendenze binarie oltre POSIX standard). Offre supporto multilingua tramite file `.properties` (`it`, `en`, `es`, `fr`, `de`), gestione cronologia multi-riga, comandi slash (`/`) e commutazione dinamica del modello e della temperatura.
+  * **Caratteristiche:** Terminal User Interface interattiva a schermo intero scritta nativamente in Bash 4.0+ (nessuna dipendenza aggiuntiva oltre a quelle del Core). Offre supporto multilingua tramite file `.properties` (`it`, `en`, `es`, `fr`, `de`), gestione cronologia multi-riga, comandi slash (`/`) e commutazione dinamica di provider, modello e temperatura.
 * **WebApp GUI Bridge (`extras/gui-py/`)**
   * **Invocazione Core:** `bash4llm --gui` oppure `bash4llm --webapp`
-  * **Caratteristiche:** Server locale asincrono in Python 3.10+ (FastAPI + Uvicorn) che espone un'interfaccia responsive SPA a zero framework HTML5/CSS/JS. Implementa streaming SSE (Server-Sent Events), protezione Origin/CSRF header, lockfile per istanza singola e comunicazione sicura via subprocess pipe (IPC).
+  * **Requisiti:** Python >= 3.10 con i pacchetti `fastapi`, `uvicorn`, `pydantic` e `python-multipart` installati manualmente dall'utente (policy **Zero-Automatisms**: nessun avvio automatico di `pip`; su Termux e distro PEP 668 usare un virtualenv dedicato, es. `~/.venv`).
+  * **Caratteristiche:** Server locale asincrono (FastAPI + Uvicorn) che espone un'interfaccia responsive SPA a zero framework HTML5/CSS/JS (zero `innerHTML` in `app.js`). Implementa streaming SSE, CSP rigorosa (`default-src 'none'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, validazione Host/Origin/`Sec-Fetch-Site` e CSRF, lock per istanza singola, rate-limit su `/api/vault/unlock`, upload confinati in `gui_uploads/` (limite `10 MiB`, validazione UTF-8/C0/C1/Bidi, `O_EXCL|O_NOFOLLOW`), blocco option-injection sui parametri CLI, IPC `B4LV2` verso il Core verificato Ed25519 (segreti passati via `stdin` delimitati da NUL) e arresto automatico per inattività dopo **30 minuti (1800 s)**.
 
 ### 2. Provider Estesi (`extras/providers/`)
-* **Invocazione Core:** `bash4llm --provider <nome>` (es. `--provider gemini`)
-* **Moduli Inclusi:** `gemini.sh` (Google Gemini), `mistral.sh` (Mistral AI), `huggingface.sh` (Hugging Face Inference Endpoints).
-* **Contratto Pubblico:** Ogni provider estende il backend OpenAI-compatibile implementando in modo isolato le primitive `buildpayload_<provider>` e `call_api_<provider>`. Il caricamento avviene in subshell isolata con verifica di sicurezza anti-TOCTOU, snapshot/restore dell'ambiente shell e validazione dell'interfaccia.
+* **Invocazione Core:** `bash4llm --provider [vendor:|local:]<nome>` (es. `--provider gemini` o `--provider vendor:openrouter`; la forma `--provider=` non è supportata).
+* **Moduli Inclusi:** `gemini.sh` (Google Gemini), `huggingface.sh` (Hugging Face Inference Endpoints), `mistral.sh` (Mistral AI), `openrouter.sh` (OpenRouter).
+* **Contratto Pubblico:** Ciascun provider implementa in modo isolato almeno `buildpayload_<provider>` e `call_api_<provider>` (contratto API v1, `BASH4LLM_SUPPORTED_PROVIDER_API=1`), potendo appoggiarsi agli 11 helper condivisi `P-NEUTRAL` del Core (`_b4l_provider_*`) e al file URL per-provider `config/provider-url.<prov>`. Il caricamento avviene tramite copia di staging in `BASH4LLM_TMPDIR`, verifica `verify_module_integrity` (Ed25519 + SHA-256 per `vendor`, `validate_path_security` per `local`), import in subshell con `_strip_secret_vars`, snapshot/restore dell'ambiente shell e filtro whitelist delle funzioni esportate tramite `comm`.
 
 ### 3. Sicurezza, Cifratura e Sanitizzazione (`extras/security/`)
 * **OpenSSL Key Vault Helper (`openssl-helper.sh`)**
   * **Invocazione Core:** `bash4llm --vault`
-  * **Caratteristiche:** Gestione crittografica locale delle chiavi API con cifratura simmetrica AES-256-CBC e KDF PBKDF2 (100.000 iterazioni). Utilizza il wrapping a chiave intermedia (**Vault Key**): la chiave master cifra `keys.enc`, mentre il sistema genera contestualmente una **Recovery Key** offline a 32 caratteri esadecimali (`keys.rec`). Impedisce l'esposizione delle credenziali nella tabella dei processi (`ps aux` / `argv`) esportando la password solo a descrittori/env effimeri.
+  * **Caratteristiche:** Gestione crittografica locale delle chiavi API in formato **`B4LV2` Encrypt-then-MAC**: chiave master e recovery cifrate in `keys.enc` / `keys.rec` (`pbkdf2-sha512`, `220000` iterazioni) e archivio dati cifrato in `keys.dat` con derivazione separata delle chiavi di cifratura e autenticazione (HMAC-SHA256 RFC 2104) e verifica MAC a lunghezza costante prima della decifratura (`enc -d`). Usa `-pass fd:3` (zero `env:` e zero `argv`), è *fail-closed* con `rc=17` in assenza di supporto PBKDF2 e non adotta fallback PRNG deboli.
 * **Output Sanitizer Engine (`output-sanitizer.sh`)**
-  * **Invocazione Core:** `bash4llm --sanitize` (oppure con `--strict-output`)
-  * **Caratteristiche:** Filtro Zero-Eval basato su `awk`/`tr` per ripulire lo stream di testo da sequenze di escape ANSI e caratteri di controllo C0. In modalità strict esegue l'escaping preventivo dei metacaratteri shell (`\`, `$`, `` ` ``, `!`) per un pipelining sicuro.
+  * **Invocazione Core vs Opt-In:** Il flag Core `bash4llm --sanitize` attiva il filtro nativo del Core `_sanitize_ecma48_utf8` (ECMA-48, C0/C1, Bidi, UTF-8 RFC 3629) sia in streaming che in modalità sincrona (`--strict-output` non è supportato dal Core). Lo script `extras/security/output-sanitizer.sh` (`chmod 700`) resta disponibile separatamente come post-filtro opt-in Zero-Eval basato su `awk`/`tr`.
 
 ### 4. Advanced Session Engine (`extras/session/`)
 * **Attivazione:** Automatica se `BASH4LLM_SESSION_ENGINE=on` (default).
@@ -150,43 +140,36 @@ extras/
 
 ### 5. Semantic Safety Hooks (`extras/hooks/`)
 * **SML Safety Gate (`sml-gate.sh`)**
-  * **Invocazione Core:** `bash4llm -t sml --validate-sml`
-  * **Caratteristiche:** Hook post-esecuzione isolato (T2 Boundary Integration Hook) che opera in una subshell sandboxata. Convalida formalmente che l'output dell'LLM sia conforme allo standard *Structured Metadata Layout* (SML v2.0): rimuove i fence Markdown esterni tramite AWK, verifica la presenza rigorosa di tutti e 5 gli header obbligatori (`SML_VERSION: 2.0`, `LISTEN_SUMMARY:`, `CONVERSATION_OUTCOME:`, `PROPOSED_TRANSITION:`, `EVIDENCE_TYPE:`) e convalida i valori enum ammessi per la categoria epistemica (`FACTUAL`, `ANALYTICAL`, `PROCEDURAL`, `CONVERSATIONAL`, `SYNTHETIC`). In caso di esito positivo emette il payload trasformato in Base64 (`TRANSFORMED_PAYLOAD`); in caso di errore sintattico o schema incompleto, la pipeline blocca l'esecuzione in modalità *fail-closed* (codice d'uscita 13 `SYNTAX_VAL`).
+  * **Invocazione Core:** `BASH4LLM_HOOK_MODULE=sml-gate bash4llm --template sml.txt "<prompt>"` *(attivazione esplicita opt-in dell'hook; per la sola validazione nativa SML v2.0 integrata nel Core senza hook esterno usare `--validate-sml`; il flag `-t` non esiste)*
+  * **Caratteristiche:** Hook isolato verificato via Ed25519 + SHA-256 (`verify_module_integrity`) e caricato tramite `execute_isolated_hook` in subshell privata con `_strip_secret_vars` e parser whitelist senza `eval`. Convalida formalmente che l'output dell'LLM sia conforme allo standard *Structured Metadata Layout* (SML v2.0): rimuove eventuali fence Markdown esterni tramite AWK, verifica la presenza rigorosa dei blocchi obbligatori (`SML_VERSION: 2.0`, `LISTEN_SUMMARY:`, `CONVERSATION_OUTCOME:`, `PROPOSED_TRANSITION:`, `EVIDENCE_TYPE:`) e convalida la categoria epistemica; in caso di esito positivo emette `TRANSFORMED_PAYLOAD` in Base64 RFC 4648, mentre in caso di violazione schema/sintassi blocca l'esecuzione in modalità *fail-closed* (exit code `13` / `SYNTAX_VAL`).
 
 ### 6. Autocompletamento e Documentazione (`extras/docs/`)
 * **Shell Completion Module (`bash4llm-completion.sh`)**
-  * **Attivazione:** Sourcing diretto (`source extras/docs/bash4llm-completion.sh`) o sourcing del core (`. ./bash4llm`).
-  * **Caratteristiche:** Autocompletamento contestuale nativo per Bash 4.0+ per opzioni CLI, modelli locali per provider attivo e codici di errore diagnostici.
-* **Guide e Manuali:** Include le note di progettazione `core-notes.sh` e i manuali utente (`manual-it.txt`, `manual-en.txt`, `help.txt`).
-
-### 7. Master Test Suite (`extras/test/`)
-* **Invocazione Core:** `bash4llm --test [suite]` oppure `bash4llm --run-all-tests`
-* **Sandbox:** Esecuzione completamente isolata in `.test_tmp/` (permessi `0700`, no `/tmp`).
-* **Piramide di Verifica a 6 Livelli:**
-  1. `sanity.sh`: Validazione dipendenze host, bootstrap CLI e linter statico configurazione.
-  2. `compatibility.sh`: Validazione exit code canonici (`10`-`17`), formati output e flag CLI.
-  3. `regression.sh`: Flussi End-to-End, elaborazione file `-f`, template e lifecycle thread.
-  4. `hardening.sh`: Invarianti di sicurezza `[INV-1]`-`[INV-5]`, assenza di secret in `argv`, audit `eval` e rate limiting.
-  5. `concurrency.sh`: Sincronizzazione parallela multiprocesso, contesa lockfile e scritture atomiche NDJSON.
-  6. `stress.sh`: Staging ad alto volume Base64 e saturazione storico rotativo.
-* **SCINTILLA Core T3 Test Suite (`scintilla-t3.sh`)**: Modulo di test dedicato alla verifica delle implementazioni di refactoring (`--validate-sml`, `--sanitize`, `--json-diagnostics`).
+  * **Attivazione:** Sourcing diretto (`source extras/docs/bash4llm-completion.sh`) oppure sourcing del Core (`. ./bash4llm`), che carica lo script solo dopo copia di staging in `BASH4LLM_TMPDIR` e verifica obbligatoria Ed25519 + SHA-256.
+  * **Caratteristiche:** Autocompletamento contestuale nativo per Bash 4.0+ per le 70 opzioni/alias CLI del Core (`post-C3`), modelli locali per provider attivo e codici di errore diagnostici.
+* **Guide e Manuali:**
+  * `help.txt` (`./bash4llm -h` / `--help`)
+  * `manual-en.txt` (`./bash4llm --man`) e `manual-it.txt` (`./bash4llm --man-it`) — verificati via Ed25519 + SHA-256 su staging copy prima della paginazione (`less` con `LESSSECURE=1` in `_run_clean_env` su TTY, fallback a `cat`; `rc=15` se file assente, nessun fallback tra lingue)
+  * `core-notes.sh` (consultato in sola lettura tramite AWK Zero-Eval da `--check-config` ed `--explain-error`)
 
 ---
 
 ## Gestione dell'Integrità Crittografica del Manifest
 
-L'integrità dei moduli è garantita dal manifest `manifest.sha256` e dalla relativa firma Ed25519 (`manifest.sha256.sig`). Per registrare modifiche locali o nuovi moduli:
+Nel Core `v2.9.0.0` (`post-C3`), l'integrità di `extras/` richiede obbligatoriamente **entrambi** i controlli: il manifest `manifest.sha256` (*closed allowlist*) e la firma Ed25519 valida (`manifest.sha256.sig` verificata con `official-ed25519.pub`). L'assenza della firma causa rifiuto *fail-closed* (`rc=17`) sia con `--install-extras` sia a runtime.
 
 ```bash
-# 1. Rigenerazione checksum manifest senza firma (aggiornamento locale)
-./extras/security/generate-manifest.sh --no-sign-if-missing-key
-
-# 2. Generazione di una nuova coppia di chiavi Ed25519 e firma completa
+# 1. Generazione di una nuova coppia di chiavi Ed25519 e firma completa (richiesto per uso con Core post-C3)
 ./extras/security/generate-manifest.sh --generate-key
 
-# 3. Firma con chiave privata Ed25519 esistente
+# 2. Firma con chiave privata Ed25519 esistente
 ./extras/security/generate-manifest.sh --key /percorso/alla/chiave-privata.pem
+
+# 3. Solo rigenerazione locale dei checksum (NON installabile né caricabile dal Core senza successiva firma .sig)
+./extras/security/generate-manifest.sh --no-sign-if-missing-key
 ```
+
+> **Avvertenza:** Per aggiungere provider personalizzati non firmati senza rigenerare e rifirmare il manifest ufficiale, collocarli in `bash4llm.d/local-extras/providers/<nome>.sh` e invocarli con `--provider local:<nome>`.
 
 ---
 
@@ -195,13 +178,13 @@ L'integrità dei moduli è garantita dal manifest `manifest.sha256` e dalla rela
 <a id="english-section"></a>
 ### 🇬🇧 English Section
 
-The `extras/` directory hosts the modular, optional extension ecosystem for **Bash4LLM⁺**. The architecture follows a strict segregation model: the Core `./bash4llm` executable remains a trusted, minimal, and zero-dependency component (standard POSIX/Bash 4.0+), while the *extras* introduce targeted, opt-in enhancements (*soft dependencies* such as OpenSSL or Python 3.10+).
+The `extras/` directory hosts the modular, optional extension ecosystem for **Bash4LLM⁺** (`v2.9.0.0`, `vendor` trust domain). The architecture follows a strict segregation model: the Core `./bash4llm` executable relies strictly on standard system tools (Bash 4.0+, `printf`, `stat`/`gnustat`/`gstat`, and 30 POSIX/core utilities including `jq`, `curl`, `awk`, `sed`), while the *extras* introduce targeted, opt-in enhancements (*soft dependencies* such as OpenSSL >= 1.1.1/3+ with `-rawin`/PBKDF2 or Python >= 3.10). User-managed unsigned modules belong in the separate `bash4llm.d/local-extras/` domain (`--provider local:<name>`).
 
 All components residing in `extras/` strictly adhere to four primary architectural invariants:
 1. **Zero-Eval**: Zero usage of dynamic `eval` commands on inputs, payload construction, or generated outputs.
-2. **Isolated Workspace**: Absolute avoidance of the shared system `/tmp` directory. All temporary files reside in `RUN_TMPDIR` under restrictive `0700` permissions (`umask 077`).
-3. **Principle of Least Privilege**: File permissions are strictly enforced to `0600` and directories to `0700`. Executable bits (`0700`) are strictly restricted to the 4 authorized entrypoint categories: `chat/tui-repl.sh`, `gui-py/gui-py.sh`, `security/output-sanitizer.sh`, and `test/*.sh`.
-4. **Manifest-Authorized Security Model**: No module or test is implicitly executed from disk; every component must be registered in the cryptographic SHA-256 manifest (`extras/manifest.sha256`). Any hash mismatch triggers a fail-closed exit with code `17` (`BASH4LLM_ERR_SEC`).
+2. **Isolated Workspace**: Absolute avoidance of the shared system `/tmp` directory. All temporary files reside under `BASH4LLM_TMPDIR` / `RUN_TMPDIR` with restrictive `0700` permissions (`umask 077`).
+3. **Principle of Least Privilege**: Upon `--install-extras`, directories are strictly set to `0700` and regular files to `0600`. Executable bits (`0700`) are strictly restricted to the authorized runtime entrypoints (`chat/tui-repl.sh`, `gui-py/gui-py.sh`, `security/output-sanitizer.sh`), plus `test/*.sh` scripts when present for the upcoming Test Suite v2.
+4. **Manifest-Authorized Security Model (Ed25519 + SHA-256)**: No `vendor` module is implicitly executed from disk; every resource must pass `validate_path_security` (`nlink == 1`, no symlinks, UID ownership, non-group/world-writable), be listed in `extras/manifest.sha256` (enforced as a closed allowlist by `--install-extras`), and pass mandatory **Ed25519** signature verification (`manifest.sha256.sig` + `official-ed25519.pub`) via isolated staging copy. Any missing/invalid signature, hash mismatch, or path violation triggers a fail-closed exit with code `17` (`BASH4LLM_ERR_SEC`).
 
 ---
 
@@ -215,8 +198,7 @@ extras/
 ├── hooks/         # Semantic safety gates and post-execution hooks (SML Gate)
 ├── providers/     # Modular drivers for OpenAI-compatible LLM providers
 ├── security/      # Encrypted OpenSSL Key Vault, ANSI sanitizer, and manifest generator
-├── session/       # Advanced Session Engine (Segmented NDJSON, rotation, caching)
-└── test/          # Master Test Suite framework (6 verification levels + SCINTILLA T3)
+└── session/       # Advanced Session Engine (Segmented NDJSON, rotation, caching)
 ```
 
 ---
@@ -226,23 +208,23 @@ extras/
 ### 1. User Interfaces (`chat/` & `gui-py/`)
 * **Interactive TUI REPL (`extras/chat/tui-repl.sh`)**
   * **Core Invocation:** `bash4llm --chat` or `bash4llm --tui`
-  * **Features:** Full-screen interactive Terminal User Interface written 100% in native Bash (zero external binary dependencies beyond POSIX standards). Features multilingual support via `.properties` files (`en`, `it`, `es`, `fr`, `de`), multi-line input handling, slash commands (`/`), and dynamic model/temperature switching.
+  * **Features:** Full-screen interactive Terminal User Interface written natively in Bash 4.0+ (zero additional dependencies beyond the Core requirements). Features multilingual support via `.properties` files (`en`, `it`, `es`, `fr`, `de`), multi-line input handling, slash commands (`/`), and dynamic provider/model/temperature switching.
 * **WebApp GUI Bridge (`extras/gui-py/`)**
   * **Core Invocation:** `bash4llm --gui` or `bash4llm --webapp`
-  * **Features:** Asynchronous Python 3.10+ local server (FastAPI + Uvicorn) delivering a responsive zero-framework HTML5/CSS/JS WebApp. Features Server-Sent Events (SSE) streaming, Origin/CSRF header validation, single-instance process lock, and secure subprocess IPC pipe communication.
+  * **Requirements:** Python >= 3.10 with `fastapi`, `uvicorn`, `pydantic`, and `python-multipart` installed manually by the user (**Zero-Automatisms** policy: no automatic `pip` installation; use an isolated virtualenv such as `~/.venv` on Termux and PEP 668 distributions).
+  * **Features:** Asynchronous local server (FastAPI + Uvicorn) delivering a responsive zero-framework HTML5/CSS/JS SPA (zero `innerHTML` in `app.js`). Features SSE streaming, strict CSP (`default-src 'none'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, Host/Origin/`Sec-Fetch-Site`/CSRF validation, single-instance lock, `/api/vault/unlock` rate limiting, confined uploads in `gui_uploads/` (`10 MiB` cap, UTF-8/C0/C1/Bidi validation, `O_EXCL|O_NOFOLLOW`), CLI option-injection blocking, `B4LV2` IPC via the Ed25519-verified Core (NUL-delimited `stdin` secrets), and automatic idle shutdown after **30 minutes (1800 s)**.
 
 ### 2. Extended Providers (`extras/providers/`)
-* **Core Invocation:** `bash4llm --provider <name>` (e.g., `--provider gemini`)
-* **Supported Modules:** `gemini.sh` (Google Gemini), `mistral.sh` (Mistral AI), `huggingface.sh` (Hugging Face Inference Endpoints).
-* **Provider Contract:** Each module extends the OpenAI-compatible backend by implementing isolated `buildpayload_<provider>` and `call_api_<provider>` primitives. Modules load inside a clean subshell with TOCTOU mitigation, environment snapshot/restore guards, and interface integrity audits.
+* **Core Invocation:** `bash4llm --provider [vendor:|local:]<name>` (e.g., `--provider gemini` or `--provider vendor:openrouter`; `--provider=` is not supported).
+* **Supported Modules:** `gemini.sh` (Google Gemini), `huggingface.sh` (Hugging Face Inference Endpoints), `mistral.sh` (Mistral AI), `openrouter.sh` (OpenRouter).
+* **Provider Contract:** Each module implements isolated `buildpayload_<provider>` and `call_api_<provider>` primitives (API contract v1, `BASH4LLM_SUPPORTED_PROVIDER_API=1`) and may leverage the 11 shared `P-NEUTRAL` Core helpers (`_b4l_provider_*`) and per-provider URL config (`config/provider-url.<prov>`). Modules load via staging copy in `BASH4LLM_TMPDIR`, `verify_module_integrity` (Ed25519 + SHA-256 for `vendor`, `validate_path_security` for `local`), clean subshell import with `_strip_secret_vars`, environment snapshot/restore guards, and `comm`-based function whitelist filtering.
 
 ### 3. Security, Encryption & Sanitization (`extras/security/`)
 * **OpenSSL Key Vault Helper (`openssl-helper.sh`)**
   * **Core Invocation:** `bash4llm --vault`
-  * **Features:** Local symmetric API key credential vault utilizing AES-256-CBC and PBKDF2 (100,000 iterations). Implements **Vault Key** wrapping: the Master Password encrypts `keys.enc`, while the system automatically generates an offline 32-character hexadecimal **Recovery Key** (`keys.rec`). Eliminates secret leakage in system process tables (`ps aux` / `argv`) by passing credentials strictly through ephemeral environment variables and unlinked file descriptors.
+  * **Features:** Local cryptographic API key vault using **`B4LV2` Encrypt-then-MAC**: master and recovery key wrapping in `keys.enc` / `keys.rec` (`pbkdf2-sha512`, `220000` iterations) and encrypted payload storage in `keys.dat` with separate encryption/MAC key derivation (RFC 2104 HMAC-SHA256) and constant-time MAC verification prior to decryption (`enc -d`). Passes secrets via `-pass fd:3` (zero `env:` or `argv` exposure), fails closed (`rc=17`) if PBKDF2 is unavailable, and uses zero weak PRNG fallbacks.
 * **Output Sanitizer Engine (`output-sanitizer.sh`)**
-  * **Core Invocation:** `bash4llm --sanitize` (or with `--strict-output`)
-  * **Features:** Zero-Eval stream filter built on `awk`/`tr` to strip malicious ANSI escape codes and unprintable C0 control characters. Strict mode automatically escapes shell metacharacters (`\`, `$`, `` ` ``, `!`) for downstream pipeline safety.
+  * **Core Invocation vs Opt-In:** Core `bash4llm --sanitize` runs the Core's built-in stateful `_sanitize_ecma48_utf8` filter (ECMA-48, C0/C1, Bidi, RFC 3629 UTF-8) in both streaming and sync modes (`--strict-output` is not supported by Core). `extras/security/output-sanitizer.sh` (`chmod 700`) remains available separately as an opt-in Zero-Eval post-filter built on `awk`/`tr`.
 
 ### 4. Advanced Session Engine (`extras/session/`)
 * **Activation:** Loaded automatically when `BASH4LLM_SESSION_ENGINE=on` (default).
@@ -254,40 +236,33 @@ extras/
 
 ### 5. Semantic Safety Hooks (`extras/hooks/`)
 * **SML Safety Gate (`sml-gate.sh`)**
-  * **Core Invocation:** `bash4llm -t sml --validate-sml`
-  * **Features:** Isolated post-execution hook (T2 Boundary Integration Hook) that operates in a sandboxed subshell. Formally validates that the LLM output conforms to the *Structured Metadata Layout* (SML v2.0) standard: it removes external Markdown fences via AWK, rigorously checks the presence of all 5 mandatory headers (`SML_VERSION: 2.0`, `LISTEN_SUMMARY:`, `CONVERSATION_OUTCOME:`, `PROPOSED_TRANSITION:`, `EVIDENCE_TYPE:`), and validates the allowed enum values for the epistemic category (`FACTUAL`, `ANALYTICAL`, `PROCEDURAL`, `CONVERSATIONAL`, `SYNTHETIC`). If successful, it emits the Base64-transformed payload (`TRANSFORMED_PAYLOAD`); in case of a syntactic error or incomplete schema, the pipeline blocks execution in *fail-closed* mode (exit code 13 `SYNTAX_VAL`).
+  * **Core Invocation:** `BASH4LLM_HOOK_MODULE=sml-gate bash4llm --template sml.txt "<prompt>"` *(explicit opt-in hook activation; for Core's built-in SML v2.0 syntax check without external hooks, use `--validate-sml`; `-t` is not a valid Core flag)*
+  * **Features:** Isolated post-execution hook verified via Ed25519 + SHA-256 (`verify_module_integrity`) and invoked through `execute_isolated_hook` in a subshell with `_strip_secret_vars` and a Zero-Eval whitelist parser. Formally validates LLM output against the *Structured Metadata Layout* (SML v2.0) standard, stripping outer Markdown fences via AWK and verifying the mandatory headers (`SML_VERSION: 2.0`, `LISTEN_SUMMARY:`, `CONVERSATION_OUTCOME:`, `PROPOSED_TRANSITION:`, `EVIDENCE_TYPE:`) and epistemic category values; on success it emits RFC 4648 Base64 `TRANSFORMED_PAYLOAD`, while schema or syntax errors block execution fail-closed (exit code `13` / `SYNTAX_VAL`).
 
 ### 6. Autocompletion & Documentation (`extras/docs/`)
 * **Native Shell Completion (`bash4llm-completion.sh`)**
-  * **Activation:** Direct source (`source extras/docs/bash4llm-completion.sh`) or core sourcing (`. ./bash4llm`).
-  * **Features:** Full contextual autocompletion for Bash 4.0+ covering CLI options, cached local provider models, and diagnostic error codes.
-* **Technical Manuals:** Includes design notes `core-notes.sh` and offline user guides (`manual-en.txt`, `manual-it.txt`, `help.txt`).
-
-### 7. Master Test Suite (`extras/test/`)
-* **Core Invocation:** `bash4llm --test [suite]` or `bash4llm --run-all-tests`
-* **Sandbox:** Executes strictly within `.test_tmp/` (`0700` permissions, no `/tmp` usage).
-* **6-Level Verification Pyramid:**
-  1. `sanity.sh`: Host dependency checks, Core bootstrapping, and configuration linter.
-  2. `compatibility.sh`: Public compatibility contract, canonical exit codes (`10`-`17`), and output formats.
-  3. `regression.sh`: End-to-End execution flows, `-f` input handling, prompt templates, and thread lifecycles.
-  4. `hardening.sh`: Security invariants `[INV-1]`–`[INV-5]`, process list secret leakage, `eval` audits, and rate limiting.
-  5. `concurrency.sh`: Multi-process parallel synchronization, lockfile contention, and atomic NDJSON stream integrity.
-  6. `stress.sh`: High-volume Base64 staging and history rotation boundaries.
-* **SCINTILLA Core T3 Test Suite (`scintilla-t3.sh`)**: Dedicated T3 verification module testing refactored safety flags (`--validate-sml`, `--sanitize`, `--json-diagnostics`).
+  * **Activation:** Direct source (`source extras/docs/bash4llm-completion.sh`) or core sourcing (`. ./bash4llm`), which stages the script into `BASH4LLM_TMPDIR` and verifies its Ed25519 signature and SHA-256 digest before sourcing.
+  * **Features:** Contextual autocompletion for Bash 4.0+ covering the 70 Core CLI options/aliases (`post-C3`), cached local provider models, and diagnostic error codes.
+* **Technical Manuals:**
+  * `help.txt` (`./bash4llm -h` / `--help`)
+  * `manual-en.txt` (`./bash4llm --man`) and `manual-it.txt` (`./bash4llm --man-it`) — verified via Ed25519 + SHA-256 on a staging copy before display (`less` with `LESSSECURE=1` inside `_run_clean_env` on TTY, fallback to `cat`; explicit `rc=15` if missing, no cross-language fallback)
+  * `core-notes.sh` (parsed read-only via Zero-Eval AWK by `--check-config` and `--explain-error`)
 
 ---
 
 ## Supply Chain Security & Manifest Integrity
 
-Extras module integrity is verified against `manifest.sha256` and authenticated with the Ed25519 signature `manifest.sha256.sig`. To update checksums after adding or modifying local modules:
+In Core `v2.9.0.0` (`post-C3`), `extras/` integrity enforces **both** `manifest.sha256` (closed allowlist) and a valid Ed25519 signature (`manifest.sha256.sig` verified against `official-ed25519.pub`). Missing or invalid signatures fail closed (`rc=17`) both during `--install-extras` and at runtime.
 
 ```bash
-# 1. Update SHA-256 manifest without signature (local development mode)
-./extras/security/generate-manifest.sh --no-sign-if-missing-key
-
-# 2. Generate a new Ed25519 key pair and sign the manifest
+# 1. Generate a new Ed25519 key pair and sign the manifest (required for Core post-C3)
 ./extras/security/generate-manifest.sh --generate-key
 
-# 3. Sign manifest with an existing Ed25519 private key
+# 2. Sign manifest with an existing Ed25519 private key
 ./extras/security/generate-manifest.sh --key /path/to/private-key.pem
+
+# 3. Regenerate checksums locally without signing (NOT installable or loadable by Core until signed)
+./extras/security/generate-manifest.sh --no-sign-if-missing-key
 ```
+
+> **Note:** Unsigned user-created providers do not belong in signed `extras/`; place them in `bash4llm.d/local-extras/providers/<name>.sh` and invoke them with `--provider local:<name>`.
