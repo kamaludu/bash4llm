@@ -4,6 +4,7 @@ on:
   push:
     branches: [ main ]
     paths:
+      - 'bash4llm'
       - 'bin/bash4llm'
       - 'extras/**'
       - '!extras/manifest.sha256'
@@ -12,6 +13,7 @@ on:
   pull_request:
     branches: [ main ]
     paths:
+      - 'bash4llm'
       - 'bin/bash4llm'
       - 'extras/**'
       - '.github/workflows/extras-integrity-manifest.yml'
@@ -37,19 +39,13 @@ jobs:
           chmod +x extras/security/generate-manifest.sh
           
           if [ -n "${ED25519_PRIVATE_KEY:-}" ]; then
-            echo "🔑 Private key secret detected. Running diagnostic checks..."
-            printf '%s\n' "$ED25519_PRIVATE_KEY" | tr -d '\r' > /tmp/ci-private-key.pem
-            chmod 600 /tmp/ci-private-key.pem
-
-            echo "--- DIAGNOSTIC 1: OpenSSL Private Key Inspection ---"
-            openssl pkey -in /tmp/ci-private-key.pem -text_pub -noout || true
-
-            echo "--- DIAGNOSTIC 2: Direct OpenSSL Signing Test ---"
-            openssl pkeyutl -sign -inkey /tmp/ci-private-key.pem -rawin -in extras/manifest.sha256 -out /tmp/test.sig || true
-
-            echo "--- RUNNING GENERATE MANIFEST ---"
-            ./extras/security/generate-manifest.sh --key /tmp/ci-private-key.pem
-            rm -f /tmp/ci-private-key.pem /tmp/test.sig
+            CI_KEY_DIR="$(mktemp -d "${RUNNER_TEMP:-$PWD}/.b4l-key.XXXXXX")"
+            trap 'rm -rf -- "${CI_KEY_DIR:-}"' EXIT
+            chmod 700 "$CI_KEY_DIR"
+            CI_KEY_FILE="${CI_KEY_DIR}/ed25519.pem"
+            ( umask 077; printf '%s\n' "$ED25519_PRIVATE_KEY" | tr -d '\r' > "$CI_KEY_FILE" )
+            chmod 600 "$CI_KEY_FILE"
+            ./extras/security/generate-manifest.sh --key "$CI_KEY_FILE"
           else
             echo "ℹ️ Private key secret not set. Generating manifest without signature..."
             ./extras/security/generate-manifest.sh --no-sign-if-missing-key
@@ -122,22 +118,24 @@ jobs:
       - name: 5. Functional Installer Sanity Test
         run: |
           set -euo pipefail
-          
           B4L_BIN="./bin/bash4llm"
-
+          [ -f "$B4L_BIN" ] || B4L_BIN="./bash4llm"
           if [ ! -f "$B4L_BIN" ]; then
-            echo "❌ ERROR: Executable file '$B4L_BIN' not found in repository!"
+            echo "❌ ERROR: Executable file 'bash4llm' not found in repository!"
             exit 1
           fi
-
           chmod +x "$B4L_BIN"
 
-          echo "🔍 Testing native extras installer..."
-          INSTALL_LOG=$("$B4L_BIN" --install-extras ./extras 2>&1)
-          echo "$INSTALL_LOG"
+          CI_WORK="$(mktemp -d "${RUNNER_TEMP:-$PWD}/.b4l-inst.XXXXXX")"
+          trap 'rm -rf -- "${CI_WORK:-}"' EXIT
+          mkdir -p "${CI_WORK}/bash4llm.d"
+          chmod 700 "$CI_WORK" "${CI_WORK}/bash4llm.d"
 
-          if echo "$INSTALL_LOG" | grep -qi "integrity verification warnings"; then
-            echo "❌ ERROR: Extras installer detected integrity verification warnings!"
+          # Core v2.9.0.0 requires a valid Ed25519 signature (fail-closed rc=17 if missing/invalid).
+          if [ ! -s "extras/manifest.sha256.sig" ] || [ ! -s "extras/official-ed25519.pub" ]; then
+            echo "FAIL/BLOCKED: extras/manifest.sha256.sig o official-ed25519.pub assenti (Core fail-closed rc=17)."
             exit 1
           fi
-          echo "✅ Installer sanity test passed!"
+
+          BASH4LLM_DIR="${CI_WORK}/bash4llm.d" BASH4LLM_VAULT_ENABLED=0 "$B4L_BIN" --install-extras ./extras
+          echo "✅ Installer sanity test passed (Ed25519 fail-closed verified)!"
