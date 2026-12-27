@@ -18,11 +18,6 @@ jobs:
   smoke:
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     runs-on: ubuntu-latest
-    env:
-      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-      HOME: /home/runner
-      BASH4LLM_DIR: ${{ github.workspace }}/bin/bash4llm.d
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -33,93 +28,26 @@ jobs:
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
           sudo apt-get -yq update
-          sudo apt-get -yq install --no-install-recommends bash curl jq python3
+          sudo apt-get -yq install --no-install-recommends bash coreutils findutils gawk sed grep curl jq util-linux
 
-      - name: Ensure GROQ_API_KEY is present
+      - name: Make bash4llm and test scripts executable
         shell: bash
         run: |
           set -euo pipefail
-          if [ -z "${GROQ_API_KEY:-}" ]; then
-            echo "ERROR: GROQ_API_KEY secret is not set or is empty."
-            exit 2
-          fi
-
-      - name: Prepare whitelist and config directories
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          # Configurazione della cartella dei modelli standard (./bin/bash4llm.d)
-          mkdir -p ./bin/bash4llm.d/models
-
-          # Creazione di entrambe le whitelist (nuova groq.txt e legacy models.txt)
-          # Questo assicura che entrambi i flussi di risoluzione dei modelli funzionino correttamente.
-          echo "llama-3.3-70b-versatile" > ./bin/bash4llm.d/models/groq.txt
-          echo "llama-3.3-70b-versatile" > ./bin/bash4llm.d/models/models.txt
-          chmod 600 ./bin/bash4llm.d/models/groq.txt ./bin/bash4llm.d/models/models.txt || true
-
-          # Configurazione minima richiesta per evitare warning o controlli di sicurezza
-          mkdir -p ./bin/bash4llm.d/config
-          touch ./bin/bash4llm.d/config/config
-          chmod 600 ./bin/bash4llm.d/config/config || true
-
-      - name: Make bash4llm executable
-        shell: bash
-        run: |
-          set -euo pipefail
-          chmod +x bin/bash4llm || true
-
-      - name: Persist runner temp as TMPDIR
-        shell: bash
-        run: |
-          set -euo pipefail
-          TMPDIR="${RUNNER_TEMP:-/tmp}"
-          mkdir -p "$TMPDIR"
-          chmod 700 "$TMPDIR"
-          echo "TMPDIR=$TMPDIR" >> "$GITHUB_ENV"
-
-      - name: Create test JSON
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p tests
-          jq -n \
-            --arg model "llama-3.3-70b-versatile" \
-            --arg content "Test automatico: rispondi con una frase breve." \
-            '{model:$model,stream:false,temperature:0.0,max_tokens:16,messages:[{role:"user",content:$content}]}' \
-            > tests/good.json
-          chmod 600 tests/good.json || true
-
-      - name: Run smoke test
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          if [ -x "./bin/bash4llm" ]; then
-            GROQ_BIN="./bin/bash4llm"
+          if [ -f "bin/bash4llm" ]; then
+            chmod +x bin/bash4llm
+          elif [ -f "bash4llm" ]; then
+            chmod +x bash4llm
           else
-            echo "FAIL: bash4llm non trovato"
+            echo "FAIL: bash4llm non trovato in bin/bash4llm o ./bash4llm"
             exit 2
           fi
+          chmod +x tests/smoke.sh tests/regression_tests.sh
 
-          export HOME="/home/runner"
-          export TMPDIR="${TMPDIR:-${RUNNER_TEMP:-/tmp}}"
-          export TMP="$TMPDIR"
-          export TEMP="$TMPDIR"
+      - name: Run offline smoke test
+        shell: bash
+        run: ./tests/smoke.sh
 
-          OUTFILE="$(mktemp)"
-          set +e
-          "$GROQ_BIN" --dry-run tests/good.json >"$OUTFILE" 2>&1
-          RC=$?
-          set -e
-
-          echo "Exit code: $RC"
-          echo "Output:"
-          sed -n '1,200p' "$OUTFILE"
-
-          if [ $RC -ne 0 ]; then
-            echo "FAIL: dry-run exit $RC"
-            exit 1
-          fi
-
-          echo "OK: --dry-run completato con exit code 0"
+      - name: Run offline regression suite
+        shell: bash
+        run: ./tests/regression_tests.sh
