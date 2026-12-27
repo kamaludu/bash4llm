@@ -3,9 +3,31 @@
 # Changelog
 
 ## [Unreleased]
- * Optimization of `llms.txt` index file for LLM crawlers and RAG ingestion systems.
- * Additional documentation alignment for Timeless Specifications.
- * Optional enhancements for extras and test suites.
+ * Test Suite v2 integration (upcoming).
+
+## [2.9.0] – 2026‑12‑20 - RELEASE NOTES
+### Added
+ * **Documentazione Offline Verificata Ed25519 (`--man`, `--man-it`)**: Aggiunte le opzioni CLI per consultare i manuali utente (`extras/docs/manual-en.txt` e `extras/docs/manual-it.txt`), verificati tramite copia di staging, firma Ed25519 e SHA-256 (`_display_manual_cli`), con paginazione sicura (`less` con `LESSSECURE=1` in `_run_clean_env` su TTY o fallback a `cat`, fallimento esplicito `rc=15` se assente).
+ * **Architettura WebApp GUI (`extras/gui-py/`)**: Nuova interfaccia grafica locale per browser (`--gui`, `--webapp`) in Python >= 3.10 (FastAPI + Uvicorn) e frontend HTML5/CSS/Vanilla JS (zero CDN, zero `innerHTML`). Implementa streaming SSE, CSP restrittiva (`default-src 'none'`), `nosniff`, `DENY`, `no-referrer`, `Cache-Control: no-store`, validazione Host/Origin/`Sec-Fetch-Site`/CSRF, upload confinati in `gui_uploads/` (cap 10 MiB, validazione UTF-8/C0/C1/Bidi, `O_EXCL|O_NOFOLLOW`), protezione option-injection CLI, IPC `B4LV2` verso il Core verificato Ed25519 e arresto automatico per inattività dopo 30 minuti (1800 s).
+ * **Nuovo Provider OpenRouter (`openrouter.sh`)**: Aggiunto modulo provider vendor per OpenRouter (`--provider openrouter` / `--provider vendor:openrouter`) con supporto a chat sync e streaming SSE.
+ * **11 Helper Condivisi Core `P-NEUTRAL`**: Esportazione e blocco `readonly -f` degli helper `_b4l_provider_*` per standardizzare costruzione payload OpenAI, raccolta messaggi multi-sorgente con `jq --rawfile`, chiamate sync/streaming, fetch catalogo, salvataggio modelli sotto `MODELS_LOCK`, validazione chiavi e auto-selezione modello.
+ * **File URL Dedicati per Provider (`config/provider-url.<prov>`)**: Persistenza atomica dell'URL endpoint specifico per ciascun provider, validato tramite `_validate_provider_url` (HTTPS obbligatorio; HTTP consentito solo su loopback con `BASH4LLM_ALLOW_INSECURE_LOOPBACK=1`).
+ * **Nuova Modalità Streaming Mode B con Validazione Bounded**: Aggiunto buffer contingentato (10 MiB) per streaming SSE con validazione sintattica/semantica (`--validate-sml` e `--validate-regex`), controllato da `head`/`ghead -c` (Mode A raw tee limitato a 20 MiB).
+### Changed
+ * **Evoluzione Vault a `B4LV2` Encrypt-then-MAC**: Riprogettato il Key Vault OpenSSL (`extras/security/openssl-helper.sh`) con cifratura simmetrica AES-256-CBC e KDF `pbkdf2-sha512` a 220.000 iterazioni per `keys.enc` e `keys.rec`, archivio `keys.dat` protetto da chiavi separate derivate via RFC 2104 HMAC-SHA256 e verifica MAC a lunghezza costante prima di decifrare (`enc -d`). Passphrase passata via `-pass fd:3` (zero `env:`/`argv`), arresto fail-closed (`rc=17`) in assenza di PBKDF2 e rimozione di qualsiasi fallback PRNG debole.
+ * **Zero-Eval Integrale nel Core (`_restore_trap_no_eval`)**: Rimosso anche l'ultimo costrutto `eval` residuo per il ripristino delle trap dei segnali, rendendo il Core 100% Zero-Eval.
+ * **Firma Ed25519 Obbligatoria per Moduli Vendor**: Rimossa la variabile opzionale `BASH4LLM_REQUIRE_MANIFEST_SIG`; la presenza e validità della firma Ed25519 (`manifest.sha256.sig` con `official-ed25519.pub`) e il controllo SHA-256 con closed allowlist sono ora sempre vincolanti e fail-closed (`rc=17`) sia per `--install-extras` che per il caricamento a runtime.
+ * **Hardening Filesystem (`validate_path_security`)**: Aggiunto controllo obbligatorio `nlink == 1` su file regolari (rifiuto di hardlink per prevenire evasioni anti-tamper), divieto di directory gestite su filesystem WSL 2 Tier-2 (`drvfs`/`9p`/`virtiofs`, consentito solo Tier-1 `ext4`/`tmpfs`), rifiuto percorsi UNC `//` su Cygwin e non onoranza di `BASH4LLM_IGNORE_SEC_CHECKS`.
+ * **Rimozione Fallback Deboli su Thread Anonymization**: Rimosso il fallback legacy MD5 in `anonymize_thread_id`: la conversione dei thread ID avviene esclusivamente tramite SHA-256, con previa validazione sintattica dell'identificativo (`thread_validate_id`).
+ * **Rimozione Flag di Test Legacy (`--run-all-test`/`--run-all-tests`)**: Eliminati i vecchi flag CLI in favore del solo `--test` riservato all'orchestratore verificato della futura Test Suite v2 (cartella `extras/test/` esclusa dal bundle distribuito).
+ * **Estensione Guardie Read-Only (`_lock_security_guards`)**: Esteso `readonly -f` a 54 funzioni critiche e bloccate le variabili `BASH4LLM_STAT_BIN`, `BASH4LLM_STAT_DIALECT` e `BASH4LLM_HEAD_C_BIN`.
+ * **Sanificazione Ambiente e Rimozione Token all'Avvio**: `BASH4LLM_AUTH_TOKEN` viene eliminata con `unset` all'avvio del Core e non consente più il bypass del rate limiter locale.
+ * **Allineamento Complessivo Opzioni CLI**: Riorganizzato il parser CLI su 70 opzioni/alias base e 3 forme `=val` (`--print-model-file=<p>`, `--install-extras=<dir>`, `--install-extra=<dir>`).
+### Fixed
+ * Risolta la vulnerabilità di esposizione delle credenziali in `_exec_curl_secure`: eliminato il passaggio su `/dev/fd/3` in favore di file temporaneo privato `0600` (`-H @"$hdr_file"`) gestito e rimosso immediatamente all'interno di `_run_clean_env` (che chiude FD 3 e 8).
+ * Risolto il rischio di injection da argomenti posizionali: il Core non interpreta mai argomenti CLI posizionali come percorsi di file (obbligatorio l'uso di `-f`).
+ * Risolto il rischio di bypass delle trap in `lock_exec` e `read_secure_input` tramite ripristino sicuro no-eval delle trap genitrici.
+ * Risolti i deadlock e memory leak nelle sessioni lunghe del session engine tramite deduplicazione crittografica e rotazione segmenti NDJSON.
 
 ## [2.8.5] – 2026‑08‑07 - RELEASE NOTES
 ### Added
