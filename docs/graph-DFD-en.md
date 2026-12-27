@@ -4,7 +4,7 @@
 - **License:** `GPL-3.0-or-later` — Copyright (C) 2026 Cristian Evangelisti
 - **Document updated:** `2026-12-27`
 - **Languages:** [🇮🇹 Italiano](graph-DFD.md) · 🇬🇧 English
-- **Related documents:** [bash4llm-arch-spec-en.md](bash4llm-arch-spec-en.md) (architecture, markers, and contracts) · [COMPATIBILITY.md](COMPATIBILITY.md) (OS compatibility, packages, platform verification)
+- **Related documents:** [bash4llm-arch-spec-en.md](bash4llm-arch-spec-en.md) (architecture, markers, and contracts) · [COMPATIBILITY.md](../COMPATIBILITY.md) (OS compatibility, packages, platform verification)
 - **Scope:** this document models exclusively the actual data flows of the **`bash4llm` Core `v2.9.0.0`**. Modules in `extras/` and `local-extras/` are represented at the external boundary `E5`; their internal details remain out of scope (`[NOT_VERIFIABLE]`).
 
 ### Epistemic Legend and Data Classification
