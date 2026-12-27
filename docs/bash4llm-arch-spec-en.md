@@ -7,8 +7,8 @@
 - **Component:** Core `bash4llm` (`SCRIPT_NAME="bash4llm"`, `SCRIPT_VERSION="2.9.0.0"`, `SCRIPT_DATE="2026-12-20"`, `BASH4LLM_SUPPORTED_PROVIDER_API=1`)
 - **License:** `GPL-3.0-or-later` — Copyright (C) 2026 Cristian Evangelisti
 - **Document updated:** `2026-12-27`
-- **Languages:** [🇮🇹 Italiano (`bash4llm-arch-spec.md`)](bash4llm-arch-spec.md) · 🇬🇧 English
-- **OS compatibility / packages / multi-platform verification reference:** [COMPATIBILITY.md](COMPATIBILITY.md) *(not duplicated here)*
+- **Languages:** [🇮🇹 Italiano](bash4llm-arch-spec.md) · 🇬🇧 English
+- **OS compatibility / packages / multi-platform verification reference:** [COMPATIBILITY.md](../COMPATIBILITY.md) *(not duplicated here)*
 - **Scope:** this specification describes exclusively the architecture of the **`bash4llm` Core** in its actual `v2.9.0.0` code state and its **interface contracts** toward optional modules under `extras/` and `local-extras/`. The internals of `openssl-helper.sh`, `session-engine.sh`, `tui-repl.sh`, `gui-py/*`, `sml-gate.sh`, `output-sanitizer.sh`, and external providers are out of scope.
 
 ### Technical and Epistemic Qualification Legend
