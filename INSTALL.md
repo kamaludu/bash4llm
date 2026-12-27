@@ -8,6 +8,8 @@ Bash4LLM⁺ (`v2.9.0.0`) è un wrapper in ambiente Bash per l'interfacciamento s
 
 ## 1. Requisiti di Sistema
 
+**Vedi anche [COMPATIBILITY.md](COMPATIBILITY.md)**
+
 ### 1.1 Dipendenze del Core (`./bash4llm`)
 
 All'avvio il Core verifica tramite `type -P` / probe funzionali che siano disponibili:
