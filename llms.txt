@@ -1,14 +1,14 @@
 # Bash4LLM⁺
 
-> POSIX Bash 4.0+ framework for Large Language Model (LLM) inference, SSE streaming, multi-turn persistent thread contexts, OpenSSL AES-256 encrypted credential management, and an optional FastAPI-based local Web interface.
+> Hardened Bash 4.0+ framework for Large Language Model (LLM) inference, SSE streaming, multi-turn persistent thread contexts, OpenSSL B4LV2 Encrypt-then-MAC credential management, native TUI chat, and an optional FastAPI-based local Web interface.
 
-Operating system environment: Linux, macOS (Darwin), FreeBSD/OpenBSD/NetBSD, WSL, Cygwin/MSYS2, and Termux (Android).
+Operating system environment: Linux (Debian/Ubuntu/Fedora), macOS (Homebrew Bash >= 4.0; `/bin/bash 3.2` excluded), FreeBSD >= 14, OpenBSD 7.9/8.0 (amd64), NetBSD >= 10, DragonFly BSD, WSL 2 (managed directories on Tier-1 `ext4`/`tmpfs` only; `drvfs`/`9p`/`virtiofs` rejected), Cygwin (`acl`/`noacl`; UNC `//` rejected), and Termux (Android `aarch64` / Bash 5.3.20 / `lockdir` empirically verified; other target platforms currently `[UNKNOWN]`). Explicitly excluded: Bash < 4.0, non-Bash shells, MSYS2/MinGW/Git Bash (`rc=15`).
 
 ## Runtime Environments & Execution Modes
 
-- **Core CLI Engine & TUI REPL:** Operates strictly on POSIX Bash 4.0+, `coreutils`, `findutils`, `util-linux`, `awk`, `sed`, `grep`, `curl`, and `jq`. Zero external language runtime dependencies (no Python, Node.js, or container engines required for core operation).
-- **Cryptographic Security Extension:** Optional AES-256-CBC PBKDF2 vault managed via `openssl` (100,000 iterations).
-- **Web Interface Adapter (Optional):** Requires Python >= 3.10 with `fastapi`, `uvicorn`, and `pydantic`. Operates exclusively on loopback (`127.0.0.1`), enforcing single-instance advisory locking and Double-Submit CSRF tokens.
+- **Core CLI Engine & TUI REPL:** Operates strictly on Bash >= 4.0, builtin `printf`, unified `stat` (`gnustat`/`gstat` with `nlink %h/%l`), 30 base `PATH` executables (`bash`, `jq >= 1.6` with `--rawfile` [`>= 1.8.2` recommended], `curl`, `mktemp`, `base64`, `find`, `awk`, `sed -E`, `grep`, `tr`, `sort`, `head`, `wc`, `tee`, `date`, `mv`, `chmod`, `cp`, `rm`, `cat`, `basename`, `dirname`, `id`, `mkdir`, `touch`, `sleep`, `uname`, `cut`, `tail`, `fold -w 64`), and on-demand utilities (`head`/`ghead -c` for Mode B streaming, `stty`, `comm`, `readlink`, `sha256sum`/`openssl`/`shasum`, `ssh-keygen`, `flock` vs atomic `mkdir .lockdir`). Zero external language runtime dependencies for CLI and TUI (no Python, Node.js, or container engines required).
+- **Cryptographic Security Extension (`B4LV2`):** Local symmetric credential vault managed via `openssl` in Encrypt-then-MAC format: `pbkdf2-sha512` (220,000 iterations) for `keys.enc`/`keys.rec`, RFC 2104 HMAC-SHA256 for `keys.dat`, `-pass fd:3` (zero `argv`/`env:` exposure), and fail-closed exit (`rc=17`) if PBKDF2 is missing.
+- **Web Interface Adapter (Optional):** Requires Python >= 3.10 with `fastapi`, `uvicorn`, `pydantic`, and `python-multipart` installed in an isolated virtualenv (`Zero-Automatisms` policy). Operates exclusively on loopback (`127.0.0.1`) with strict CSP (`default-src 'none'`), `10 MiB` upload cap in `gui_uploads/`, NUL-delimited `B4LV2` IPC, single-instance advisory locking, Host/Origin/`Sec-Fetch-Site`/CSRF validation, and automatic idle shutdown after 30 minutes (1800 s).
 
 ---
 
@@ -28,8 +28,8 @@ Operating system environment: Linux, macOS (Darwin), FreeBSD/OpenBSD/NetBSD, WSL
 - [Installation Guide (Canonical - EN)](https://raw.githubusercontent.com/kamaludu/bash4llm/main/INSTALL-en.md): Platform-specific setup instructions for Linux, macOS, BSD, and Android Termux.
 - [Installation Guide (Italian Translation)](https://raw.githubusercontent.com/kamaludu/bash4llm/main/INSTALL.md): Installation guide in Italian.
 - [CLI Help Reference](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/docs/help.txt): Command-line flags, options syntax, and exit code definitions.
-- [User Manual (Canonical - EN)](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/docs/manual-en.txt): Comprehensive manual covering configuration, streaming, templates, and batch processing.
-- [User Manual (Italian Translation)](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/docs/manual-it.txt): Comprehensive usage manual in Italian.
+- [User Manual (Canonical - EN)](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/docs/manual-en.txt): Comprehensive manual covering configuration, streaming, templates, and batch processing (accessible via `./bash4llm --man` with Ed25519 integrity verification).
+- [User Manual (Italian Translation)](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/docs/manual-it.txt): Comprehensive usage manual in Italian (accessible via `./bash4llm --man-it` with Ed25519 integrity verification).
 - [Core Technical Notes](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/docs/core-notes.sh): Executable technical documentation script detailing internal helper functions and diagnostic mappings.
 - [Shell Completion Script](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/docs/bash4llm-completion.sh): Context-aware Bash autocompletion script for subcommands, flags, models, and providers.
 
@@ -42,31 +42,32 @@ Operating system environment: Linux, macOS (Darwin), FreeBSD/OpenBSD/NetBSD, WSL
 - [OpenSSL Encrypted Vault Guide](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/security/OPENSSL-HELPER.md): Cryptographic vault architecture (`keys.enc`, `keys.rec`, `keys.dat`), master key wrapping, and RAM session context (`_B4L_RT_CTX`).
 - [OpenSSL Helper Module](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/security/openssl-helper.sh): Cryptographic engine providing non-interactive vault decryption, offline recovery, and TLS diagnostics.
 - [Output Sanitizer Engine](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/security/output-sanitizer.sh): Zero-eval stream sanitizer filtering ANSI escape sequences, non-printable bytes, and shell metacharacters.
-- [Manifest Generator](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/security/generate-manifest.sh): Script generating SHA-256 integrity checksums for all vendor extras modules.
-- [Integrity Manifest (SHA-256)](https://raw.githubusercontent.com/kamaludu/bash4llm/main/manifest.sha256): Cryptographic manifest used by `verify_module_integrity` for fail-closed vendor module verification.
-- [Integrity Signature](https://raw.githubusercontent.com/kamaludu/bash4llm/main/manifest.sha256.sig): Ed25519 cryptographic signature of the manifest file.
-- [Official Public Key](https://raw.githubusercontent.com/kamaludu/bash4llm/main/official-ed25519.pub): Ed25519 public key used for manifest signature verification.
+- [Manifest Generator](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/security/generate-manifest.sh): Maintenance script generating SHA-256 checksums and Ed25519 signatures for vendor extras modules (excluded from deployed runtime extras bundle).
+- [Integrity Manifest (SHA-256)](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/manifest.sha256): Cryptographic manifest used by `verify_module_integrity` and `--install-extras` for closed-allowlist fail-closed verification.
+- [Integrity Signature](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/manifest.sha256.sig): Mandatory Ed25519 cryptographic signature of the manifest file.
+- [Official Public Key](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/official-ed25519.pub): Official Ed25519 public key used for manifest signature verification.
 
 ---
 
 ## Web Interface & GUI Adapter (`extras/gui-py/`)
 
 - [GUI Launcher Wrapper](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/gui-py/gui-py.sh): POSIX entrypoint wrapper verifying Python environment, single-instance lock, and invoking FastAPI adapter.
-- [FastAPI Main Server Adapter](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/gui-py/main.py): REST and SSE server handling session cookies, one-time authentication tokens, and lifespan auto-shutdown.
-- [GUI Configuration Dataclass](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/gui-py/config.py): Path resolution resolving canonical `bash4llm.d` runtime directories.
-- [GUI Data Models](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/gui-py/models.py): Pydantic request schemas and in-memory asynchronous `Job` lifecycle definitions.
-- [GUI Security & Process Isolation](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/gui-py/security.py): Loopback interface validation, runtime temp directory validation, and kernel-level advisory locks.
-- [GUI Async IPC & Subprocess Pipe](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/gui-py/ipc.py): Deadlock-free asynchronous subprocess execution piping stdin, streaming stdout/stderr tokens, and wrapping Vault IPC.
+- [FastAPI Main Server Adapter](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/gui-py/main.py): REST and SSE server handling session cookies, one-time authentication tokens, upload validation (`10 MiB` cap, UTF-8/C0/C1/Bidi), and lifespan auto-shutdown after 30 minutes (1800 s) of inactivity.
+- [GUI Configuration Dataclass](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/gui-py/config.py): Path resolution resolving canonical `bash4llm.d` runtime directories and validating upload isolation in `gui_uploads/`.
+- [GUI Data Models](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/gui-py/models.py): Pydantic request schemas, CLI argument whitelisting (preventing option-injection), and in-memory asynchronous `Job` lifecycle definitions.
+- [GUI Security & Process Isolation](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/gui-py/security.py): Loopback interface validation, strict security headers (CSP `default-src 'none'`, `nosniff`, `DENY`), `Sec-Fetch-Site`/CSRF validation, runtime temp validation, and kernel-level advisory locks.
+- [GUI Async IPC & Subprocess Pipe](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/gui-py/ipc.py): Deadlock-free asynchronous subprocess execution piping stdin, streaming stdout/stderr tokens, and wrapping `B4LV2` Vault IPC via NUL-delimited streams with Ed25519 Core verification.
 - [Web Interface Help Documentation](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/gui-py/static/help.html): Multilingual static in-app documentation (EN, IT, ES, FR, DE).
 
 ---
 
 ## LLM Providers & API Adapters (API Contract v1)
 
-- [Providers Specification](https://raw.githubusercontent.com/kamaludu/bash4llm/main/PROVIDERS.md): API contract, anti-TOCTOU sandbox import, and whitelisted function signatures.
+- [Providers Specification](https://raw.githubusercontent.com/kamaludu/bash4llm/main/PROVIDERS.md): API v1 contract, anti-TOCTOU staging copy import, 11 shared `P-NEUTRAL` helpers (`_b4l_provider_*`), per-provider URL persistence (`config/provider-url.<prov>`), and 8 whitelisted function signatures.
 - [Gemini Provider Module](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/providers/gemini.sh): Adapter for Google Generative Language APIs (`generateContent`, `streamGenerateContent`).
 - [Mistral Provider Module](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/providers/mistral.sh): Adapter for Mistral AI chat completion and streaming endpoints.
 - [Hugging Face Provider Module](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/providers/huggingface.sh): Adapter for Hugging Face Serverless Router (`router.huggingface.co`) and Dedicated Endpoints.
+- [OpenRouter Provider Module](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/providers/openrouter.sh): Adapter for OpenRouter AI chat completion and streaming endpoints.
 - [Hugging Face Module Specification](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/providers/huggingface.md): Documentation covering endpoint mapping syntax in `hf_endpoints` and interactive CLI helpers.
 
 ---
@@ -89,8 +90,8 @@ Operating system environment: Linux, macOS (Darwin), FreeBSD/OpenBSD/NetBSD, WSL
 
 ## QA & Test Suite
 
-- [Test Suite Overview](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/test/README-tests.md): Test harness architecture and execution guide.
-- [Master Test Orchestrator](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/test/run-all-tests.sh): Test runner executing regression, sanity, concurrency, stress, and hardening suites.
+- [Test Suite v2 Entrypoint](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/test/run-all-tests.sh): Reserved entrypoint for the verified automated test suite orchestrator (invoked via `./bash4llm --test`; the legacy test directory `extras/test/` is excluded from the deployed extras bundle pending replacement by Test Suite v2; legacy `--run-all-test` and `--run-all-tests` flags have been removed).
+- [Test Suite Overview (Legacy Reference)](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/test/README-tests.md): Historical reference for the 6-level test harness architecture.
 
 ---
 
