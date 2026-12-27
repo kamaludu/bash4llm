@@ -119,6 +119,8 @@ All markers were verified verbatim in `bash4llm`:
 | | `#--3<---[ SECTION: CORE_PROVIDER_PROMPT_ASSEMBLY ]--->3--` | `--refresh-models`, auto-refresh, `--bootstrap-only`, URL/model resolution, `stdin`/`--json-input` reading, `assemble_content()`, empty-prompt check (`rc=14`). |
 | | `#--4<---[ SECTION: CORE_PROVIDER_PIPELINE_EXEC ]--->4--` | Batch helpers (`_batch_exit_rank`, `_batch_update_max_rc`, `_batch_log_error`), `_save_thread_turn`, Batch / Chat / Stream / Sync branches. |
 
+See also: [graph-DFD-en.md](graph-DFD-en.md) (Data Flow Diagram and Flow Analysis)
+
 ---
 
 ### 3. Isolation Mechanisms and Defensive Barriers
