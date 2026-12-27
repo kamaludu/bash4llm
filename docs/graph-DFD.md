@@ -4,7 +4,7 @@
 - **Licenza:** `GPL-3.0-or-later` — Copyright (C) 2026 Cristian Evangelisti
 - **Aggiornamento documento:** `2026-12-27`
 - **Lingue:** 🇮🇹 Italiano · [🇬🇧 English](graph-DFD-en.md)
-- **Documenti collegati:** [bash4llm-arch-spec.md](bash4llm-arch-spec.md) (architettura, marker e contratti) · [COMPATIBILITY.md](COMPATIBILITY.md) (compatibilità OS, pacchetti, verifica piattaforme)
+- **Documenti collegati:** [bash4llm-arch-spec.md](bash4llm-arch-spec.md) (architettura, marker e contratti) · [COMPATIBILITY.md](../COMPATIBILITY.md) (compatibilità OS, pacchetti, verifica piattaforme)
 - **Perimetro:** il documento modella esclusivamente i flussi di dati effettivi del **Core `bash4llm` `v2.9.0.0`**. I moduli in `extras/` e `local-extras/` sono rappresentati al confine esterno `E5`; i relativi dettagli interni restano fuori perimetro (`[NOT_VERIFIABLE]`).
 
 ### Legenda epistemica e classificazione dei dati
