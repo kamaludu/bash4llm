@@ -8,8 +8,6 @@ Bash4LLM⁺ (`v2.9.0.0`) è un wrapper in ambiente Bash per l'interfacciamento s
 
 ## 1. Requisiti di Sistema
 
-**Vedi anche [COMPATIBILITY.md](COMPATIBILITY.md)**
-
 ### 1.1 Dipendenze del Core (`./bash4llm`)
 
 All'avvio il Core verifica tramite `type -P` / probe funzionali che siano disponibili:
@@ -48,6 +46,9 @@ All'avvio il Core verifica tramite `type -P` / probe funzionali che siano dispon
 - **Testato e verificato:** **Termux (`aarch64` / Bash 5.3.20 / `lockdir`)**.
 - **Target supportati non ancora testati (`[UNKNOWN]`):** Linux (Debian/Ubuntu/Fedora), macOS (Homebrew Bash >= 4.0), WSL 2 (solo directory gestite su filesystem Tier-1 `ext4`/`tmpfs`; `drvfs`/`9p`/`virtiofs` vietati), Cygwin (`acl`/`noacl`; path UNC `//` rifiutati), OpenBSD 7.9/8.0 `amd64` (altre architetture `[UNKNOWN]`), FreeBSD >= 14 (13 EOL), NetBSD >= 10 (9 EOL), DragonFly BSD.
 - **Esclusi esplicitamente:** Bash `< 4.0` (es. `/bin/bash 3.2` su macOS), shell non-Bash, **MSYS2 / MinGW / Git Bash** (`rc=15`).
+
+**Vedi anche: [Bash4LLM COMPATIBILITY
+](COMPATIBILITY.md)**
 
 ---
 
