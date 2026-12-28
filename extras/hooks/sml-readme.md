@@ -3,7 +3,7 @@
 ```text
                   +---------------------------------------+
                   |             USER INVOCATION           |
-                  | CLI: ./bash4llm -t sml --validate-sml |
+                  |   --template sml.txt --validate-sml   |
                   | GUI: [x] Validate SML + sml.txt       |
                   +---------------------------------------+
                                       |
@@ -33,16 +33,16 @@
                                       |
                                       v
               +-----------------------------------------------+
-              |        CORE: validate_response_syntax()       |
+              |    CORE: _validate_response_syntax_file()     |
               +-----------------------------------------------+
                      |                                 |
            [FAIL]    |                       [PASS]    |
                      v                                 v
   +------------------------------------+  +-------------------------+
   | * log_error "SYNTAX_VAL"           |  | execute_isolated_hook   |
-  | * emit_json_diagnostics (code 13)  |  | "post" "hook" "SUCCESS" |
+  | * emit_json_diagnostics (code 13)  |  | "post" "$_hook_mod"     |
   | * release_thread_lock              |  +-------------------------+
-  | * exit 13 (BASH4LLM_ERR_PARSE)     |               |
+  | * return 13 (BASH4LLM_ERR_PARSE)   |               |
   +------------------------------------+               v
                                          +--------------------------+
                                          | extras/hooks/sml-gate.sh |
@@ -66,9 +66,9 @@
 
 ## 1. Panoramica del Sistema & Flusso Topologico
 
-Il sottosistema **Structured Metadata Layout (SML v2.0)** in **Bash4LLM⁺ (v2.8.5.3+)** è una pipeline end-to-end di validazione semantica, sanitizzazione e sagomatura dell'output (output-shaping). Si estende su tre livelli architetturali:
+Il sottosistema **Structured Metadata Layout (SML v2.0)** in **Bash4LLM⁺ (v2.9.0.0)** è una pipeline end-to-end di validazione semantica, sanitizzazione e sagomatura dell'output (output-shaping). Si estende su tre livelli architetturali:
 
-1. **Core Layer (`bash4llm`):** Fornisce flag di runtime (`--validate-sml`), variabili di stato globali, validazione della sintassi fail-closed (`validate_response_syntax`), mappatura degli errori (`SYNTAX_VAL` / codice `13`) e l'esecutore isolato degli hook (`execute_isolated_hook`).
+1. **Core Layer (`bash4llm`):** Fornisce flag di runtime (`--validate-sml`), variabili di stato globali, validazione strutturale fail-closed (`_validate_response_syntax_file` / `_validate_sml_file`), mappatura degli errori (`SYNTAX_VAL` / codice `13`) e l'esecutore isolato degli hook opt-in (`execute_isolated_hook`, attivato solo tramite `BASH4LLM_HOOK_MODULE`).
 2. **Template Layer (`extras/templates/sml.txt`):** Esegue il condizionamento a monte del prompt utilizzando la macro `{{CONTENT}}` per istruire l'LLM sull'esatto layout a 5 header.
 3. **Boundary Hook Layer (`extras/hooks/sml-gate.sh`):** Opera all'interno di una subshell sandboxata come T2 Boundary Integration Hook, rimuovendo i fence Markdown esterni, verificando espressioni regolari POSIX ancorate ed emettendo payload trasformati in Base64 (`TRANSFORMED_PAYLOAD`).
 
@@ -96,6 +96,7 @@ Analizzati in `SECTION: CORE_SETUP_CLI_PARSE`:
 --validate-regex)
   check_required_arg "--validate-regex" "$#"
   VALIDATE_REGEX="$2"
+  VALIDATE_REGEX_CLI_SET=1
   shift 2
   ;;
 --json-diagnostics)
@@ -104,46 +105,33 @@ Analizzati in `SECTION: CORE_SETUP_CLI_PARSE`:
   ;;
 ```
 
-### 2.3 Funzione di Validazione della Sintassi: `validate_response_syntax()`
-Posizionata in `SECTION: CORE_SETUP_API_CALL`
+### 2.3 Funzione di Validazione della Sintassi: `_validate_response_syntax_file()`
+Posizionata in `SECTION: CORE_SETUP_API_CALL`: invoca `_validate_sml_file()` (FSM strutturale SML v2.0 sulle 5 sezioni obbligatorie con corpo non vuoto, normalizzazione CRLF, rifiuto CR isolati/a metà riga e verifica ECMA-48/UTF-8) e, se impostato, `grep -qE -- "${VALIDATE_REGEX}"`. La verifica semantica dell'enum `EVIDENCE_TYPE` è demandata all'hook opt-in `extras/hooks/sml-gate.sh`.
 
 ### 2.4 Ciclo di Vita di Esecuzione Autorevole in `perform_request_once()`
 In `SECTION: CORE_SETUP_API_CALL`, la validazione SML è collocata in un checkpoint autorevole:
 
-1. **Estrazione del Testo:** `text="$(extract_text_from_resp 2>/dev/null || true)"` estrae il testo pulito da `$RESP`. Se in esecuzione sotto `--dry-run`, ricade su `$CONTENT`.
+1. **Preparazione Buffer:** il Core scrive in `$val_raw` `.choices[0].message.content` da `$RESP` (fallback a `extract_text_from_resp`, oppure `$CONTENT` solo se `DRY_RUN=1` e `$RESP` è vuoto) e, se `SANITIZE_OUTPUT=1`, applica `_sanitize_ecma48_utf8` in `$val_buf`.
 2. **Controllo Gatekeeper Fail-Closed:**
    ```bash
-   if ! validate_response_syntax "$text"; then
+   if ! _validate_response_syntax_file "$val_buf"; then
+     rm -f "$val_buf" 2>/dev/null || true
      log_error "SYNTAX_VAL" "Response failed syntax validation."
      release_thread_lock
-     exit "${BASH4LLM_ERR_PARSE:-13}"
+     return "${BASH4LLM_ERR_PARSE:-13}"
    fi
    ```
-   *Nota:* Eseguito **prima** dell'uscita anticipata di `--dry-run`, consentendo il test offline della validazione della sintassi senza connessioni di rete attive.
-3. **Invocazione dell'Hook & Isolamento in Subshell:**
+   *Nota:* il controllo precede l'uscita anticipata `DRY_RUN`/`BASH4LLM_SKIP_NETWORK`, ma il parser CLI del Core `v2.9.0.0` rifiuta `--dry-run` combinato con `--validate-sml`/`--validate-regex` (`rc=15`). Per il test offline usare `BASH4LLM_SKIP_NETWORK=1` (cfr. Sez. 6.1–6.2).
+3. **Invocazione Opt-In dell'Hook & Isolamento in Subshell:**
+   Eseguita solo se `BASH4LLM_HOOK_MODULE` è valorizzato esplicitamente (es. `sml-gate`):
    ```bash
-   execute_isolated_hook "post" "hook" "SUCCESS" "$rc" "${http_code_fallback:-200}"
+   execute_isolated_hook "post" "$_hook_mod" "SUCCESS" "$rc" "$_hook_http"
    ```
 4. **Sostituzione del Payload Zero-Eval:**
-   Se `TRANSFORMED_PAYLOAD` viene emesso da `sml-gate.sh`, il core decodifica lo stream Base64 e sovrascrive `$text` prima di inviarlo a `finalize_and_output`.
+   Se `TRANSFORMED_PAYLOAD` viene emesso dall'hook opt-in, il Core valida la conformità RFC 4648 (`_is_valid_b64_rfc4648`), decodifica con `b64decode` e sovrascrive `$text` prima di inviarlo a `finalize_and_output` (`rc=13` se invalido o vuoto).
 
 ### 2.5 Parser della Whitelist di Sicurezza in `execute_isolated_hook()`
-In `SECTION: PRECORE_RUN_UTIL_HELPERS`, l'esecutore dell'hook rimuove le chiavi API dall'ambiente (`compgen -v | grep -E '(_API_KEY|_TOKEN)'`) e importa esclusivamente variabili strettamente autorizzate in whitelist tramite suddivisione di stringhe POSIX (Zero-Eval):
-
-```bash
-case "$key" in
-  TRANSFORMED_PAYLOAD)
-    if [[ "$val" =~ ^[a-zA-Z0-9+/=]+$ ]]; then
-      export TRANSFORMED_PAYLOAD="$val"
-    fi
-    ;;
-  FALLBACK_PAYLOAD)
-    if [[ "$val" =~ ^[a-zA-Z0-9+/=]+$ ]]; then
-      export FALLBACK_PAYLOAD="$val"
-    fi
-    ;;
-esac
-```
+In `SECTION: PRECORE_RUN_UTIL_HELPERS`, l'esecutore dell'hook rimuove i segreti dall'ambiente tramite `_strip_secret_vars` (in subshell isolata, dopo copia in staging e verifica Ed25519 + SHA-256) e importa solo chiavi in whitelist (Zero-Eval): `BASH4LLM_RATE_LIMIT`, `FALLBACK_PAYLOAD` e `TRANSFORMED_PAYLOAD` (validati rigidamente tramite `_is_valid_b64_rfc4648`; payload invalidi restituiscono `rc=13` / `B64DECODE`).
 
 ---
 
@@ -246,34 +234,28 @@ Nell'adattatore WebApp Python (`extras/gui-py/main.py` e `ipc.py`):
 
 ## 6. Suite di Verifica & Test Automatizzati
 
-### 6.1 Suite Scintilla Core T3 (`extras/test/scintilla-t3.sh`)
-La suite di test valida il comportamento di rifiuto SML del core:
-
-```bash
-# Test 1: SML Validation Reject Check
-INVALID_OUT=$(echo "Hello world" | bash "$BASH4LLM_BIN" -m "$TEST_MODEL" --validate-sml --dry-run 2>&1 || true)
-if echo "$INVALID_OUT" | grep -qE "SYNTAX_VAL|13|14"; then
-  printf "PASSED\n"
-fi
-```
+### 6.1 Verifica Automatica nel Repository (`tests/regression_tests.sh`)
+La suite legacy `extras/test/scintilla-t3.sh` è stata rimossa; la validazione SML e la sanitizzazione sono oggi verificate offline da `tests/regression_tests.sh` (casi `CLI-13`, `CLI-15b`, `FN-02`, `FN-03`; nota: nel Core `v2.9.0.0` `--validate-sml` non è combinabile con `--dry-run`, `rc=15`).
 
 ### 6.2 Scenari di Verifica Manuale da CLI
 
-#### Scenario A: Inferenza SML Conforme
+#### Scenario A: Inferenza SML Conforme (aggiungere `BASH4LLM_HOOK_MODULE=sml-gate` per abilitare anche l'hook)
 ```bash
-./bash4llm -t sml "Analyze the benefits of immutable infrastructure" --validate-sml
+./bash4llm --template sml.txt --validate-sml "Analyze the benefits of immutable infrastructure"
 ```
 
-#### Scenario B: Testo Non Conforme (Atteso Codice di Uscita 13)
+#### Scenario B: Testo Non Conforme Offline (Atteso `rc=13`; `--dry-run` + `--validate-sml` esce con `rc=15`)
 ```bash
-printf "Unstructured plain text" | ./bash4llm --validate-sml --dry-run
+# Richiede un catalogo modelli locale valido; chiave fittizia e Vault disabilitato solo per test offline
+printf "Unstructured plain text" | GROQ_API_KEY=dummy BASH4LLM_VAULT_ENABLED=0 BASH4LLM_SKIP_NETWORK=1 ./bash4llm --validate-sml
 echo "Exit status: $?" # Output: 13
 ```
 
 #### Scenario C: Diagnostica di Errore JSON Strutturata
 ```bash
-printf "Hello world" | ./bash4llm --validate-sml --json-diagnostics --dry-run
+printf "Hello world" | GROQ_API_KEY=dummy BASH4LLM_VAULT_ENABLED=0 BASH4LLM_SKIP_NETWORK=1 ./bash4llm --validate-sml --json-diagnostics
 ```
+
 *Output su `stderr`:*
 ```json
 {"bash4llm_status":"ERROR","code":13,"reason":"SYNTAX_VAL","message":"Response failed syntax validation.","timestamp":"2026-08-18T19:54:00Z"}
@@ -287,10 +269,10 @@ Ogni volta che `extras/hooks/sml-gate.sh` o `extras/templates/sml.txt` viene agg
 
 ```bash
 # 1. Update SHA-256 digests and Ed25519 signature
-./extras/security/generate-manifest.sh
+./tools/generate-manifest.sh --key /path/outside/repo/extras-private-key.pem
 
 # 2. Verify all extra modules
-./bash4llm --install-extras
+./bash4llm --install-extras ./extras
 ```
 
 ---
@@ -300,9 +282,9 @@ Ogni volta che `extras/hooks/sml-gate.sh` o `extras/templates/sml.txt` viene agg
 
 ## 1. System Overview & Topological Flow
 
-The **Structured Metadata Layout (SML v2.0)** subsystem in **Bash4LLM⁺ (v2.8.5.3+)** is an end-to-end semantic validation, sanitization, and output-shaping pipeline. It spans across three architectural layers:
+The **Structured Metadata Layout (SML v2.0)** subsystem in **Bash4LLM⁺ (v2.9.0.0)** is an end-to-end semantic validation, sanitization, and output-shaping pipeline. It spans across three architectural layers:
 
-1. **Core Layer (`bash4llm`):** Provides runtime flags (`--validate-sml`), global state variables, fail-closed syntax validation (`validate_response_syntax`), error mapping (`SYNTAX_VAL` / code `13`), and the isolated hook executor (`execute_isolated_hook`).
+1. **Core Layer (`bash4llm`):** Provides runtime flags (`--validate-sml`), global state variables, fail-closed structural validation (`_validate_response_syntax_file` / `_validate_sml_file`), error mapping (`SYNTAX_VAL` / code `13`), and the isolated opt-in hook executor (`execute_isolated_hook`, enabled only via `BASH4LLM_HOOK_MODULE`).
 2. **Template Layer (`extras/templates/sml.txt`):** Performs upstream prompt conditioning using the `{{CONTENT}}` macro to instruct the LLM on the exact 5-header layout.
 3. **Boundary Hook Layer (`extras/hooks/sml-gate.sh`):** Operates inside a sandboxed subshell as a T2 Boundary Integration Hook, stripping outer Markdown fences, verifying anchored POSIX regular expressions, and emitting Base64-transformed payloads (`TRANSFORMED_PAYLOAD`).
 
@@ -330,6 +312,7 @@ Parsed in `SECTION: CORE_SETUP_CLI_PARSE`:
 --validate-regex)
   check_required_arg "--validate-regex" "$#"
   VALIDATE_REGEX="$2"
+  VALIDATE_REGEX_CLI_SET=1
   shift 2
   ;;
 --json-diagnostics)
@@ -338,46 +321,33 @@ Parsed in `SECTION: CORE_SETUP_CLI_PARSE`:
   ;;
 ```
 
-### 2.3 Syntax Validation Function: `validate_response_syntax()`
-Located in `SECTION: CORE_SETUP_API_CALL`
+### 2.3 Syntax Validation Function: `_validate_response_syntax_file()`
+Located in `SECTION: CORE_SETUP_API_CALL`: invokes `_validate_sml_file()` (Core SML v2.0 structural FSM across the 5 mandatory non-empty sections, CRLF normalization, lone/mid-line CR rejection, and ECMA-48/UTF-8 check) and, if set, `grep -qE -- "${VALIDATE_REGEX}"`. Semantic `EVIDENCE_TYPE` enum enforcement is handled by the opt-in hook `extras/hooks/sml-gate.sh`.
 
 ### 2.4 Authoritative Execution Lifecycle in `perform_request_once()`
 In `SECTION: CORE_SETUP_API_CALL`, SML validation is placed at an authoritative checkpoint:
 
-1. **Text Extraction:** `text="$(extract_text_from_resp 2>/dev/null || true)"` extracts clean text from `$RESP`. If running under `--dry-run`, it falls back to `$CONTENT`.
+1. **Buffer Preparation:** Core writes `.choices[0].message.content` from `$RESP` into `$val_raw` (falling back to `extract_text_from_resp`, or `$CONTENT` only when `DRY_RUN=1` and `$RESP` is empty) and runs `_sanitize_ecma48_utf8` into `$val_buf` if `SANITIZE_OUTPUT=1`.
 2. **Fail-Closed Gatekeeper Check:**
    ```bash
-   if ! validate_response_syntax "$text"; then
+   if ! _validate_response_syntax_file "$val_buf"; then
+     rm -f "$val_buf" 2>/dev/null || true
      log_error "SYNTAX_VAL" "Response failed syntax validation."
      release_thread_lock
-     exit "${BASH4LLM_ERR_PARSE:-13}"
+     return "${BASH4LLM_ERR_PARSE:-13}"
    fi
    ```
-   *Note:* Executed **before** `--dry-run` early exit, allowing offline syntax validation testing without active network connections.
-3. **Hook Invocation & Subshell Isolation:**
+   *Note:* the check runs before the `DRY_RUN`/`BASH4LLM_SKIP_NETWORK` early return, but Core `v2.9.0.0` CLI parsing rejects `--dry-run` combined with `--validate-sml`/`--validate-regex` (`rc=15`). For offline testing, use `BASH4LLM_SKIP_NETWORK=1` (see Sections 6.1–6.2).
+3. **Opt-In Hook Invocation & Subshell Isolation:**
+   Executed only when `BASH4LLM_HOOK_MODULE` is explicitly set (e.g., `sml-gate`):
    ```bash
-   execute_isolated_hook "post" "hook" "SUCCESS" "$rc" "${http_code_fallback:-200}"
+   execute_isolated_hook "post" "$_hook_mod" "SUCCESS" "$rc" "$_hook_http"
    ```
 4. **Zero-Eval Payload Replacement:**
-   If `TRANSFORMED_PAYLOAD` is emitted by `sml-gate.sh`, the core decodes the Base64 stream and overrides `$text` before sending it to `finalize_and_output`.
+   If `TRANSFORMED_PAYLOAD` is emitted by the opt-in hook, Core verifies strict RFC 4648 Base64 (`_is_valid_b64_rfc4648`), decodes via `b64decode`, and overrides `$text` before sending it to `finalize_and_output` (`rc=13` on invalid or empty decoded payload).
 
 ### 2.5 Security Whitelist Parser in `execute_isolated_hook()`
-In `SECTION: PRECORE_RUN_UTIL_HELPERS`, the hook runner strips environment API keys (`compgen -v | grep -E '(_API_KEY|_TOKEN)'`) and only imports strictly whitelisted variables via POSIX string splitting (Zero-Eval):
-
-```bash
-case "$key" in
-  TRANSFORMED_PAYLOAD)
-    if [[ "$val" =~ ^[a-zA-Z0-9+/=]+$ ]]; then
-      export TRANSFORMED_PAYLOAD="$val"
-    fi
-    ;;
-  FALLBACK_PAYLOAD)
-    if [[ "$val" =~ ^[a-zA-Z0-9+/=]+$ ]]; then
-      export FALLBACK_PAYLOAD="$val"
-    fi
-    ;;
-esac
-```
+In `SECTION: PRECORE_RUN_UTIL_HELPERS`, the hook runner strips secrets via `_strip_secret_vars` (inside an isolated subshell after staging copy and Ed25519 + SHA-256 verification) and imports only whitelisted keys (Zero-Eval): `BASH4LLM_RATE_LIMIT`, `FALLBACK_PAYLOAD`, and `TRANSFORMED_PAYLOAD` (strictly validated via `_is_valid_b64_rfc4648`; invalid payloads fail closed with `rc=13` / `B64DECODE`).
 
 ---
 
@@ -480,34 +450,28 @@ In the Python WebApp adapter (`extras/gui-py/main.py` and `ipc.py`):
 
 ## 6. Verification & Automated Test Suite
 
-### 6.1 Scintilla Core T3 Suite (`extras/test/scintilla-t3.sh`)
-The test suite validates the core SML rejection behavior:
-
-```bash
-# Test 1: SML Validation Reject Check
-INVALID_OUT=$(echo "Hello world" | bash "$BASH4LLM_BIN" -m "$TEST_MODEL" --validate-sml --dry-run 2>&1 || true)
-if echo "$INVALID_OUT" | grep -qE "SYNTAX_VAL|13|14"; then
-  printf "PASSED\n"
-fi
-```
+### 6.1 Automated Repository Verification (`tests/regression_tests.sh`)
+The legacy `extras/test/scintilla-t3.sh` script has been removed; SML validation and sanitization are now verified offline by `tests/regression_tests.sh` (cases `CLI-13`, `CLI-15b`, `FN-02`, `FN-03`; note: in Core `v2.9.0.0`, `--validate-sml` cannot be combined with `--dry-run`, `rc=15`).
 
 ### 6.2 Manual CLI Verification Scenarios
 
-#### Scenario A: Compliant SML Inference
+#### Scenario A: Compliant SML Inference (prepend `BASH4LLM_HOOK_MODULE=sml-gate` to enable the hook as well)
 ```bash
-./bash4llm -t sml "Analyze the benefits of immutable infrastructure" --validate-sml
+./bash4llm --template sml.txt --validate-sml "Analyze the benefits of immutable infrastructure"
 ```
 
-#### Scenario B: Non-Compliant Text (Expect Exit Code 13)
+#### Scenario B: Non-Compliant Text Offline (Expect `rc=13`; `--dry-run` + `--validate-sml` exits `rc=15`)
 ```bash
-printf "Unstructured plain text" | ./bash4llm --validate-sml --dry-run
+# Requires a valid local models catalog; dummy key and Vault disabled for offline check only
+printf "Unstructured plain text" | GROQ_API_KEY=dummy BASH4LLM_VAULT_ENABLED=0 BASH4LLM_SKIP_NETWORK=1 ./bash4llm --validate-sml
 echo "Exit status: $?" # Output: 13
 ```
 
 #### Scenario C: Structured JSON Error Diagnostic
 ```bash
-printf "Hello world" | ./bash4llm --validate-sml --json-diagnostics --dry-run
+printf "Hello world" | GROQ_API_KEY=dummy BASH4LLM_VAULT_ENABLED=0 BASH4LLM_SKIP_NETWORK=1 ./bash4llm --validate-sml --json-diagnostics
 ```
+
 *Output on `stderr`:*
 ```json
 {"bash4llm_status":"ERROR","code":13,"reason":"SYNTAX_VAL","message":"Response failed syntax validation.","timestamp":"2026-08-18T19:54:00Z"}
@@ -521,8 +485,8 @@ Whenever `extras/hooks/sml-gate.sh` or `extras/templates/sml.txt` is updated, re
 
 ```bash
 # 1. Update SHA-256 digests and Ed25519 signature
-./extras/security/generate-manifest.sh
+./tools/generate-manifest.sh --key /percorso/fuori-dal-repo/extras-private-key.pem
 
 # 2. Verify all extra modules
-./bash4llm --install-extras
+./bash4llm --install-extras ./extras
 ```
