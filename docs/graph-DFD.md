@@ -2,7 +2,7 @@
 
 - **Componente:** Core `bash4llm` `v2.9.0.0` (`2026-12-20`, API provider `v1`)
 - **Licenza:** `GPL-3.0-or-later` — Copyright (C) 2026 Cristian Evangelisti
-- **Aggiornamento documento:** `2026-12-27`
+- **Aggiornamento documento:** `2026-12-28`
 - **Lingue:** 🇮🇹 Italiano · [🇬🇧 English](graph-DFD-en.md)
 - **Documenti collegati:** [bash4llm-arch-spec.md](bash4llm-arch-spec.md) (architettura, marker e contratti) · [COMPATIBILITY.md](../COMPATIBILITY.md) (compatibilità OS, pacchetti, verifica piattaforme)
 - **Perimetro:** il documento modella esclusivamente i flussi di dati effettivi del **Core `bash4llm` `v2.9.0.0`**. I moduli in `extras/` e `local-extras/` sono rappresentati al confine esterno `E5`; i relativi dettagli interni restano fuori perimetro (`[NOT_VERIFIABLE]`).
@@ -42,7 +42,7 @@
 | **E2** | **Sistema Operativo & Ambiente** (`PATH`, env, `/proc/mounts`, utility) | Fornisce utility di sistema, `id -u`, `uname`, `date`, `stat`/`gnustat`/`gstat`, `/proc/mounts` (WSL 2/Cygwin) e variabili d'ambiente (`*_API_KEY`, `BASH4LLM_*`, `CONTENT`, `MODEL`, `PROVIDER`, `THREAD_ID`, `NO_COLOR`, `TMPDIR`, ecc.). |
 | **E3** | **API Provider LLM Remoti** (`BASH4LLM_PROVIDER_URL`) | Riceve richieste HTTPS (`POST` chat/streaming, `GET` modelli/validazione chiave; `--max-redirs 0`, `--proto '=https'` salvo loopback con `BASH4LLM_ALLOW_INSECURE_LOOPBACK=1`) e restituisce JSON, stream SSE o errori HTTP. |
 | **E4** | **File Utente Esterni** | File letti tramite `-f`, `--batch`, sorgente extras per `--install-extras` e destinazione scritta da `--out` (gli argomenti posizionali `ARGS` sono trattati sempre come testo). |
-| **E5** | **Moduli Opzionali & Estensioni** (`extras/`, `local-extras/`) | Provider esterni `vendor:`/`local:`, `openssl-helper.sh` (Vault + `diagnose_tls_connection`), `session-engine.sh`, hook opt-in `hooks/<m>.sh`, script delegati via `exec` (`tui-repl.sh`, `gui-py.sh`, `run-all-tests.sh`). *(Interni `[NOT_VERIFIABLE]`; file `[EXTRA-ONLY]` come `keys.{enc,rec,dat}`, `history/sessions/`, `tmp/gui_uploads/` restano dietro `E5`.)* |
+| **E5** | **Moduli Opzionali & Estensioni** (`extras/`, `local-extras/`) | Provider esterni `vendor:`/`local:`, `openssl-helper.sh` (Vault + `diagnose_tls_connection`), `session-engine.sh`, hook opt-in `hooks/<m>.sh`, script delegati via `exec` (`tui-repl.sh`, `gui-py.sh`). *(Interni `[NOT_VERIFIABLE]`; file `[EXTRA-ONLY]` come `keys.{enc,rec,dat}`, `history/sessions/`, `tmp/gui_uploads/` restano dietro `E5`.)* |
 
 #### 1.2 Archivi su disco: separazione per persistenza e fiducia `[FACT]`
 
@@ -83,7 +83,7 @@ Gli archivi su disco sono distinti per ciclo di vita, persistenza e garanzie di 
 | **P6** | **Raccolta Input, Template & Payload** | Lettura `stdin`/`--json-input` (blocco `api_key`), `collect_input_from_files`, `expand_args_to_content`, `assemble_content`, `build_payload_from_vars` (`live` e `dr_bp` sandbox), `_b4l_provider_collect_messages`, `_b4l_provider_build_payload_openai`, `stage_b64`. |
 | **P7** | **Trasporto HTTP, Streaming & Hook Isolati** | `enforce_network_policy`, `perform_request_once`, `execute_isolated_hook` (`pre`/`post`), `call_api_once` / `_b4l_provider_call_sync`, `call_api_streaming` / `_b4l_provider_call_streaming*`, `_exec_curl_secure`, `b64encode`/`b64decode`. |
 | **P8** | **Estrazione, Validazione, Sanitizzazione & Output** | `extract_text_from_resp`, `extract_api_error`, `detect_empty_edge_case`, `_sanitize_ecma48_utf8`, `_validate_sml_file`, `_validate_response_syntax_file`, `finalize_and_output`, `print_persistence_reminder`. |
-| **P9** | **Pipeline Batch, Installer & Deleghe `exec`** | Ciclo `--batch` (`_batch_exit_rank`), `--install-extras` (Policy 5A + rollback), `--init-thread`, `--set-default`, dispatch `--vault`, deleghe `exec` (`--chat`/`--tui`, `--gui`/`--webapp`, `--test`). |
+| **P9** | **Pipeline Batch, Installer & Deleghe `exec`** | Ciclo `--batch` (`_batch_exit_rank`), `--install-extras` (Policy 5A + rollback), `--init-thread`, `--set-default`, dispatch `--vault`, segnaposto `--test` (`rc=15`), deleghe `exec` (`--chat`/`--tui`, `--gui`/`--webapp`). |
 
 #### 1.5 Confini di fiducia (`Trust Boundaries`) `[FACT]`
 
@@ -91,7 +91,7 @@ Gli archivi su disco sono distinti per ciclo di vita, persistenza e garanzie di 
 - **`TB-2` (File Utente & `local:` ↔ Core):** file `-f`, `--batch`, `--out`, `DS6` template, `local-extras/` e sorgente `--install-extras`; controllo symlink FSM, ownership `id -u`, `00022`, `nlink == 1`, UTF-8/C0/C1/Bidi.
 - **`TB-3` (Moduli `vendor` & Radice `DS7` ↔ Core):** controllo obbligatorio Ed25519 + SHA-256 su snapshot `.mf-snap` + staging copy (eccetto verifiche *in-place* delle deleghe `exec`, § 9 `bash4llm-arch-spec.md`), subshell `_strip_secret_vars` e whitelist.
 - **`TB-4` (Core ↔ Rete HTTPS `E3`):** validazione URL (`https://`), file header `0600` (`-H @file`), `_run_clean_env` (FD 3/8 chiusi), cap buffer Mode A (`20 MiB`) / Mode B (`10 MiB`), sanitizzazione ECMA-48/UTF-8 e validazione SML/regex.
-- **`TB-5` (Core ↔ Deleghe `exec` `E5`):** passaggio processo `exec bash` verso `tui-repl.sh`, `gui-py.sh` o `run-all-tests.sh` previa verifica integrità.
+- **`TB-5` (Core ↔ Deleghe `exec` `E5`):** passaggio processo `exec bash` verso `tui-repl.sh` o `gui-py.sh` previa verifica integrità.
 
 ---
 
@@ -143,7 +143,7 @@ Gli archivi su disco sono distinti per ciclo di vita, persistenza e garanzie di 
 | **DF-11** | **MS2** (`CONTENT`), **P8** (`atxt`), **E5** (`session-engine`) | Turni `user` + `assistant` (solo a richiesta riuscita, mai in `DRY_RUN`) + metadati thread | **P5** | **DS4** (`threads/*.ndjson`), **DS3** (`ui_state/threads/*`), **TS2** (`.lockdir`) | Contenuti utente, Risposte, Storico, Metadati |
 | **DF-12** | **P4, P5, P7, P8** | Telemetria `last_api`, `last_history`, `provider_capabilities`; output `--show-config`, `--diagnostics`, `--man*` | **P1, P2, P4, P5** | **DS3**, **E1** (`stdout`) | Metadati, Diagnostica |
 | **DF-13** | **P1–P9** | Log applicativi, diagnostica JSON, errori batch (`batch-errors.log`), reminder persistenza chiave | **P2, P5, P8** | **E1** (`stderr`), **DS8** (`$BASH4LLM_LOG`), **DS4** (`batch-errors.log`) | Diagnostica |
-| **DF-14** | **E4**, **E1** | Sorgente `--install-extras` → staging/verifica → `DS7`/`E5`; delega `exec bash` (`--chat`, `--gui`, `--test`) | **P9** | **DS7**, **E5** | Metadati *(install/exec)* |
+| **DF-14** | **E4**, **E1** | Sorgente `--install-extras` → staging/verifica → `DS7`/`E5`; delega `exec bash` (`--chat`, `--gui`) | **P9** | **DS7**, **E5** | Metadati *(install/exec)* |
 
 ---
 
@@ -235,8 +235,8 @@ flowchart TB
     TS2_STG -.->|"Tamper/Symlink/PBKDF2=0"| ERR17_2["Fail-closed rc=17"]
   end
 
-  subgraph PATH3["3. Delega exec (--chat / --gui / --test)"]
-    E5_EXEC["E5: tui-repl.sh / gui-py.sh /\nrun-all-tests.sh"] -->|"verify_module_integrity\nIN-PLACE (no staging)"| EXEC_B["exec bash (TB-5)"]
+  subgraph PATH3["3. Delega exec (--chat / --gui)"]
+    E5_EXEC["E5: tui-repl.sh / gui-py.sh"] -->|"verify_module_integrity\nIN-PLACE (no staging)"| EXEC_B["exec bash (TB-5)"]
     E5_EXEC -.->|"File assente"| ERR15_3["Errore rc=15"]
     E5_EXEC -.->|"Symlink/Integrità fallita"| ERR17_3["Fail-closed rc=17"]
   end
