@@ -3,7 +3,7 @@
 # Changelog
 
 ## [Unreleased]
- * Test Suite v2 integration (upcoming).
+ * Step 12 (`post-C4`): moved `generate-manifest.sh` to `tools/generate-manifest.sh` (with `*.bak.*` exclusion and fail-closed auto-detection); removed `extras/test/` gatekeeper and `stage_dir/test` branch from Core (`--test` is now a neutral placeholder returning `rc=15`); added `.gitattributes` (`eol=lf`, `*.sig binary`); aligned `sourcing-isolation.yml` paths and repository documentation.
 
 ## [2.9.0] – 2026‑12‑20 - RELEASE NOTES
 ### Added
@@ -22,7 +22,7 @@
  * **Firma Ed25519 Obbligatoria per Moduli Vendor**: Rimossa la variabile opzionale `BASH4LLM_REQUIRE_MANIFEST_SIG`; la presenza e validità della firma Ed25519 (`manifest.sha256.sig` con `official-ed25519.pub`) e il controllo SHA-256 con closed allowlist sono ora sempre vincolanti e fail-closed (`rc=17`) sia per `--install-extras` che per il caricamento a runtime.
  * **Hardening Filesystem (`validate_path_security`)**: Aggiunto controllo obbligatorio `nlink == 1` su file regolari (rifiuto di hardlink per prevenire evasioni anti-tamper), divieto di directory gestite su filesystem WSL 2 Tier-2 (`drvfs`/`9p`/`virtiofs`, consentito solo Tier-1 `ext4`/`tmpfs`), rifiuto percorsi UNC `//` su Cygwin e non onoranza di `BASH4LLM_IGNORE_SEC_CHECKS`.
  * **Rimozione Fallback Deboli su Thread Anonymization**: Rimosso il fallback legacy MD5 in `anonymize_thread_id`: la conversione dei thread ID avviene esclusivamente tramite SHA-256, con previa validazione sintattica dell'identificativo (`thread_validate_id`).
- * **Rimozione Flag di Test Legacy (`--run-all-test`/`--run-all-tests`)**: Eliminati i vecchi flag CLI in favore del solo `--test` riservato all'orchestratore verificato della futura Test Suite v2 (cartella `extras/test/` esclusa dal bundle distribuito).
+ * **Rimozione Flag di Test Legacy e Gatekeeper `extras/test/` (`--run-all-test`/`--run-all-tests`)**: Eliminati i vecchi flag CLI e il gatekeeper verso `extras/test/run-all-tests.sh` (`post-C4`); `--test` resta un segnaposto neutro riservato a uso futuro (`rc=15`), mentre i test automatici del repository risiedono in `tests/` (`smoke.sh`, `regression_tests.sh`).
  * **Estensione Guardie Read-Only (`_lock_security_guards`)**: Esteso `readonly -f` a 54 funzioni critiche e bloccate le variabili `BASH4LLM_STAT_BIN`, `BASH4LLM_STAT_DIALECT` e `BASH4LLM_HEAD_C_BIN`.
  * **Sanificazione Ambiente e Rimozione Token all'Avvio**: `BASH4LLM_AUTH_TOKEN` viene eliminata con `unset` all'avvio del Core e non consente più il bypass del rate limiter locale.
  * **Allineamento Complessivo Opzioni CLI**: Riorganizzato il parser CLI su 70 opzioni/alias base e 3 forme `=val` (`--print-model-file=<p>`, `--install-extras=<dir>`, `--install-extra=<dir>`).
