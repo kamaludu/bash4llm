@@ -6,7 +6,7 @@
 
 - **Component:** Core `bash4llm` (`SCRIPT_NAME="bash4llm"`, `SCRIPT_VERSION="2.9.0.0"`, `SCRIPT_DATE="2026-12-20"`, `BASH4LLM_SUPPORTED_PROVIDER_API=1`)
 - **License:** `GPL-3.0-or-later` — Copyright (C) 2026 Cristian Evangelisti
-- **Document updated:** `2026-12-27`
+- **Document updated:** `2026-12-28`
 - **Languages:** [🇮🇹 Italiano](bash4llm-arch-spec.md) · 🇬🇧 English
 - **OS compatibility / packages / multi-platform verification reference:** [COMPATIBILITY.md](../COMPATIBILITY.md) *(not duplicated here)*
 - **Scope:** this specification describes exclusively the architecture of the **`bash4llm` Core** in its actual `v2.9.0.0` code state and its **interface contracts** toward optional modules under `extras/` and `local-extras/`. The internals of `openssl-helper.sh`, `session-engine.sh`, `tui-repl.sh`, `gui-py/*`, `sml-gate.sh`, `output-sanitizer.sh`, and external providers are out of scope.
@@ -17,7 +17,7 @@
 - **`[VERIFIED]`** — Behavior exercised live on Termux (`aarch64`, `2026-12-27`): boot checks, fail-closed Ed25519/SHA-256 verification, and `--dry-run` `--version`/`--diagnostics`/`--check-config` only. Per-OS details are in `COMPATIBILITY.md`.
 - **`[CONDITIONAL]`** — Code path active only under specific flags, environment variables, platform, or physical presence of optional modules.
 - **`[UNKNOWN]`** — Runtime behavior not re-executed/not verified in full execution (e.g., live API, streaming, batch, threads, `flock`, other OSes).
-- **`[NOT_VERIFIABLE]`** — External code or artifact not inspected in this context (e.g., internals of `session-engine.sh`, `gui-py/*`, `sml-gate.sh`, vendor providers, `Test Suite v2`).
+- **`[NOT_VERIFIABLE]`** — External code or artifact not inspected in this context (e.g., internals of `session-engine.sh`, `gui-py/*`, `sml-gate.sh`, vendor providers).
 
 ---
 
@@ -27,7 +27,7 @@ This section separates the Core's **binding architectural properties** from impl
 
 | ID | Invariant | What It Guarantees | Status |
 | :--- | :--- | :--- | :--- |
-| **IA-1** | **Core Autonomy (Zero Mandatory Extras)** | The Core runs with the built-in `groq` provider without installing `extras/`. No optional module is a mandatory dependency: when absent or disabled (`BASH4LLM_VAULT_ENABLED=0`, `BASH4LLM_SESSION_ENGINE=off`, unset `BASH4LLM_HOOK_MODULE`, missing `docs/*`/`chat/*`/`gui-py/*`/`test/*`), native features remain operational (see conditional exception in § 9.1 when `openssl-helper.sh` is present but out of sync with the manifest). | `[FACT]` |
+| **IA-1** | **Core Autonomy (Zero Mandatory Extras)** | The Core runs with the built-in `groq` provider without installing `extras/`. No optional module is a mandatory dependency: when absent or disabled (`BASH4LLM_VAULT_ENABLED=0`, `BASH4LLM_SESSION_ENGINE=off`, unset `BASH4LLM_HOOK_MODULE`, missing `docs/*`/`chat/*`/`gui-py/*`), native features remain operational (see conditional exception in § 9.1 when `openssl-helper.sh` is present but out of sync with the manifest). | `[FACT]` |
 | **IA-2** | **Trust Domain Segregation** | Three distinct, non-overlapping domains: **`builtin`** (`groq` embedded in the Core), **`vendor`** (`BASH4LLM_EXTRAS_DIR`, mandatory Ed25519 + SHA-256 + `validate_path_security`), and **`local`** (`BASH4LLM_LOCAL_EXTRAS_DIR`, `validate_path_security` only, no signature). | `[FACT]` |
 | **IA-3** | **Fail-Closed Security (`rc=17`)** | Any violation involving symlinks, non-regular file types, `nlink != 1`, ownership/permissions, missing/invalid Ed25519 signature, SHA-256 mismatch, disallowed URL, WSL 2 Tier-2/unknown mount, Cygwin UNC path, or unverifiable check aborts execution with `BASH4LLM_ERR_SEC=17`. | `[FACT]` |
 | **IA-4** | **Zero Secrets in `argv` and Subprocess Isolation** | HTTP calls never place API keys/tokens in `argv`; external calls routed through `_run_clean_env()` enforce an environment allowlist, close FDs `3`/`8`, and remove exported functions. API keys are not exported globally into the shell environment. | `[FACT]` |
@@ -73,7 +73,7 @@ Script start (bash4llm)
  ├─ [CONDITIONAL] If sourced (BASH_SOURCE[0] != $0):
  │      SOURCE_ONLY/BOOTSTRAP_ONLY -> return 0 | else: Vault unlock (TTY) + completion -> _cleanup_sourced_env -> return 0
  ├─ CORE_SETUP_CLI_PARSE:
- │      Immediate exits -> --test (exec) | --gui/--webapp (exec) | --version | -h/--help | --man | --man-it
+ │      Immediate exits -> --test (rc=15 placeholder) | --gui/--webapp (exec) | --version | -h/--help | --man | --man-it
  │      Runtime validations + anti-conflicts (D2, B-07, ADV-3.1, D5, head -c for Mode B)
  │      [CONDITIONAL] --vault -> vault_console -> exit
  │      Anonymize THREAD_ID/DELETE/RENAME -> load_provider_module -> persist config/provider
@@ -172,7 +172,7 @@ This section describes *how* the Core enforces the invariants in Section 1, orga
   3. copies the 3 metadata files into a `.mf-snap.XXXXXX` snapshot directory (`0700`) under `BASH4LLM_TMPDIR`;
   4. runs `_verify_manifest_signature()` **mandatorily** (`rc=17` if signature or key is missing/fails): prefers OpenSSL with `pkeyutl -rawin` via `_resolve_openssl_bin "ed25519"`, falls back to `ssh-keygen -Y verify -I "bash4llm-manifest" -n "file"` **only** when signature/key use `SSHSIG` format;
   5. looks up a **unique** SHA-256 entry for the relative path (rejects missing/duplicated/malformed entries) and compares against `_core_sha256()`.
-- **Atomic installation (`--install-extras`):** enforces destination strictly inside `BASH4LLM_DIR` (Policy 5A) with no collisions against managed directories; stages into `.extras-stage.XXXXXX` inside the destination parent; rejects symlinks/special files/control chars/backslashes; verifies Ed25519 signature, manifest syntax, SHA-256 digests, and a *closed allowlist* (no unlisted extra files); applies `0700` to directories, `0600` to files, and `0700` to `security/output-sanitizer.sh`, `chat/tui-repl.sh`, `gui-py/gui-py.sh`, and `test/*.sh` when present; commits atomically via `.extras-bak.XXXXXX` with automatic rollback on failure.
+- **Atomic installation (`--install-extras`):** enforces destination strictly inside `BASH4LLM_DIR` (Policy 5A) with no collisions against managed directories; stages into `.extras-stage.XXXXXX` inside the destination parent; rejects symlinks/special files/control chars/backslashes; verifies Ed25519 signature, manifest syntax, SHA-256 digests, and a *closed allowlist* (no unlisted extra files); applies `0700` to directories, `0600` to files, and `0700` to `security/output-sanitizer.sh`, `chat/tui-repl.sh`, and `gui-py/gui-py.sh`; commits atomically via `.extras-bak.XXXXXX` with automatic rollback on failure.
 
 #### 3.5 Zero-Eval, Provider/Hook Isolation, and `dry-run` Sandbox
 - **Trap restoration (`_restore_trap_no_eval`):** parses `trap -p` output using pure parameter expansion, without `eval`.
@@ -399,8 +399,7 @@ bash4llm.d/                                    [CORE] 0700 (not in forbidden tem
     ├── security/output-sanitizer.sh           0700 (opt-in post-filter; not called by Core)
     ├── session/session-engine.sh              0600
     ├── chat/tui-repl.sh                       0700
-    ├── gui-py/gui-py.sh                       0700
-    └── test/run-all-tests.sh                  [CONDITIONAL] 0700 (reserved for future Test Suite v2)
+    └── gui-py/gui-py.sh                       0700
 ```
 
 *`RUN_TMPDIR` lifecycle:* created/reused by `ensure_run_tmpdir()` (verifies strict containment within `BASH4LLM_TMPDIR`, discarding stale inherited paths); cleaned up on exit by `cleanup_run_tmp_on_exit()` (`EXIT`/`INT`/`TERM` traps on `$0` only), which also restores `stty` only when `_B4L_ECHO_DISABLED=1`, releases the thread lock, and removes `thread-msg-*.lockdir` and `curl_hdr.*`. When `DEBUG_PRESERVE=1`, `RUN_TMPDIR` is preserved.
@@ -420,7 +419,7 @@ All internals of optional modules are **`[NOT_VERIFIABLE]`** in this specificati
 | **Opt-in Hook** (`extras/hooks/<m>.sh`) | Only when `BASH4LLM_HOOK_MODULE=<m>` (regex `^[a-zA-Z0-9_-]+$`); **only** inside `perform_request_once()` (not streaming) | Staging copy → `verify_module_integrity` → subshell `_strip_secret_vars` → `pre_execution_hook` / `post_execution_hook` → allowlist parser (`BASH4LLM_RATE_LIMIT`, `FALLBACK_PAYLOAD`, `TRANSFORMED_PAYLOAD`) | OpenSSL `-rawin` or `ssh-keygen`, SHA-256 | Not invoked when env is empty; **`rc=17`** if `BASH4LLM_HOOK_MODULE` is set and file is missing | **`rc=17`** on integrity/path; **`rc=13`** on non-RFC-4648 Base64. Pre-hook `!= 0` aborts propagating its `rc`. Post-hook `17`/`13` abort; other codes do not block success/error handling. |
 | **TUI REPL** (`extras/chat/tui-repl.sh`) | `--chat` or `--tui` | `verify_module_integrity` **in-place** → exports `BASH4LLM_CORE_SCRIPT`, `BASH4LLM_ACTIVE_{THREAD,MODEL,TEMPERATURE}` → `exec bash` | OpenSSL `-rawin` or `ssh-keygen`, SHA-256 | `CHAT` error, **`rc=15`** | Symlink/non-regular/unreadable/failed integrity: **`rc=17`**. |
 | **WebApp GUI** (`extras/gui-py/gui-py.sh`) | `--gui` or `--webapp` | `verify_module_integrity` **in-place** → `exec bash "$gui_script" "$@"` | OpenSSL `-rawin` or `ssh-keygen`, SHA-256 | `GUI` error, **`rc=15`** | Symlink/non-regular/unreadable/failed integrity: **`rc=17`**. |
-| **Test Suite v2** (`extras/test/run-all-tests.sh`) | `--test` *(reserved for Suite v2)* | `verify_module_integrity` **in-place** → forwards `--no-color`/`--dry-run` if active + remaining args → `exec bash` | OpenSSL `-rawin` or `ssh-keygen`, SHA-256 | `TEST` error, **`rc=15`** | Symlink/non-regular/unreadable/failed integrity: **`rc=17`**. |
+| **`--test` placeholder** *(no external module)* | `--test` *(reserved)* | Neutral notice via `log_error "TEST"`, no filesystem access or `exec` (repository tests live in `tests/smoke.sh` and `tests/regression_tests.sh`) | None | `TEST` error, **`rc=15`** | Always returns **`rc=15`** (no `rc=17` path). |
 | **Manuals** (`docs/manual-en.txt`, `manual-it.txt`) | `--man` / `--man-it` | Staging copy → `verify_module_integrity` → `env LESSSECURE=1 less --` (TTY) or `cat` | OpenSSL `-rawin` or `ssh-keygen`, SHA-256; opt. `env`+`less` | `DOCS` error, **`rc=15`** (no cross-language fallback) | Symlink/non-regular/unreadable/failed integrity: **`rc=17`**. |
 | **Help and Notes** (`docs/help.txt`, `docs/core-notes.sh`) | `-h`/`--help`, `--check-config`, `--explain-error` | `help.txt`: `validate_path_security` (no Ed25519 signature). `core-notes.sh`: non-executing AWK read (`_extract_notes_section`) | No extra | `help.txt`: stderr msg, **`rc=0`**. `--check-config`: `WARN`, **`rc=0`**. `--explain-error`: **`rc=1`**. | Unsafe/symlink `help.txt`: **`rc=17`**. `core-notes.sh`: skips only symlink/non-regular/unreadable. |
 | **Completion** (`docs/bash4llm-completion.sh`) | Interactive `source ./bash4llm` | Staging copy → `verify_module_integrity` → `bash -n` → `source` | OpenSSL `-rawin` or `ssh-keygen`, SHA-256 | Silently skipped | Logs `ERROR SEC`, does not block `_cleanup_sourced_env` (`return 0`). |
@@ -446,7 +445,7 @@ All internals of optional modules are **`[NOT_VERIFIABLE]`** in this specificati
 For strict transparency, the following discrepancies observed directly in the `v2.9.0.0` source are recorded here (no modifications proposed, as the Core is frozen):
 
 1. **Autonomy vs. present-but-mismatched `openssl-helper.sh` `[VERIFIED]` / `[FACT]`:** absence of the file or `BASH4LLM_VAULT_ENABLED=0` keeps the Core fully autonomous. When the file exists and mismatches the manifest, the check in `PRECORE_BOOT_DIR_PATH` blocks even `--version`, `--diagnostics`, and `--check-config` with `rc=17` (see `COMPATIBILITY.md`).
-2. **In-place verification on `exec` delegations `[FACT]`:** `--test`, `--gui`/`--webapp`, and `--chat`/`--tui` call `verify_module_integrity()` directly on the source path followed by `exec bash`, without a staging copy (unlike `openssl-helper.sh`, `session-engine.sh`, providers, hooks, manuals, and completion). A TOCTOU window therefore remains between verification and execution.
+2. **In-place verification on `exec` delegations `[FACT]`:** `--gui`/`--webapp` and `--chat`/`--tui` call `verify_module_integrity()` directly on the source path followed by `exec bash`, without a staging copy (unlike `openssl-helper.sh`, `session-engine.sh`, providers, hooks, manuals, and completion). A TOCTOU window therefore remains between verification and execution.
 3. **`execute_isolated_hook()` omits `bash -n` `[FACT]`:** unlike providers, the Vault helper, Session Engine, and completion, hooks do not undergo a `bash -n` check before subshell sourcing; moreover, hooks execute only inside `perform_request_once()`, not in `call_api_streaming()`.
 4. **Empty `"$@"` in `CORE_PROVIDER_PIPELINE_EXEC` `[FACT]`:** the `while [ $## -gt 0 ]` loop in `CORE_SETUP_CLI_PARSE` consumes all positional arguments into variables and `ARGS[]`, so the final calls `exec bash "$tui_script" "$@"` and `perform_request_once "$@"` receive an empty `"$@"`.
 5. **Exit code for unknown implicit provider `[FACT]`:** with explicit `builtin:<name>` (`!= groq`), `_resolve_provider_module_path()` fails immediately (`rc=1`). With implicit `<name>` and no `vendor`/`local` file, it returns `embedded|builtin|<name>` and failure occurs later in `validate_provider_interface()` (`rc=17`).
@@ -454,7 +453,7 @@ For strict transparency, the following discrepancies observed directly in the `v
 7. **`--dry-run` behavior with `ensure_run_tmpdir()` and `--chat` `[FACT]`:** under `--dry-run`, the Core skips initial top-level directory creation in `PRECORE_BOOT_DIR_PATH`, yet still runs `ensure_run_tmpdir()` in `PRECORE_RUN_RUNTIME_GLOBALS` (creating and later removing `tmp/run.XXXXXX/`). In addition, the `--dry-run` guard does not block `--dry-run --chat`, which delegates to `tui-repl.sh` if installed.
 8. **Non-strict `JSON_DIAGNOSTICS` and `_extract_notes_section()` `[FACT]`:** invalid `JSON_DIAGNOSTICS` values silently default to `0` (unlike `BASH4LLM_VAULT_ENABLED`/`STREAM_MODE`, which exit `rc=15`). `_extract_notes_section()` checks symlink/type/readability on `core-notes.sh` without calling `validate_path_security()` or `verify_module_integrity()`.
 9. **Intrinsic pure-Bash limits `[FACT]`:** without `openat2`/`O_NOFOLLOW`/`fstat`/`renameat2`, TOCTOU races remain possible against concurrent same-UID/`root` processes, PID reuse and cross-UID `kill -0` `EPERM` in `lockdir`, top-level-only `source` under `set -u`, and `rc=15` with `readonly TMPDIR` (`_run_clean_env`, `rotate_history`, `dry-run` sandbox). `b64decode()` and multi-call `stat` portability details are documented in `COMPATIBILITY.md`.
-10. **Unverifiable items `[NOT_VERIFIABLE]` / `[UNKNOWN]`:** internal implementation of all Extras (including actual compatibility of `gui-py`, `tui-repl.sh`, `session-engine.sh`, and `openssl-helper.sh` on OSes other than Termux), future `Test Suite v2`, and live execution of API calls, Mode A/B streaming, batch, threads, and the `flock` path (see `COMPATIBILITY.md`).
+10. **Unverifiable items `[NOT_VERIFIABLE]` / `[UNKNOWN]`:** internal implementation of all Extras (including actual compatibility of `gui-py`, `tui-repl.sh`, `session-engine.sh`, and `openssl-helper.sh` on OSes other than Termux), and live execution of API calls, Mode A/B streaming, batch, threads, and the `flock` path (see `COMPATIBILITY.md`).
 
 ---
 
@@ -463,7 +462,7 @@ For strict transparency, the following discrepancies observed directly in the `v
 Concise summary for readers coming from the previous specification:
 - **Structure and scope:** internals of extras (`openssl-helper.sh`, `session-engine.sh`) were removed from the Core specification and replaced by the contracts in § 7; the `PROVIDER` block now provides **11 shared `P-NEUTRAL` helpers** (`_b4l_provider_*`).
 - **Security:** `_exec_curl_secure()` uses a `0600` temp file (`-H @"$hdr_file"`) instead of `/dev/fd/3`; the last `eval` was removed (`_restore_trap_no_eval()`); Ed25519 signature verification is always mandatory (`BASH4LLM_REQUIRE_MANIFEST_SIG` removed); `BASH4LLM_IGNORE_SEC_CHECKS` is ignored; `BASH4LLM_AUTH_TOKEN` is unset at startup; added `nlink == 1`, anti-TOCTOU staging copies, `.mf-snap.XXXXXX` snapshots, WSL 2 Tier-1/2 enforcement, Cygwin `acl`/`noacl`/UNC scoping, `_validate_provider_url()`, `dry-run` sandboxing, and 54 `readonly -f` guards.
-- **Removed / replaced subsystems:** removed `manifest_create/add_part/read`, `jq_safe`, `_is_world_writable`, `_locked_history_save`, `make_tmpdir`, `thread_messages_tmp_path`, `B64_WRAP_OPT`, MD5 fallback, and `--run-all-test(s)` (`--test` reserved for Test Suite v2).
+- **Removed / replaced subsystems:** removed `manifest_create/add_part/read`, `jq_safe`, `_is_world_writable`, `_locked_history_save`, `make_tmpdir`, `thread_messages_tmp_path`, `B64_WRAP_OPT`, MD5 fallback, `--run-all-test(s)`, and the `extras/test/` gatekeeper (`--test` is a neutral placeholder returning `rc=15`; repository tests reside in `tests/`).
 - **New flows:** dual Mode A (`20 MiB`) / Mode B (`10 MiB` + `head`/`ghead -c`) streaming, staged `--man`/`--man-it` with secure paging, per-provider `config/provider-url.<prov>`, `history/batch-errors.log` with exit-code ranking, native SML v2.0 validator (`_validate_sml_file`), and `_sanitize_ecma48_utf8`.
 
 ---
