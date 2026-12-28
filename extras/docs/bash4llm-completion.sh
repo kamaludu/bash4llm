@@ -36,7 +36,7 @@ _bash4llm_completions() {
     fi
 
     # Static list of all CLI options accepted by bash4llm Core (v2.9.0.0)
-    # Note: --test is reserved for future Test Suite v2.
+    # Note: --test is a neutral placeholder reserved for future use (rc=15).
     local -a opts=(
         --no-color
         --init-thread
