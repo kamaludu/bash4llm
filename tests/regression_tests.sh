@@ -120,15 +120,9 @@ fi
 TEST_WORK="$( ( umask 077; mktemp -d "${WORK_BASE}/.b4l-reg.XXXXXX" ) )"
 chmod 700 "$TEST_WORK"
 
-_reg_cleanup() {
-  if [ -n "${TEST_WORK:-}" ] && [ ! -L "$TEST_WORK" ] && [ -d "$TEST_WORK" ]; then
-    chmod -R u+rwX -- "$TEST_WORK" 2>/dev/null || true
-    rm -rf -- "$TEST_WORK" 2>/dev/null || true
-  fi
-}
-trap '_reg_cleanup' EXIT
-trap '_reg_cleanup; exit 130' INT
-trap '_reg_cleanup; exit 143' TERM
+trap 'if [ -n "${TEST_WORK:-}" ] && [ ! -L "$TEST_WORK" ] && [ -d "$TEST_WORK" ]; then chmod -R u+rwX -- "$TEST_WORK" 2>/dev/null || true; rm -rf -- "$TEST_WORK" 2>/dev/null || true; fi' EXIT
+trap 'if [ -n "${TEST_WORK:-}" ] && [ ! -L "$TEST_WORK" ] && [ -d "$TEST_WORK" ]; then chmod -R u+rwX -- "$TEST_WORK" 2>/dev/null || true; rm -rf -- "$TEST_WORK" 2>/dev/null || true; fi; exit 130' INT
+trap 'if [ -n "${TEST_WORK:-}" ] && [ ! -L "$TEST_WORK" ] && [ -d "$TEST_WORK" ]; then chmod -R u+rwX -- "$TEST_WORK" 2>/dev/null || true; rm -rf -- "$TEST_WORK" 2>/dev/null || true; fi; exit 143' TERM
 
 # Stub curl fail-closed (difesa in profondità oltre BASH4LLM_SKIP_NETWORK=1)
 STUB_BIN_DIR="${TEST_WORK}/stub-bin"
