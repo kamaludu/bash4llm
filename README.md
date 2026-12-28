@@ -24,7 +24,7 @@ Wrapper in ambiente Bash (`v2.9.0.0`) per l'interfacciamento sicuro con API LLM.
 Il Core del progetto (`./bash4llm`) è un singolo script Bash autonomo basato sulle sole dipendenze di sistema standard (Bash >= 4.0, `printf`, `stat`/`gnustat`/`gstat`, `curl`, `jq >= 1.6`, utilità POSIX/core), senza necessità di compilazione o runtime Python/Node per CLI e TUI.
 
 Compatibilità target: Linux (Debian/Ubuntu/Fedora), macOS (Homebrew Bash >= 4.0; `/bin/bash 3.2` escluso), WSL 2 (solo filesystem Tier-1 `ext4`/`tmpfs` per le directory gestite), Cygwin (`acl`/`noacl`; path UNC `//` rifiutati), Termux (Android), OpenBSD 7.9/8.0 `amd64`, FreeBSD >= 14, NetBSD >= 10, DragonFly BSD. Esclusi: Bash < 4.0, shell non-Bash, MSYS2/MinGW/Git Bash (`rc=15`).
-> **Nota di verifica:** Core `v2.9.0.0` (`post-C3`) verificato empiricamente su **Termux `aarch64` (Bash 5.3.20 / `lockdir`)**; l'esecuzione sugli altri sistemi operativi/architetture target è attualmente qualificata come `[UNKNOWN]`.
+> **Nota di verifica:** Core `v2.9.0.0` (`post-C4`) verificato empiricamente su **Termux `aarch64` (Bash 5.3.20 / `lockdir`)**; l'esecuzione sugli altri sistemi operativi/architetture target è attualmente qualificata come `[UNKNOWN]`.
 
 ---
 
@@ -92,7 +92,7 @@ cd bash4llm
 # 4. Inizializzazione e aggiornamento modelli (richiede API key per il provider attivo)
 ./bash4llm --refresh-models
 ```
-*(Nota: `--install-extras` applica una closed allowlist rispetto a `manifest.sha256` + firma obbligatoria `manifest.sha256.sig`; eventuali file di staging o manutenzione non inclusi nel manifest vanno filtrati prima dell'installazione).*
+*(Nota: `--install-extras` applica una closed allowlist rispetto a `manifest.sha256` + firma obbligatoria `manifest.sha256.sig`; la cartella `extras/` del repository è direttamente installabile senza staging perché lo strumento di generazione/firma risiede in `tools/generate-manifest.sh`).*
 
 Al primo avvio senza variabile d'ambiente impostata, lo script chiederà l'inserimento interattivo della chiave API (input nascosto a schermo).
 
@@ -132,7 +132,7 @@ Uso di un provider secondario:
 
 ## Moduli Aggiuntivi (*Extras*)
 
-Mentre il Core `./bash4llm` usa solo dipendenze di sistema standard (Bash >= 4.0, `jq`, `curl`, `stat`, utilità POSIX/core), la cartella `extras/` estende il runtime con moduli opzionali e *soft dependencies* mirate. Tutti i moduli aderiscono a **Zero-Eval**, isolamento workspace (`BASH4LLM_TMPDIR` / `RUN_TMPDIR`, no `/tmp`) e minimo privilegio (`0700` per directory ed entrypoint runtime `chat/tui-repl.sh`, `gui-py/gui-py.sh`, `security/output-sanitizer.sh`, più `test/*.sh` per futura Suite v2; `0600` per i restanti file regolari).
+Mentre il Core `./bash4llm` usa solo dipendenze di sistema standard (Bash >= 4.0, `jq`, `curl`, `stat`, utilità POSIX/core), la cartella `extras/` estende il runtime con moduli opzionali e *soft dependencies* mirate. Tutti i moduli aderiscono a **Zero-Eval**, isolamento workspace (`BASH4LLM_TMPDIR` / `RUN_TMPDIR`, no `/tmp`) e minimo privilegio (`0700` per directory ed entrypoint runtime `chat/tui-repl.sh`, `gui-py/gui-py.sh`, `security/output-sanitizer.sh`; `0600` per i restanti file regolari).
 
 * **Interfacce Utente Avanzate**:
   * **TUI REPL (`extras/chat/tui-repl.sh`)**: Interfaccia interattiva a schermo intero nativa in Bash 4.0+ con supporto multilingua (`--chat`, `--tui`).
@@ -144,16 +144,16 @@ Mentre il Core `./bash4llm` usa solo dipendenze di sistema standard (Bash >= 4.0
 * **Session Engine Avanzato (`extras/session/session-engine.sh`)**: Caricato dopo staging copy e verifica Ed25519 + SHA-256 (`BASH4LLM_SESSION_ENGINE=on` default) con segmentazione NDJSON, rotazione (`.gz`), deduplicazione, byte-budgeting e cache con TTL.
 * **Hooks e Validazione Semantica (`extras/hooks/sml-gate.sh`)**: Hook isolato attivabile esplicitamente tramite opt-in `BASH4LLM_HOOK_MODULE=sml-gate` (`--validate-sml` attiva la validazione SML v2.0 nativa integrata nel Core).
 * **Autocompletamento Shell e Documentazione Offline (`extras/docs/`)**: `bash4llm-completion.sh` (caricato su `. ./bash4llm` solo dopo verifica Ed25519 + SHA-256), `help.txt`, `core-notes.sh`, `manual-en.txt` (`--man`) e `manual-it.txt` (`--man-it`).
-* **Entrypoint Test Suite v2 (`extras/test/run-all-tests.sh`)**: Flag `--test` riservato all'orchestratore verificato della futura **Test Suite v2** *(la legacy `extras/test/` è attualmente esclusa e le vecchie flag `--run-all-test` / `--run-all-tests` sono state rimosse)*.
+* **Test automatici del repository (`tests/`)**: `tests/smoke.sh` e `tests/regression_tests.sh` verificano il Core offline senza rete. Il flag `--test` resta un segnaposto neutro riservato a uso futuro (`rc=15`); i vecchi flag `--run-all-test` / `--run-all-tests` e il gatekeeper `extras/test/` sono stati rimossi.
 
 ### Integrità della Supply Chain & Manifest
 Il caricamento dei moduli `vendor` segue il modello **Manifest-Authorized** *fail-closed* (`rc=17`): ogni componente deve superare `validate_path_security` (`nlink == 1`), risultare nella *closed allowlist* `extras/manifest.sha256` ed essere autenticato dalla firma **Ed25519** obbligatoria (`manifest.sha256.sig` + `official-ed25519.pub`). I moduli non firmati dall'utente appartengono al dominio `bash4llm.d/local-extras/providers/` (`--provider local:<nome>`).
 
 ```bash
-# Generazione chiave Ed25519 e firma manifest obbligatoria per Core post-C3
-./extras/security/generate-manifest.sh --generate-key
+# Generazione chiave Ed25519 e firma manifest obbligatoria per Core post-C4 (chiave fuori dal repository)
+./tools/generate-manifest.sh --generate-key --key /percorso/fuori-dal-repo/extras-private-key.pem
 # Oppure firma con chiave privata esistente:
-./extras/security/generate-manifest.sh --key /percorso/alla/chiave-privata.pem
+./tools/generate-manifest.sh --key /percorso/fuori-dal-repo/extras-private-key.pem
 ```
 *(Nota: l'opzione `--no-sign-if-missing-key` rigenera i soli checksum locali ma produce un manifest non utilizzabile dal Core `v2.9.0.0` finché non viene firmato con `.sig`).*
 
@@ -267,7 +267,7 @@ L'eseguibile `./bash4llm` integra verifiche continue sul codice e sull'ambiente 
 | `--chat`, `--tui` | No | Avvia l'interfaccia interattiva TUI/REPL. |
 | `--gui`, `--webapp` | No | Avvia l'interfaccia grafica WebApp locale su browser. |
 | `--bootstrap-only` | No | Esegue la fase di avvio e verifiche filesystem, poi termina. |
-| `--test` | No | Invoca l'orchestratore verificato Ed25519 in `extras/test/run-all-tests.sh` (riservato alla futura Test Suite v2). |
+| `--test` | No | Segnaposto neutro riservato a uso futuro (`rc=15`). I test del repository risiedono in `tests/`. |
 
 ### Configurazione, manutenzione e documentazione
 | Flag | Argomento | Descrizione |
@@ -288,10 +288,7 @@ L'eseguibile `./bash4llm` integra verifiche continue sul codice e sull'ambiente 
 | `--install-extras [dir]`, `--install-extra [dir]`, `--install-extras=<dir>`, `--install-extra=<dir>` | Opzionale | Installa gli extras in `bash4llm.d/extras/` con verifica Ed25519 e closed allowlist (default: `./extras`). |
 | `-h`, `--help` | No | Mostra l'aiuto in linea (`help.txt`). |
 | `--man` | No | Mostra il manuale utente inglese (`manual-en.txt`) previa verifica Ed25519 (paginato con `less` `LESSSECURE=1` su TTY o `cat`). |
-| `--man-it` | No | Mostra il manuale utente italiano (`manual-it.txt`) previa verifica Ed25519 (nessun fallback tra lingue se assente). | | Opzionale | Stampa a schermo il percorso del file di modello per il provider. |
-| `--version` | No | Mostra la versione dello script. |
-| `--install-extras` | Opzionale | Installa l'intero pacchetto degli extras in bash4llm.d/extras/ con verifica di integrità. Come argomento opzionale accetta il percorso della cartella sorgente. |
-| `-h`, `--help` | No | Mostra l'aiuto in linea. |
+| `--man-it` | No | Mostra il manuale utente italiano (`manual-it.txt`) previa verifica Ed25519 (nessun fallback tra lingue se assente). |
 
 ---
 

@@ -93,7 +93,7 @@ Additional modules (`gemini`, `huggingface`, `mistral`, `openrouter` providers, 
 
 #### Installer Security Mechanisms:
 1. **Ed25519 Signature, SHA-256, and Closed Allowlist Verification**: The installer copies into a staging directory inside `bash4llm.d/` and enforces a valid **Ed25519** signature (`manifest.sha256.sig` + `official-ed25519.pub`), SHA-256 match for every module, and zero unlisted files relative to `extras/manifest.sha256` (closed allowlist). Any violation halts installation atomically (`rc=17`, `BASH4LLM_ERR_SEC`) before swapping the destination.
-2. **Principle of Least Privilege and Filesystem Permissions**: Strictly after cryptographic verification succeeds, directories receive `0700` and regular files receive `0600`. The executable bit (`0700`) is granted exclusively to `security/output-sanitizer.sh`, `chat/tui-repl.sh`, `gui-py/gui-py.sh`, and any `test/*.sh` scripts for the upcoming Test Suite v2.
+2. **Principle of Least Privilege and Filesystem Permissions**: Strictly after cryptographic verification succeeds, directories receive `0700` and regular files receive `0600`. The executable bit (`0700`) is granted exclusively to `security/output-sanitizer.sh`, `chat/tui-repl.sh`, and `gui-py/gui-py.sh`.
 3. **Symlink, Special-File, and Hardlink Rejection**: The installer rejects symlinks, non-regular files, control characters/`\` in paths, and metadata with `nlink != 1`; the destination must reside strictly inside `BASH4LLM_DIR` without colliding with other managed subdirectories.
 
 ---
@@ -165,8 +165,7 @@ bash4llm.d/
     ├── docs/                              # Documentation (core-notes.sh, help.txt, manual-en.txt, manual-it.txt, bash4llm-completion.sh)
     ├── providers/                         # Vendor providers (gemini.sh, huggingface.sh, mistral.sh, openrouter.sh)
     ├── session/                           # Advanced session manager (session-engine.sh)
-    ├── templates/                         # Bundled templates (sml.txt)
-    └── test/                              # Reserved for upcoming Test Suite v2 (--test, currently excluded)
+    └── templates/                         # Bundled templates (sml.txt)
 ```
 
 ---

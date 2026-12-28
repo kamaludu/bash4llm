@@ -8,7 +8,7 @@ Questo documento descrive il modello di minaccia, le assunzioni del filesystem, 
 
 ## 1. Versioni supportate
 
-La manutenzione e il rilascio di patch di sicurezza vengono forniti esclusivamente per l'ultima versione stabile presente sul ramo `main` del repository (attualmente Core **`v2.9.0.0`** / checkpoint `post-C3`).
+La manutenzione e il rilascio di patch di sicurezza vengono forniti esclusivamente per l'ultima versione stabile presente sul ramo `main` del repository (attualmente Core **`v2.9.0.0`** / checkpoint `post-C4`).
 
 ---
 
@@ -37,19 +37,19 @@ Il runtime presuppone che:
 ## 3. Mitigazioni di sicurezza integrate
 
 ### Redazione credenziali (`argv`), ambiente pulito (`_run_clean_env`) e HTTPS rigoroso
-Tutte le chiamate HTTP sono convogliate in `_exec_curl_secure()`. Le chiavi API e gli header autorizzativi vengono scritti esclusivamente in un file temporaneo privato `0600` (`hdr_file` dentro `RUN_TMPDIR`/`BASH4LLM_TMPDIR`), passati a `curl` via `-H @"$hdr_file"` dentro un subshell ripulito (`_run_clean_env`, che rimuove le variabili non whitelisted e chiude i file descriptor `3` e `8`), ed eliminati subito dopo la richiesta; le credenziali **non compaiono mai in `argv`** (`ps aux` / `/proc/<pid>/cmdline`). Gli URL vengono validati da `_validate_provider_url()` imponendo `--max-redirs 0` e `--proto '=https'` (HTTP è consentito solo su loopback con `BASH4LLM_ALLOW_INSECURE_LOOPBACK=1`). All'avvio `BASH4LLM_AUTH_TOKEN` e le variabili ad alto rischio (`BASH_ENV`, `ENV`, `CDPATH`, `GLOBIGNORE`, `PS4`, ecc.) vengono rimosse tramite `unset`, e i file temporanei di chiave/vault non vengono esportati (`export -n`).
+Tutte le chiamate HTTP sono convogliate in `_exec_curl_secure()`. Le chiavi API e gli header autorizzativi vengono scritti esclusivamente in un file temporaneo privato `0600` (`hdr_file` dentro `RUN_TMPDIR`/`BASH4LLM_TMPDIR`), passati a `curl` via `-H @"$hdr_file"` dentro un subshell ripulito (`_run_clean_env`, che rimuove le variabili non whitelisted e chiude i file descriptor `3` e `8`), ed eliminati subito dopo la richiesta; le credenziali **non compaiono mai in `argv`** (`ps aux` / `/proc/<pid>/cmdline`). Gli URL vengono validati da `_validate_provider_url()` imponendo `--max-redirs 0` e `--proto '=https'` (HTTP è consentito solo su loopback con `BASH4LLM_ALLOW_INSECURE_LOOPBACK=1`). All'avvio `BASH4LLM_AUTH_TOKEN` e le variabili ad alto rischio (`BASH_ENV`, `ENV`, `CDPATH`, `GLOBIGNORE`, `PS4`, ecc.) vengono rimosse tramite `unset`, e le variabili di chiave/vault non vengono esportate (`export -n`).
 
 ### Prevenzione della Remote Code Execution (RCE)
 Bash4LLM⁺ non valuta né esegue mai l'output testuale restituito dai modelli all'interno della shell. Nei moduli esterni l'uso della WebApp GUI applica inoltre `Content-Security-Policy: default-src 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, validazione Host/Origin/`Sec-Fetch-Site`/CSRF, zero `innerHTML` in `app.js`, blocco dell'option-injection sui parametri CLI e passaggio dei segreti al Core su `stdin` delimitati da NUL.
 
 ### Zero-Eval Integrale (`_restore_trap_no_eval`)
-In conformità all'invariante **[INV-3]**, il Core non contiene alcun costrutto `eval`: anche il ripristino dei signal handler avviene senza `eval` tramite `_restore_trap_no_eval()`. Il caricamento degli hook (`execute_isolated_hook`) e dei documenti (`_extract_notes_section`) impiega parser deterministici basati su whitelist e AWK.
+In conformità all'invariante **[INV-5]**, il Core non contiene alcun costrutto `eval`: anche il ripristino dei signal handler avviene senza `eval` tramite `_restore_trap_no_eval()`. Il caricamento degli hook (`execute_isolated_hook`) e dei documenti (`_extract_notes_section`) impiega parser deterministici basati su whitelist e AWK.
 
 ### Isolamento dei file temporanei e divieto di runtime in `/tmp`
 Tutti i dati applicativi, payload, header e risposte risiedono esclusivamente sotto `BASH4LLM_TMPDIR` / `RUN_TMPDIR` dentro `bash4llm.d/tmp/` (`0700` per directory, `0600` per file, `umask 077`); `_tmpf` e la validazione di avvio vietano `/tmp`, `/var/tmp`, `/dev/shm`, `/private/tmp`, `/data/local/tmp` e `$PREFIX/tmp` tramite `_is_forbidden_tmp_root()`. *(A livello di boot iniziale prima dell'uso applicativo, le sole probe stateless `_probe_mktemp_dir`/`_probe_stat_candidate` possono verificare la capacità di `mktemp -d` e `stat` creando ed eliminando subito una directory vuota `0700`)*.
 
 ### Caricamento isolato, snapshot Ed25519 obbligatorio e whitelist (Fail-Closed)
-Tutti gli artefatti `vendor` in `extras/` (provider, hook, `openssl-helper.sh`, `session-engine.sh`, `bash4llm-completion.sh`, `manual-*.txt`, `gui-py.sh`, `tui-repl.sh`, `run-all-tests.sh`) vengono copiati in staging senza seguire symlink tramite `_safe_copy_regular_file()` e verificati da `verify_module_integrity()`:
+Tutti gli artefatti `vendor` in `extras/` vengono verificati da `verify_module_integrity()`: i moduli caricati/letti (provider, hook, `openssl-helper.sh`, `session-engine.sh`, `bash4llm-completion.sh`, `manual-*.txt`) vengono prima copiati in staging senza seguire symlink tramite `_safe_copy_regular_file()`, mentre gli entrypoint delegati via `exec bash` (`gui-py.sh`, `tui-repl.sh`) vengono verificati *in-place* prima di `exec`:
 1. Controllo `validate_path_security()` su percorso, UID, permessi, symlink e `nlink == 1`.
 2. Snapshot di `manifest.sha256`, `manifest.sha256.sig` e `official-ed25519.pub` in `BASH4LLM_TMPDIR`, verifica **sempre obbligatoria** della firma **Ed25519** (`_verify_manifest_signature` con OpenSSL `pkeyutl -rawin` o `ssh-keygen -Y verify`) e confronto SHA-256 univoco.
 3. Per i provider esterni: controllo del contratto API (`BASH4LLM_SUPPORTED_PROVIDER_API=1`), rimozione delle variabili segrete (`_strip_secret_vars`) in subshell isolato e filtro whitelist delle funzioni esportate tramite `comm -13` (prevenzione *function hijacking*).

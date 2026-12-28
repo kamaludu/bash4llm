@@ -2224,7 +2224,7 @@ _verify_manifest_signature() {
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
 
-  # Mandatory detached Ed25519 signature and public key (D10 fail-closed)
+  # Mandatory detached Ed25519 signature and public key (fail-closed)
   if [ ! -f "$sig_file" ] || [ ! -r "$sig_file" ]; then
     log_error "SEC" "POLICY VIOLATION: Mandatory manifest signature missing or unreadable: $sig_file"
     return "${BASH4LLM_ERR_SEC:-17}"
@@ -2309,10 +2309,10 @@ ensure_api_key_for_provider() {
     env_key_found="${!envvar:-}"
   fi
 
-  # 1. Secure Key Vault Lookup (B-05a fail-closed 17, B-17 PBKDF2 mandatory)
+  # 1. Secure Key Vault Lookup (fail-closed rc=17, PBKDF2 mandatory)
   if [ "${BASH4LLM_OPENSSL_ACTIVE:-0}" -eq 1 ] && vault_exists; then
     if [ "${_BASH4LLM_VAULT_PBKDF2:-0}" -ne 1 ]; then
-      log_error "SEC" "POLICY VIOLATION: OpenSSL PBKDF2 support is missing; Vault operations are blocked without legacy fallback (B-17)."
+      log_error "SEC" "POLICY VIOLATION: OpenSSL PBKDF2 support is missing; Vault operations are blocked without legacy fallback."
       return "${BASH4LLM_ERR_SEC:-17}"
     fi
     if [ -z "${BASH4LLM_DECRYPTED_VAULT_JSON:-}" ]; then
@@ -2322,14 +2322,14 @@ ensure_api_key_for_provider() {
       export -n BASH4LLM_DECRYPTED_VAULT_JSON 2>/dev/null || true
       if [ "$_vl_rc" -ne 0 ]; then
         BASH4LLM_DECRYPTED_VAULT_JSON=""
-        log_error "SEC" "Vault load/authentication failed (rc=${_vl_rc}); aborting fail-closed (B-05a)."
+        log_error "SEC" "Vault load/authentication failed (rc=${_vl_rc}); aborting fail-closed."
         return "${BASH4LLM_ERR_SEC:-17}"
       fi
     fi
 
     if [ -z "${BASH4LLM_DECRYPTED_VAULT_JSON:-}" ] || ! printf '%s' "${BASH4LLM_DECRYPTED_VAULT_JSON}" | _run_clean_env jq -e 'type == "object"' >/dev/null 2>&1; then
       BASH4LLM_DECRYPTED_VAULT_JSON=""
-      log_error "SEC" "Vault returned empty or invalid JSON object; aborting fail-closed (B-05a)."
+      log_error "SEC" "Vault returned empty or invalid JSON object; aborting fail-closed."
       return "${BASH4LLM_ERR_SEC:-17}"
     fi
 
@@ -2842,7 +2842,7 @@ if [ "${_b4l_is_install_extras:-0}" -ne 1 ] && [ "$BASH4LLM_VAULT_ENABLED" -eq 1
       log_error "SEC" "Refusing to load unsafe or unreadable OpenSSL helper module: $_BASH4LLM_OPENSSL_HELPER"
       if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_SEC:-17}"; else return "${BASH4LLM_ERR_SEC:-17}"; fi
     fi
-    # Stage and verify module integrity (path security, Ed25519 manifest signature, SHA-256) before sourcing (D10/B-11 fail-closed)
+    # Stage and verify module integrity (path security, Ed25519 manifest signature, SHA-256) before sourcing (fail-closed)
     if ! validate_path_security "$_BASH4LLM_OPENSSL_HELPER"; then
       log_error "SEC" "Path security check failed for OpenSSL helper module: $_BASH4LLM_OPENSSL_HELPER"
       if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit "${BASH4LLM_ERR_SEC:-17}"; else return "${BASH4LLM_ERR_SEC:-17}"; fi
@@ -3012,7 +3012,7 @@ resolve_provider_url() {
 
   if [ -n "${BASH4LLM_API_URL:-}" ]; then
     if ! _validate_provider_url "$BASH4LLM_API_URL"; then
-      log_error "SEC" "Rejected disallowed provider URL from BASH4LLM_API_URL (D1)"
+      log_error "SEC" "Rejected disallowed provider URL from BASH4LLM_API_URL"
       return "${BASH4LLM_ERR_SEC:-17}"
     fi
     BASH4LLM_PROVIDER_URL="${BASH4LLM_API_URL}"
@@ -3021,7 +3021,7 @@ resolve_provider_url() {
   fi
   if [ -n "${BASH4LLM_PROVIDER_URL:-}" ]; then
     if ! _validate_provider_url "$BASH4LLM_PROVIDER_URL"; then
-      log_error "SEC" "Rejected disallowed provider URL from BASH4LLM_PROVIDER_URL (D1)"
+      log_error "SEC" "Rejected disallowed provider URL from BASH4LLM_PROVIDER_URL"
       return "${BASH4LLM_ERR_SEC:-17}"
     fi
     return 0
@@ -3036,7 +3036,7 @@ resolve_provider_url() {
       prov_val="$(sed -n '1p' "$prov_file" 2>/dev/null | awk '{$1=$1;print}')"
       if [ -n "$prov_val" ]; then
         if ! _validate_provider_url "$prov_val"; then
-          log_error "SEC" "Rejected disallowed provider URL from provider-url file (D1)"
+          log_error "SEC" "Rejected disallowed provider URL from provider-url file"
           return "${BASH4LLM_ERR_SEC:-17}"
         fi
         BASH4LLM_PROVIDER_URL="$prov_val"
@@ -4259,7 +4259,7 @@ EOF
 
   PROVIDER_MODULE_PATH="$resolved_path"
 
-  # Reject symlink, non-regular, unreadable, or insecure source path BEFORE staging copy (D7b/INV-4b)
+  # Reject symlink, non-regular, unreadable, or insecure source path BEFORE staging copy
   if [ -L "$PROVIDER_MODULE_PATH" ] || [ ! -f "$PROVIDER_MODULE_PATH" ] || [ ! -r "$PROVIDER_MODULE_PATH" ]; then
     log_error "SEC" "Unsafe, non-regular, or unreadable ${resolved_domain} provider module: $PROVIDER_MODULE_PATH"
     _provider_env_restore
@@ -4643,7 +4643,7 @@ save_to_history() {
 }
 #--1<---[ /SECTION: PRECORE_RUN_HISTORY ]--->1--
 #--2<---[ SECTION: PRECORE_RUN_MANIFEST ]--->2--
-# (Removed unused manifest_create/manifest_add_part/manifest_read helpers in C2a)
+# (Removed unused legacy manifest_create/manifest_add_part/manifest_read helpers)
 #--2<---[ /SECTION: PRECORE_RUN_MANIFEST ]--->2--
 
 #--3<---[ SECTION: PRECORE_RUN_UTIL_HELPERS ]--->3--
@@ -4658,7 +4658,7 @@ anonymize_thread_id() {
     return 0
   fi
 
-  # ADD-01: Validate raw thread ID BEFORE anonymization/hashing
+  # Validate raw thread ID BEFORE anonymization/hashing
   if ! thread_validate_id "$raw_id"; then
     log_error "THREAD" "Invalid thread ID rejected before hashing (allowed: [A-Za-z0-9._-]{1,128}, not . or ..)"
     if [ "${BASH_SOURCE[0]}" = "$0" ]; then
@@ -4675,7 +4675,7 @@ anonymize_thread_id() {
     return 0
   fi
 
-  # B-04.1 / B-04.3: SHA-256 only, checked on-demand (MD5 fallback removed)
+  # SHA-256 only, checked on-demand (MD5 fallback removed)
   local digest="" hash_bin=""
   if hash_bin="$(type -P sha256sum 2>/dev/null)" && [ -n "$hash_bin" ]; then
     digest="$(printf '%s' "$raw_id" | _run_clean_env "$hash_bin" 2>/dev/null | _run_clean_env awk '{print $1}')" || digest=""
@@ -4684,7 +4684,7 @@ anonymize_thread_id() {
   elif hash_bin="$(type -P shasum 2>/dev/null)" && [ -n "$hash_bin" ]; then
     digest="$(printf '%s' "$raw_id" | _run_clean_env "$hash_bin" -a 256 2>/dev/null | _run_clean_env awk '{print $1}')" || digest=""
   else
-    log_error "SEC" "No SHA-256 hashing utility (sha256sum/openssl/shasum) found in PATH (B-04.1/B-04.3)."
+    log_error "SEC" "No SHA-256 hashing utility (sha256sum/openssl/shasum) found in PATH."
     if [ "${BASH_SOURCE[0]}" = "$0" ]; then
       exit "${BASH4LLM_ERR_SEC:-17}"
     else
@@ -4751,7 +4751,7 @@ execute_isolated_hook() {
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
 
-  # 2. Staging copy (reduces post-copy TOCTOU window; does not eliminate pre-copy kernel race without openat2) + Ed25519 manifest signature and SHA-256 check (D10 fail-closed)
+  # 2. Staging copy (reduces post-copy TOCTOU window; does not eliminate pre-copy kernel race without openat2) + Ed25519 manifest signature and SHA-256 check (fail-closed)
   local staged_hook=""
   staged_hook="$(_tmpf file "$BASH4LLM_TMPDIR" "staged.hook.${module_name}" 2>/dev/null)" || return "${BASH4LLM_ERR_TMP:-15}"
   if ! _safe_copy_regular_file "$hook_file" "$staged_hook" || [ -L "$staged_hook" ] || [ ! -f "$staged_hook" ]; then
@@ -4953,7 +4953,7 @@ check_local_rate_limit() {
   fi
   local tid="${SAFE_THREAD_ID:-}"
   if [ -z "$tid" ]; then
-    log_error "TMP" "BASH4LLM_RATE_LIMIT=${limit} requires --thread (B-03)"
+    log_error "TMP" "BASH4LLM_RATE_LIMIT=${limit} requires --thread"
     return "${BASH4LLM_ERR_TMP:-15}"
   fi
   if [[ ! "$tid" =~ ^[a-zA-Z0-9._-]+$ ]]; then
@@ -6088,7 +6088,7 @@ _validate_runtime_params() {
 # --------------------------------------------------
 # Function: _exec_curl_secure
 # Purpose: Authoritative Code Path for all Network Calls
-# Invariants: [INV-1] No Secret Exposure in argv | [INV-2] Isolated Storage
+# Invariants: No Secret Exposure in argv | Isolated Storage
 # --------------------------------------------------
 if ! _is_readonly_func _exec_curl_secure; then
 _exec_curl_secure() {
@@ -6103,7 +6103,7 @@ _exec_curl_secure() {
 
   [ -n "$url" ] || return "$BASH4LLM_ERR_API"
   if ! _validate_provider_url "$url"; then
-    log_error "SEC" "Blocked outbound request to disallowed URL (D1)"
+    log_error "SEC" "Blocked outbound request to disallowed URL"
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
   local proto_opt='=https'
@@ -6160,10 +6160,10 @@ _exec_curl_secure() {
     fi
   fi
 
-  # Enforce D1 invariants after any caller-supplied options
+  # Enforce URL/protocol/redirect invariants after any caller-supplied options
   cmd+=(--max-redirs 0 --proto "$proto_opt" --proto-redir '=https' -- "$url")
 
-  # 3. Single Execution Path (clean subshell without secret env vars - B-19.1 / 5a.1)
+  # 3. Single Execution Path (clean subshell without secret env vars)
   if [ -n "$err_file" ]; then
     _run_clean_env "${cmd[@]}" < /dev/null 2>"$err_file"
     rc=$?
@@ -8246,7 +8246,7 @@ END {
 finalize_and_output() {
   local mode="${1:-}" text="${2:-}"
   
-  # Always run native stateful ECMA-48 / RFC 3629 / C1 / Bidi sanitizer (B-4).
+  # Always run native stateful ECMA-48 / RFC 3629 / C1 / Bidi sanitizer.
   # Redesigned output-sanitizer.sh will attach strictly as an opt-in post-filter, never replacing Core.
   if is_truthy "${SANITIZE_OUTPUT:-0}"; then
     if ! text="$(printf '%s' "$text" | _sanitize_ecma48_utf8)"; then
@@ -8391,7 +8391,7 @@ _validate_sml_file() {
   if [ "${san_sz:-0}" -ne "${orig_sz:-0}" ]; then
     return 1
   fi
-  # Policy SML (B-05b): CRLF (\r\n) line endings are tolerated and normalized per line
+  # Policy SML: CRLF (\r\n) line endings are tolerated and normalized per line
   # via sub(cr "$", ""); lone trailing CR and mid-line CR remain rejected fail-closed.
   if [ "$(_run_clean_env tail -c 1 "$file" 2>/dev/null || true)" = "$(printf '\015')" ]; then
     return 1
@@ -8450,7 +8450,7 @@ perform_request_once() {
 
   acquire_thread_lock || return $?
 
-  # Explicit opt-in pre-execution hook only (B-2: no implicit hook loading)
+  # Explicit opt-in pre-execution hook only (no implicit hook loading)
   if [ -n "$_hook_mod" ]; then
     execute_isolated_hook "pre" "$_hook_mod" "$@"
     local pre_status=$?
@@ -8539,7 +8539,7 @@ perform_request_once() {
         return "$BASH4LLM_ERR_API"
       fi
 
-      # SYNTAX & SML VALIDATION ENGINE (Executed BEFORE dry-run early exit; parity with Mode B / B-13.1)
+      # SYNTAX & SML VALIDATION ENGINE (Executed BEFORE dry-run early exit; parity with Mode B)
       if is_truthy "${VALIDATE_SML:-0}" || [ -n "${VALIDATE_REGEX:-}" ]; then
         local val_raw="" val_buf=""
         val_raw="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" val.raw 2>/dev/null)" || { release_thread_lock; return "${BASH4LLM_ERR_TMP:-15}"; }
@@ -8641,7 +8641,7 @@ perform_request_once() {
         fi
       fi
 
-      # Explicit opt-in post-execution hook on transaction success (B-2 / C-06)
+      # Explicit opt-in post-execution hook on transaction success
       local post_status=0 _hook_http="${_B4L_LAST_HTTP_CODE:-0}"
       [ "$_hook_http" -eq 0 ] && _hook_http="${http_code_fallback:-200}"
       if [ -n "$_hook_mod" ]; then
@@ -8694,7 +8694,7 @@ perform_request_once() {
           fi
         fi
         
-        # Explicit opt-in post-execution hook on non-retryable API failure (B-2 / C-06)
+        # Explicit opt-in post-execution hook on non-retryable API failure
         local post_status=0
         if [ -n "$_hook_mod" ]; then
           execute_isolated_hook "post" "$_hook_mod" "ERROR" "$rc" "${_B4L_LAST_HTTP_CODE:-0}" || post_status=$?
@@ -8743,7 +8743,7 @@ perform_request_once() {
     fi
   done
 
-  # Explicit opt-in post-execution hook if all transaction attempts failed (B-2 / C-06)
+  # Explicit opt-in post-execution hook if all transaction attempts failed
   local post_status=0
   if [ -n "$_hook_mod" ]; then
     execute_isolated_hook "post" "$_hook_mod" "ERROR" "$rc" "${_B4L_LAST_HTTP_CODE:-0}" || post_status=$?
@@ -9130,7 +9130,7 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
 
   if [ "${BASH4LLM_OPENSSL_ACTIVE:-0}" -eq 1 ] && vault_exists && [ -t 0 ]; then
     if [ "${_BASH4LLM_VAULT_PBKDF2:-0}" -ne 1 ]; then
-      log_error "SEC" "POLICY VIOLATION: OpenSSL PBKDF2 support is missing; Vault session unlock blocked (B-17)."
+      log_error "SEC" "POLICY VIOLATION: OpenSSL PBKDF2 support is missing; Vault session unlock blocked."
       _cleanup_sourced_env
       return "${BASH4LLM_ERR_SEC:-17}" 2>/dev/null || exit "${BASH4LLM_ERR_SEC:-17}"
     fi
@@ -9163,7 +9163,7 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
     fi
   fi
 
-  # Auto-load shell completion script via staging copy (D7c Model A / D10 / T7b)
+  # Auto-load shell completion script via staging copy
   _comp_extras_base="${BASH4LLM_EXTRAS_DIR:-}"
   _comp_extras_base="${_comp_extras_base%/}"
   if [ -n "$_comp_extras_base" ]; then
@@ -9395,7 +9395,7 @@ while [ $# -gt 0 ]; do
         exit "${BASH4LLM_ERR_SEC:-17}"
       fi
 
-      # 2. Strict Path Security, Ed25519 Signature & SHA-256 Enforcement (D10/INV-4a)
+      # 2. Strict Path Security, Ed25519 Signature & SHA-256 Enforcement
       if ! verify_module_integrity "$gui_script" "vendor" "gui-py/gui-py.sh"; then
         log_error "SEC" "GUI launcher failed integrity or Ed25519 signature check: $gui_script"
         exit "${BASH4LLM_ERR_SEC:-17}"
@@ -9519,19 +9519,19 @@ done
 
 _validate_runtime_params || exit $?
 
-# Enforce B-07: forbid combining --json-input / JSON_INPUT with --thread / THREAD_ID
+# Forbid combining --json-input / JSON_INPUT with --thread / THREAD_ID
 if [ -n "${THREAD_ID:-}" ] && { [ "${JSON_INPUT_CLI_SET:-0}" -eq 1 ] || [ -n "${JSON_INPUT:-}" ]; }; then
   log_error "TMP" "Options --json-input and --thread cannot be combined"
   exit "${BASH4LLM_ERR_TMP:-15}"
 fi
 
-# Enforce ADV-3.1: forbid combining --json-input / JSON_INPUT with --batch / BATCH_FILE
+# Forbid combining --json-input / JSON_INPUT with --batch / BATCH_FILE
 if [ -n "${BATCH_FILE:-}" ] && { [ "${JSON_INPUT_CLI_SET:-0}" -eq 1 ] || [ "${JSON_INPUT_FROM_STDIN:-0}" -eq 1 ] || [ -n "${JSON_INPUT:-}" ]; }; then
   log_error "TMP" "Options --json-input and --batch cannot be combined"
   exit "${BASH4LLM_ERR_TMP:-15}"
 fi
 
-# Enforce D2 (INT-06a): reject --stream combined with --json or --pretty (CLI, env, or config FORMAT)
+# Reject --stream combined with --json or --pretty (CLI, env, or config FORMAT)
 _check_stream_output_conflict() {
   is_truthy "${STREAM_MODE:-0}" || return 0
   local _eff_mode="${OUTPUT_MODE:-text}"
@@ -9569,7 +9569,7 @@ _check_stream_output_conflict() {
 }
 _check_stream_output_conflict
 
-# Enforce D5 (INT-10a): reject --dry-run combined with --validate-* or persistent commands
+# Reject --dry-run combined with --validate-* or persistent commands
 if is_truthy "${DRY_RUN:-0}"; then
   if is_truthy "${VALIDATE_SML:-0}" || [ "${VALIDATE_REGEX_CLI_SET:-0}" -eq 1 ] || [ -n "${VALIDATE_REGEX:-}" ]; then
     log_error "TMP" "Option --dry-run cannot be combined with --validate-sml or --validate-regex"
@@ -9598,7 +9598,7 @@ if is_truthy "${DRY_RUN:-0}"; then
   fi
 fi
 
-# Enforce D-08 (1A-ondemand / DEC-01): fail fast before Vault, provider persistence, locks,
+# Fail fast before Vault, provider persistence, locks,
 # rate-limit, and streaming temp files when Mode B streaming is requested without head/ghead -c.
 if is_truthy "${STREAM_MODE:-0}" && { is_truthy "${VALIDATE_SML:-0}" || [ -n "${VALIDATE_REGEX:-}" ]; } && ! _has_head_c_bin; then
   if [ "${VAULT_CLI:-0}" -ne 1 ] && \
@@ -9625,7 +9625,7 @@ fi
 if [ "${VAULT_CLI:-0}" -eq 1 ]; then
   if [ "${BASH4LLM_OPENSSL_ACTIVE:-0}" -eq 1 ]; then
     if [ "${_BASH4LLM_VAULT_PBKDF2:-0}" -ne 1 ]; then
-      log_error "SEC" "POLICY VIOLATION: OpenSSL PBKDF2 support is missing; all Vault operations are blocked without legacy fallback (B-17)."
+      log_error "SEC" "POLICY VIOLATION: OpenSSL PBKDF2 support is missing; all Vault operations are blocked without legacy fallback."
       exit "${BASH4LLM_ERR_SEC:-17}"
     fi
     ensure_run_tmpdir || exit "$BASH4LLM_ERR_TMP"
@@ -9969,7 +9969,7 @@ if is_truthy "${INSTALL_EXTRAS:-0}"; then
     log_error "SEC" "Extras destination is invalid, contains '..', or resides in a forbidden temp root: ${DEST_DIR}"
     exit "${BASH4LLM_ERR_SEC:-17}"
   fi
-  # Policy 5A: --install-extras writes strictly inside BASH4LLM_DIR (external read-only stays allowed).
+  # --install-extras writes strictly inside BASH4LLM_DIR (external read-only stays allowed).
   case "$DEST_CANON" in
     "${B4L_DIR_CANON}/"*) ;;
     *)
@@ -10088,7 +10088,7 @@ if is_truthy "${INSTALL_EXTRAS:-0}"; then
     fi
   done
 
-  # 2. Stage copy inside DEST_PARENT (same FS for atomic swap; D9 compliant)
+  # 2. Stage copy inside DEST_PARENT (same FS for atomic swap)
   safe_mkdir "$DEST_PARENT" 700
   DEST_BASE="$(cd "$DEST_PARENT" >/dev/null 2>&1 && pwd -P)/${DEST_DIR##*/}"
   stage_dir="$("$_ie_mktemp" -d "${DEST_PARENT}/.extras-stage.XXXXXX" 2>/dev/null || true)"
@@ -10141,7 +10141,7 @@ if is_truthy "${INSTALL_EXTRAS:-0}"; then
   done < <("$_ie_find" "$stage_dir" -print0 2>/dev/null)
   if [ "$_ie_has_lc" -eq 1 ]; then LC_ALL="$_ie_old_lc"; else unset LC_ALL 2>/dev/null || true; fi
 
-  # 3. Verify Ed25519 signature, manifest syntax, SHA-256 digests, and closed allowlist (D10/INT-14)
+  # 3. Verify Ed25519 signature, manifest syntax, SHA-256 digests, and closed allowlist
   if ! (
     export BASH4LLM_EXTRAS_DIR="$stage_dir"
     export LC_ALL=C
@@ -10629,7 +10629,7 @@ if ! ensure_run_tmpdir; then
   exit "$BASH4LLM_ERR_TMP"
 fi
 
-# Structurally resolve and validate the provider URL before model resolution and request flow (D1)
+# Structurally resolve and validate the provider URL before model resolution and request flow
 _b4l_url_rc=0
 resolve_provider_url "${PROVIDER:-}" >/dev/null || _b4l_url_rc=$?
 if [ "$_b4l_url_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then

@@ -45,8 +45,9 @@
 * **Ranking dei Codici d'Uscita in Modalità Batch (`_batch_exit_rank`)**: Se durante l'esecuzione di `--batch` si verificano errori eterogenei, il Core restituisce deterministicamente il codice a gravità maggiore ($17 > 15 > 10 > 11 > 16 > 12 > 13 > 14 > 0$) e registra ogni fallimento atomico in `history/batch-errors.log`.
 * **Sandboxing Isolato per `--dry-run`**: La simulazione di `buildpayload_*` viene isolata in una sandbox temporanea effimera ripulita da chiavi e certificati (`*vault*`, `*.enc`, `*.dat`, `*.key`), con verifica del perimetro prima di promuovere il payload.
 
-### Riorganizzazione Test Suite
-* **Transizione verso Test Suite v2**: Rimossi i vecchi flag CLI `--run-all-test` e `--run-all-tests` (C-07); conservato il flag **`--test`** riservato all'orchestratore verificato della futura Test Suite v2 (la cartella legacy `extras/test/` è esclusa dal bundle distribuito).
+### Riorganizzazione Test Suite e Tooling
+* **Rimozione gatekeeper `extras/test/` e suite del repository (`tests/`)**: Rimossi i vecchi flag CLI `--run-all-test` / `--run-all-tests` (C-07) e il gatekeeper verso `extras/test/run-all-tests.sh` (`post-C4`). Il flag **`--test`** resta un segnaposto neutro riservato a uso futuro (`rc=15`); i test automatici offline del repository risiedono in `tests/smoke.sh` e `tests/regression_tests.sh`.
+* **Ricollocazione generatore manifest (`tools/generate-manifest.sh`)**: Spostato fuori da `extras/` in `tools/` così `extras/` resta un bundle runtime puro direttamente installabile con `./bash4llm --install-extras ./extras` senza staging.
 
 ---
 
@@ -86,8 +87,9 @@
 * **Batch Exit Code Ranking (`_batch_exit_rank`)**: When `--batch` encounters heterogeneous failures, Core deterministically returns the highest-severity exit code ($17 > 15 > 10 > 11 > 16 > 12 > 13 > 14 > 0$) and appends structured error entries to `history/batch-errors.log`.
 * **Isolated Sandboxing for `--dry-run`**: Execution of `buildpayload_*` is sandboxed within a temporary mock directory stripped of secret files (`*vault*`, `*.enc`, `*.dat`, `*.key`), validating path containment prior to payload promotion.
 
-### Test Suite Reorganization
-* **Transition to Test Suite v2**: Removed legacy CLI flags `--run-all-test` and `--run-all-tests` (C-07); retained **`--test`** reserved for the verified orchestrator of the upcoming Test Suite v2 (legacy `extras/test/` directory excluded from deployed extras bundle).
+### Test Suite & Tooling Reorganization
+* **Removal of `extras/test/` gatekeeper and repository suite (`tests/`)**: Removed legacy CLI flags `--run-all-test` / `--run-all-tests` (C-07) and the gatekeeper delegating to `extras/test/run-all-tests.sh` (`post-C4`). The **`--test`** flag remains a neutral placeholder reserved for future use (`rc=15`); automated offline repository tests reside in `tests/smoke.sh` and `tests/regression_tests.sh`.
+* **Manifest generator relocation (`tools/generate-manifest.sh`)**: Moved outside `extras/` into `tools/` so `extras/` stays a pure runtime bundle directly installable via `./bash4llm --install-extras ./extras` without staging.
 
 ---
 

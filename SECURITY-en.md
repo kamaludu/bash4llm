@@ -8,7 +8,7 @@ This document describes the threat model, filesystem assumptions, built-in secur
 
 ## 1. Supported versions
 
-Maintenance and security patch releases are provided exclusively for the latest stable version on the `main` branch of the repository (currently Core **`v2.9.0.0`** / checkpoint `post-C3`).
+Maintenance and security patch releases are provided exclusively for the latest stable version on the `main` branch of the repository (currently Core **`v2.9.0.0`** / checkpoint `post-C4`).
 
 ---
 
@@ -43,13 +43,13 @@ All HTTP calls are routed through `_exec_curl_secure()`. API keys and authorizat
 Bash4LLM⁺ never evaluates or executes model text output inside the shell. When using the optional WebApp GUI module, security headers further enforce `Content-Security-Policy: default-src 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, Host/Origin/`Sec-Fetch-Site`/CSRF validation, zero `innerHTML` usage in `app.js`, CLI option-injection blocking, and NUL-delimited `stdin` secret passing to the Core.
 
 ### Full Zero-Eval Design (`_restore_trap_no_eval`)
-In accordance with invariant **[INV-3]**, the Core contains zero `eval` constructs: signal trap restoration also operates without `eval` via `_restore_trap_no_eval()`. Hook execution (`execute_isolated_hook`) and documentation parsing (`_extract_notes_section`) rely on deterministic whitelist and AWK parsers.
+In accordance with invariant **[INV-5]**, the Core contains zero `eval` constructs: signal trap restoration also operates without `eval` via `_restore_trap_no_eval()`. Hook execution (`execute_isolated_hook`) and documentation parsing (`_extract_notes_section`) rely on deterministic whitelist and AWK parsers.
 
 ### Temporary file isolation and runtime prohibition on `/tmp`
 All application data, payloads, headers, and responses reside strictly under `BASH4LLM_TMPDIR` / `RUN_TMPDIR` inside `bash4llm.d/tmp/` (`0700` directories, `0600` files, `umask 077`); `_tmpf` and startup checks forbid `/tmp`, `/var/tmp`, `/dev/shm`, `/private/tmp`, `/data/local/tmp`, and `$PREFIX/tmp` via `_is_forbidden_tmp_root()`. *(During initial startup before runtime use, only the stateless boot probes `_probe_mktemp_dir`/`_probe_stat_candidate` test `mktemp -d` and `stat` capability by creating and immediately removing an empty `0700` directory).*
 
 ### Isolated module loading, mandatory Ed25519 snapshot, and whitelist (Fail-Closed)
-All `vendor` artifacts in `extras/` (providers, hooks, `openssl-helper.sh`, `session-engine.sh`, `bash4llm-completion.sh`, `manual-*.txt`, `gui-py.sh`, `tui-repl.sh`, `run-all-tests.sh`) are copied to staging without following symlinks via `_safe_copy_regular_file()` and verified by `verify_module_integrity()`:
+All `vendor` artifacts in `extras/` are verified by `verify_module_integrity()`: sourced/read modules (providers, hooks, `openssl-helper.sh`, `session-engine.sh`, `bash4llm-completion.sh`, `manual-*.txt`) are copied to staging first without following symlinks via `_safe_copy_regular_file()`, whereas `exec bash`-delegated entrypoints (`gui-py.sh`, `tui-repl.sh`) are verified in-place prior to `exec`:
 1. `validate_path_security()` check on path, UID, permissions, symlinks, and `nlink == 1`.
 2. Snapshot of `manifest.sha256`, `manifest.sha256.sig`, and `official-ed25519.pub` inside `BASH4LLM_TMPDIR`, **always mandatory** **Ed25519** signature verification (`_verify_manifest_signature` via OpenSSL `pkeyutl -rawin` or `ssh-keygen -Y verify`), and unique SHA-256 verification.
 3. For external providers: API contract check (`BASH4LLM_SUPPORTED_PROVIDER_API=1`), secret stripping (`_strip_secret_vars`) in an isolated subshell, and function whitelist filtering via `comm -13` (preventing function hijacking).
