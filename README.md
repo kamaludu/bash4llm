@@ -24,7 +24,78 @@ Wrapper in ambiente Bash (`v2.9.0.0`) per l'interfacciamento sicuro con API LLM.
 Il Core del progetto (`./bash4llm`) è un singolo script Bash autonomo basato sulle sole dipendenze di sistema standard (Bash >= 4.0, `printf`, `stat`/`gnustat`/`gstat`, `curl`, `jq >= 1.6`, utilità POSIX/core), senza necessità di compilazione o runtime Python/Node per CLI e TUI.
 
 Compatibilità target: Linux (Debian/Ubuntu/Fedora), macOS (Homebrew Bash >= 4.0; `/bin/bash 3.2` escluso), WSL 2 (solo filesystem Tier-1 `ext4`/`tmpfs` per le directory gestite), Cygwin (`acl`/`noacl`; path UNC `//` rifiutati), Termux (Android), OpenBSD 7.9/8.0 `amd64`, FreeBSD >= 14, NetBSD >= 10, DragonFly BSD. Esclusi: Bash < 4.0, shell non-Bash, MSYS2/MinGW/Git Bash (`rc=15`).
-> **Nota di verifica:** Core `v2.9.0.0` (`post-C4`) verificato empiricamente su **Termux `aarch64` (Bash 5.3.20 / `lockdir`)**; l'esecuzione sugli altri sistemi operativi/architetture target è attualmente qualificata come `[UNKNOWN]`.
+> **Nota di verifica:** Core `v2.9.0.0` verificato empiricamente su **Termux `aarch64` (Bash 5.3.20 / `lockdir`)**; l'esecuzione sugli altri sistemi operativi/architetture target è attualmente qualificata come `[UNKNOWN]`.
+
+---
+
+## Installazione rapida
+
+### 1. Uso del solo file `bash4llm` (nessun extra richiesto)
+
+Ideale per iniziare subito con CLI, streaming, batch, thread e il provider predefinito (`groq`):
+
+```sh
+# 1. Scarica l'eseguibile singolo e abilita l'esecuzione
+curl -fsSL https://raw.githubusercontent.com/kamaludu/bash4llm/main/bin/bash4llm -o bash4llm
+chmod +x bash4llm
+
+# 2. (Facoltativo) Imposta la chiave API, altrimenti verrà chiesta a schermo in modo nascosto
+export GROQ_API_KEY="la_tua_chiave_api"
+
+# 3. Primo comando (al primo avvio scarica automaticamente l'elenco modelli)
+./bash4llm "Spiegami cos'è SSH in 3 righe"
+```
+
+*(Richiede `bash >= 4.0`, `stat`, `jq >= 1.6`, `curl` e utilità POSIX di base; per note su macOS Homebrew, WSL 2 `ext4`, Cygwin, Termux e BSD vedi [COMPATIBILITY.md](COMPATIBILITY.md).)*
+
+### 2. Installazione completa (`bash4llm` + Extras)
+
+Per avere anche provider extra, Vault cifrato, autocompletamento, manuali offline e moduli avanzati *(richiede OpenSSL con `pkeyutl -rawin` per verificare le firme degli extras)*:
+
+```sh
+# 1. Clona il repository e prepara la cartella di lavoro
+git clone --depth 1 --branch main https://github.com/kamaludu/bash4llm.git repo-bash4llm
+mkdir -p bash4llm
+cp repo-bash4llm/bin/bash4llm bash4llm/
+chmod +x bash4llm/bash4llm
+
+# 2. Entra nella cartella e installa gli extras verificati (Ed25519 + SHA-256)
+cd bash4llm
+./bash4llm --install-extras ../repo-bash4llm/extras/
+
+# 3. Aggiorna i modelli ed esegui la prima richiesta
+./bash4llm --refresh-models
+./bash4llm "Spiegami cos'è SSH in 3 righe"
+```
+
+### 3. Extra opzionali CLI: attivazione e uso
+
+* **Autocompletamento shell (`bash4llm-completion.sh`)**: abilita il completamento con `Tab` per opzioni, provider e modelli locali. Non si attiva da solo; caricalo nella shell attiva con:
+  ```sh
+  source bash4llm.d/extras/docs/bash4llm-completion.sh
+  ```
+  *(Per averlo in ogni terminale, aggiungi questa riga a `~/.bashrc` con percorso assoluto. Se invece esegui `. ./bash4llm`, attivi l'autocompletamento nella sessione corrente e sblocchi l'eventuale Vault in RAM: non inserire `. ./bash4llm` in `~/.bashrc` se usi il Vault.)*
+* **Key Vault SSL cifrato (`openssl-helper.sh`)**: archivia e protegge le chiavi API in formato cifrato (`AES-256-CBC` + `PBKDF2-SHA512` + `HMAC-SHA256`; richiede OpenSSL con `-pbkdf2`). Inizializza e gestisci le chiavi con:
+  ```sh
+  ./bash4llm --vault
+  ```
+  Per non digitare la master password a ogni richiesta, sblocca la sessione corrente in RAM con `. ./bash4llm`. Puoi imporre l'uso esclusivo del Vault con `export BASH4LLM_REQUIRE_VAULT=1` o disattivarlo con `BASH4LLM_VAULT_ENABLED=0`.
+* **Gate semantico SML (`sml-gate.sh`)**: a differenza di `--validate-sml` del Core (che verifica `SML_VERSION: 2.0`, i 4 blocchi delimitati da `END_*` con corpi non vuoti, l'assenza di CR isolati e di sequenze ANSI/Bidi/UTF-8 invalido), questo hook applica un controllo semantico e di sicurezza: valida il valore di `EVIDENCE_TYPE`, blocca transizioni di arresto (`NO-GO`, `ABORT`, `HALT`, `BLOCK`, `ESCALATE`, `UNKNOWN_UNDER_SPECIFIED`) in `PROPOSED_TRANSITION`, rifiuta segreti o caratteri Unicode invisibili nella risposta e può rimuovere eventuali fence Markdown (`BASH4LLM_SML_UNWRAP_FENCES=1`). Serve a imporre output strutturati verificabili in script e automazioni sincrone (non attivo in `--stream`). Non si attiva da solo; abilitalo con `BASH4LLM_HOOK_MODULE=sml-gate`:
+  ```sh
+  BASH4LLM_TEMPLATES_DIR=./bash4llm.d/extras/templates \
+  BASH4LLM_HOOK_MODULE=sml-gate \
+  ./bash4llm --template sml.txt --validate-sml "Analizza pro e contro di questa configurazione"
+  ```
+  *(In alternativa a `BASH4LLM_TEMPLATES_DIR`, copia `bash4llm.d/extras/templates/sml.txt` dentro `bash4llm.d/templates/` con permessi `0600`.)*
+* **Sanitizzatore avanzato (`output-sanitizer.sh`)**: a differenza di `--sanitize` del Core (che filtra sequenze ANSI/ECMA-48, controlli C0/C1, Bidi e UTF-8 malformato), questo post-filtro esterno rimuove anche caratteri Unicode invisibili/di smuggling, normalizza ritorni a capo anomali e separatori di riga (`U+2028`/`U+2029`) e oscura automaticamente credenziali, token Bearer/JWT e chiavi private PEM (`[REDACTED:...]`). Serve a mettere in sicurezza output destinati a terminale, log o file condivisi. Non si attiva da solo; applicalo in pipe all'output:
+  ```sh
+  ./bash4llm "Genera un esempio di configurazione" | ./bash4llm.d/extras/security/output-sanitizer.sh
+  # Modalità rigorosa con uscita d'errore (rc=17) se vengono rilevati problemi o segreti:
+  ./bash4llm "..." | ./bash4llm.d/extras/security/output-sanitizer.sh --strict --fail-on-finding
+  ```
+* **Motore di sessione avanzato (`session-engine.sh`)**: **si attiva automaticamente** quando gli extras sono installati e usi `--thread <id>` (disattivabile con `BASH4LLM_SESSION_ENGINE=off`). Rispetto alla gestione thread base del Core aggiunge: rotazione automatica dei file thread oltre 1 MB (con compressione `.gz` opzionale dei segmenti oltre `BASH4LLM_SESSION_SEGMENT_MAX_FILES`, predefinito `100`, impostando `BASH4LLM_SESSION_COMPRESSION_ENABLED=1`), deduplicazione dei messaggi identici negli ultimi `20` messaggi (marcati `ignored:true`), cache in memoria della finestra (TTL `30 s`) e finestra basata su budget di byte UTF-8 anziché numero fisso di messaggi (usando `--thread-window 0` con `BASH4LLM_SESSION_TARGET_BYTES=<byte>`, predefinito `32768`).
+
+*Prosegui la lettura qui sotto per caratteristiche tecniche, permessi, opzioni CLI ed estensioni.*
 
 ---
 
@@ -71,33 +142,7 @@ PATH="$HOME/.venv/bin:$PATH" ./bash4llm --gui
 
 ---
 
-## Guida all'installazione
-
-### Installazione rapida ⏩
-Con *Installazione degli Extras opzionali (verificati Ed25519 + SHA-256):*
-
-```sh
-# 1. Clona il repository
-git clone --depth 1 --branch main https://github.com/kamaludu/bash4llm.git repo-bash4llm
-
-# 2. Copia l'eseguibile Core nella cartella di lavoro
-mkdir -p bash4llm
-cp repo-bash4llm/bin/bash4llm bash4llm/
-chmod +x bash4llm/bash4llm
-
-# 3. Installazione opzionale degli Extras (accetta anche path omesso se ./extras o --install-extras=<dir>)
-cd bash4llm
-./bash4llm --install-extras ../repo-bash4llm/extras/
-
-# 4. Inizializzazione e aggiornamento modelli (richiede API key per il provider attivo)
-./bash4llm --refresh-models
-```
-*(Nota: `--install-extras` applica una closed allowlist rispetto a `manifest.sha256` + firma obbligatoria `manifest.sha256.sig`; la cartella `extras/` del repository è direttamente installabile senza staging perché lo strumento di generazione/firma risiede in `tools/generate-manifest.sh`).*
-
-Al primo avvio senza variabile d'ambiente impostata, lo script chiederà l'inserimento interattivo della chiave API (input nascosto a schermo).
-
-
-Istruzioni dettagliate sono disponibili in **[INSTALL](INSTALL.md)**.
+Per la guida completa all'installazione, ai percorsi generati e alla risoluzione dei problemi vedi **[INSTALL.md](INSTALL.md)**.
 
 ---
 
@@ -150,7 +195,7 @@ Mentre il Core `./bash4llm` usa solo dipendenze di sistema standard (Bash >= 4.0
 Il caricamento dei moduli `vendor` segue il modello **Manifest-Authorized** *fail-closed* (`rc=17`): ogni componente deve superare `validate_path_security` (`nlink == 1`), risultare nella *closed allowlist* `extras/manifest.sha256` ed essere autenticato dalla firma **Ed25519** obbligatoria (`manifest.sha256.sig` + `official-ed25519.pub`). I moduli non firmati dall'utente appartengono al dominio `bash4llm.d/local-extras/providers/` (`--provider local:<nome>`).
 
 ```bash
-# Generazione chiave Ed25519 e firma manifest obbligatoria per Core post-C4 (chiave fuori dal repository)
+# Generazione chiave Ed25519 e firma manifest (chiave privata fuori dal repository)
 ./tools/generate-manifest.sh --generate-key --key /percorso/fuori-dal-repo/extras-private-key.pem
 # Oppure firma con chiave privata esistente:
 ./tools/generate-manifest.sh --key /percorso/fuori-dal-repo/extras-private-key.pem
