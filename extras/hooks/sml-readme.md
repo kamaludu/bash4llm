@@ -46,8 +46,8 @@
   +------------------------------------+               v
                                          +--------------------------+
                                          | extras/hooks/sml-gate.sh |
-                                         | * Strip ``` fences (AWK) |
-                                         | * Anchored POSIX ERE     |
+                                         | * Enum/secrets/END_* gate|
+                                         | * Optional fence unwrap  |
                                          | * Emit b64 payload       |
                                          +--------------------------+
                                                        |
@@ -70,7 +70,7 @@ Il sottosistema **Structured Metadata Layout (SML v2.0)** in **Bash4LLM⁺ (v2.9
 
 1. **Core Layer (`bash4llm`):** Fornisce flag di runtime (`--validate-sml`), variabili di stato globali, validazione strutturale fail-closed (`_validate_response_syntax_file` / `_validate_sml_file`), mappatura degli errori (`SYNTAX_VAL` / codice `13`) e l'esecutore isolato degli hook opt-in (`execute_isolated_hook`, attivato solo tramite `BASH4LLM_HOOK_MODULE`).
 2. **Template Layer (`extras/templates/sml.txt`):** Esegue il condizionamento a monte del prompt utilizzando la macro `{{CONTENT}}` per istruire l'LLM sull'esatto layout a 5 header.
-3. **Boundary Hook Layer (`extras/hooks/sml-gate.sh`):** Opera all'interno di una subshell sandboxata come T2 Boundary Integration Hook, rimuovendo i fence Markdown esterni, verificando espressioni regolari POSIX ancorate ed emettendo payload trasformati in Base64 (`TRANSFORMED_PAYLOAD`).
+3. **Boundary Hook Layer (`extras/hooks/sml-gate.sh`):** Opera all'interno di una subshell sandboxata come hook post-esecuzione semantico e di sicurezza, validando `EVIDENCE_TYPE`, bloccando transizioni critiche in `PROPOSED_TRANSITION`, rifiutando segreti o caratteri Unicode invisibili, e rimuovendo opzionalmente i fence Markdown (`BASH4LLM_SML_UNWRAP_FENCES=1`) prima di emettere `TRANSFORMED_PAYLOAD` in Base64.
 
 ---
 
@@ -137,16 +137,16 @@ In `SECTION: PRECORE_RUN_UTIL_HELPERS`, l'esecutore dell'hook rimuove i segreti 
 
 ## 3. Specifica Formale SML v2.0
 
-### 3.1 Contratto degli Header Obbligatori
-Tutti i **5 header obbligatori** devono essere presenti nel testo della risposta:
+### 3.1 Contratto dei Marcatori Obbligatori
+La risposta deve iniziare alla riga 1 con `SML_VERSION: 2.0` e contenere in ordine esatto tutte e **4 le sezioni delimitate da `END_*`** (ciascun marcatore di apertura e chiusura da solo su una propria riga, con almeno una riga non vuota nel corpo):
 
-| Identificatore Header | Regola | Descrizione |
+| Blocco / Delimitatori | Regola | Descrizione |
 | :--- | :--- | :--- |
-| `SML_VERSION: 2.0` | **Mandatory** | Dichiara la conformità alla versione 2.0. Deve essere letterale `2.0`. |
-| `LISTEN_SUMMARY:` | **Mandatory** | Sintesi di ascolto attivo (1–2 frasi che riassumono l'intento dell'utente). |
-| `CONVERSATION_OUTCOME:` | **Mandatory** | Payload primario della risposta (spiegazione dettagliata, codice, soluzione). |
-| `PROPOSED_TRANSITION:` | **Mandatory** | Passaggio operativo successivo, proposta di follow-up o chiusura conversazionale. |
-| `EVIDENCE_TYPE:` | **Mandatory** | Token della categoria epistemica (vedere i valori enum consentiti di seguito). |
+| `SML_VERSION: 2.0` | **Mandatory** | Riga 1 esatta; dichiara la conformità alla versione `2.0`. |
+| `LISTEN_SUMMARY:` … `END_LISTEN_SUMMARY` | **Mandatory** | Sintesi di ascolto attivo (1–2 frasi che riassumono l'intento dell'utente). |
+| `CONVERSATION_OUTCOME:` … `END_CONVERSATION_OUTCOME` | **Mandatory** | Payload primario della risposta (spiegazione dettagliata, codice, soluzione). |
+| `PROPOSED_TRANSITION:` … `END_PROPOSED_TRANSITION` | **Mandatory** | Passaggio operativo successivo, follow-up o chiusura conversazionale. |
+| `EVIDENCE_TYPE:` … `END_EVIDENCE_TYPE` | **Mandatory** | Riga singola con il token della categoria epistemica (enum controllato da `sml-gate.sh`). |
 
 ### 3.2 Valori Enum Consentiti per `EVIDENCE_TYPE`
 Il valore di `EVIDENCE_TYPE:` deve corrispondere rigorosamente a uno dei seguenti token:
@@ -158,20 +158,14 @@ Il valore di `EVIDENCE_TYPE:` deve corrispondere rigorosamente a uno dei seguent
 
 ### 3.3 Grammatica EBNF Formale
 ```ebnf
-SML_Document       ::= Header_Version WS
-                       Header_Listen WS
-                       Header_Outcome WS
-                       Header_Transition WS
-                       Header_Evidence ;
+SML_Document       ::= "SML_VERSION: 2.0" NL
+                       "LISTEN_SUMMARY:" NL Text_Block NL "END_LISTEN_SUMMARY" NL
+                       "CONVERSATION_OUTCOME:" NL Text_Block NL "END_CONVERSATION_OUTCOME" NL
+                       "PROPOSED_TRANSITION:" NL Text_Block NL "END_PROPOSED_TRANSITION" NL
+                       "EVIDENCE_TYPE:" NL Evidence_Token NL "END_EVIDENCE_TYPE" ;
 
-Header_Version     ::= "SML_VERSION:" [ \t]* "2.0" ;
-Header_Listen      ::= "LISTEN_SUMMARY:" [ \t]* Text_Block ;
-Header_Outcome     ::= "CONVERSATION_OUTCOME:" [ \t]* Text_Block ;
-Header_Transition  ::= "PROPOSED_TRANSITION:" [ \t]* Text_Block ;
-Header_Evidence    ::= "EVIDENCE_TYPE:" [ \t]* ("FACTUAL" | "ANALYTICAL" | "PROCEDURAL" | "CONVERSATIONAL" | "SYNTHETIC") ;
-
-Text_Block         ::= [^\r\n]+ (NL [^\r\n]+)* ;
-WS                 ::= [ \t\r\n]+ ;
+Evidence_Token     ::= [ \t]* ("FACTUAL" | "ANALYTICAL" | "PROCEDURAL" | "CONVERSATIONAL" | "SYNTHETIC") [ \t]* ;
+Text_Block         ::= Line (NL Line)* ; (* almeno una riga non vuota; nessuna riga riservata dei delimitatori SML *)
 NL                 ::= "\n" | "\r\n" ;
 ```
 
@@ -239,8 +233,10 @@ La suite legacy `extras/test/scintilla-t3.sh` è stata rimossa; la validazione S
 
 ### 6.2 Scenari di Verifica Manuale da CLI
 
-#### Scenario A: Inferenza SML Conforme (aggiungere `BASH4LLM_HOOK_MODULE=sml-gate` per abilitare anche l'hook)
+#### Scenario A: Inferenza SML Conforme (con `sml-gate` attivo)
 ```bash
+BASH4LLM_TEMPLATES_DIR=./bash4llm.d/extras/templates \
+BASH4LLM_HOOK_MODULE=sml-gate \
 ./bash4llm --template sml.txt --validate-sml "Analyze the benefits of immutable infrastructure"
 ```
 
@@ -286,7 +282,7 @@ The **Structured Metadata Layout (SML v2.0)** subsystem in **Bash4LLM⁺ (v2.9.0
 
 1. **Core Layer (`bash4llm`):** Provides runtime flags (`--validate-sml`), global state variables, fail-closed structural validation (`_validate_response_syntax_file` / `_validate_sml_file`), error mapping (`SYNTAX_VAL` / code `13`), and the isolated opt-in hook executor (`execute_isolated_hook`, enabled only via `BASH4LLM_HOOK_MODULE`).
 2. **Template Layer (`extras/templates/sml.txt`):** Performs upstream prompt conditioning using the `{{CONTENT}}` macro to instruct the LLM on the exact 5-header layout.
-3. **Boundary Hook Layer (`extras/hooks/sml-gate.sh`):** Operates inside a sandboxed subshell as a T2 Boundary Integration Hook, stripping outer Markdown fences, verifying anchored POSIX regular expressions, and emitting Base64-transformed payloads (`TRANSFORMED_PAYLOAD`).
+3. **Boundary Hook Layer (`extras/hooks/sml-gate.sh`):** Operates inside a sandboxed subshell as a post-execution semantic and security hook, enforcing `EVIDENCE_TYPE`, blocking halt transitions in `PROPOSED_TRANSITION`, rejecting leaked secrets/invisible Unicode, and optionally unwrapping Markdown fences (`BASH4LLM_SML_UNWRAP_FENCES=1`) before emitting Base64-encoded `TRANSFORMED_PAYLOAD`.
 
 ---
 
@@ -353,16 +349,16 @@ In `SECTION: PRECORE_RUN_UTIL_HELPERS`, the hook runner strips secrets via `_str
 
 ## 3. SML v2.0 Formal Specification
 
-### 3.1 Mandatory Headers Contract
-All **5 mandatory headers** must be present in the response text:
+### 3.1 Mandatory Delimiters Contract
+The response must begin on line 1 with `SML_VERSION: 2.0` and contain all **4 `END_*`-delimited sections** in exact order (each opening and closing marker alone on its own line, with at least one non-empty line in each body):
 
-| Header Identifier | Rule | Description |
+| Section / Delimiters | Rule | Description |
 | :--- | :--- | :--- |
-| `SML_VERSION: 2.0` | **Mandatory** | Declares compliance with version 2.0. Must be literal `2.0`. |
-| `LISTEN_SUMMARY:` | **Mandatory** | Active listening synthesis (1–2 sentences summarizing user intent). |
-| `CONVERSATION_OUTCOME:` | **Mandatory** | Primary response payload (detailed explanation, code, solution). |
-| `PROPOSED_TRANSITION:` | **Mandatory** | Operational next step, follow-up proposal, or conversational exit. |
-| `EVIDENCE_TYPE:` | **Mandatory** | Epistemic category token (see allowed enum values below). |
+| `SML_VERSION: 2.0` | **Mandatory** | Exact line 1; declares compliance with version `2.0`. |
+| `LISTEN_SUMMARY:` … `END_LISTEN_SUMMARY` | **Mandatory** | Active listening synthesis (1–2 sentences summarizing user intent). |
+| `CONVERSATION_OUTCOME:` … `END_CONVERSATION_OUTCOME` | **Mandatory** | Primary response payload (detailed explanation, code, solution). |
+| `PROPOSED_TRANSITION:` … `END_PROPOSED_TRANSITION` | **Mandatory** | Operational next step, follow-up proposal, or conversational exit. |
+| `EVIDENCE_TYPE:` … `END_EVIDENCE_TYPE` | **Mandatory** | Single line containing the epistemic category token (enum enforced by `sml-gate.sh`). |
 
 ### 3.2 Allowed `EVIDENCE_TYPE` Enum Values
 The value of `EVIDENCE_TYPE:` must strictly match one of the following tokens:
@@ -374,20 +370,14 @@ The value of `EVIDENCE_TYPE:` must strictly match one of the following tokens:
 
 ### 3.3 Formal EBNF Grammar
 ```ebnf
-SML_Document       ::= Header_Version WS
-                       Header_Listen WS
-                       Header_Outcome WS
-                       Header_Transition WS
-                       Header_Evidence ;
+SML_Document       ::= "SML_VERSION: 2.0" NL
+                       "LISTEN_SUMMARY:" NL Text_Block NL "END_LISTEN_SUMMARY" NL
+                       "CONVERSATION_OUTCOME:" NL Text_Block NL "END_CONVERSATION_OUTCOME" NL
+                       "PROPOSED_TRANSITION:" NL Text_Block NL "END_PROPOSED_TRANSITION" NL
+                       "EVIDENCE_TYPE:" NL Evidence_Token NL "END_EVIDENCE_TYPE" ;
 
-Header_Version     ::= "SML_VERSION:" [ \t]* "2.0" ;
-Header_Listen      ::= "LISTEN_SUMMARY:" [ \t]* Text_Block ;
-Header_Outcome     ::= "CONVERSATION_OUTCOME:" [ \t]* Text_Block ;
-Header_Transition  ::= "PROPOSED_TRANSITION:" [ \t]* Text_Block ;
-Header_Evidence    ::= "EVIDENCE_TYPE:" [ \t]* ("FACTUAL" | "ANALYTICAL" | "PROCEDURAL" | "CONVERSATIONAL" | "SYNTHETIC") ;
-
-Text_Block         ::= [^\r\n]+ (NL [^\r\n]+)* ;
-WS                 ::= [ \t\r\n]+ ;
+Evidence_Token     ::= [ \t]* ("FACTUAL" | "ANALYTICAL" | "PROCEDURAL" | "CONVERSATIONAL" | "SYNTHETIC") [ \t]* ;
+Text_Block         ::= Line (NL Line)* ; (* at least one non-empty line; no reserved SML delimiter line *)
 NL                 ::= "\n" | "\r\n" ;
 ```
 
@@ -396,7 +386,7 @@ NL                 ::= "\n" | "\r\n" ;
 ## 4. Extras Subsystem Modules
 
 ### 4.1 Input Template: `extras/templates/sml.txt`
-* **File Path:** `extras/templates/sml.txt`
+* **File Path:** `extras/templates/sml.txt` *(to use with `--template sml.txt`, set `BASH4LLM_TEMPLATES_DIR=./bash4llm.d/extras/templates` or copy it into `bash4llm.d/templates/` with `0600` permissions)*
 * **Permissions:** `0600` (Read/Write owner only)
 * **Macro:** Uses `{{CONTENT}}` for dynamic user prompt injection.
 
@@ -406,15 +396,26 @@ You are an AI assistant required to structure your entire response using the Str
 
 STRICT OUTPUT RULES:
 1. Do NOT wrap your output in Markdown code blocks (no ``` or ```sml).
-2. Output plain text starting immediately with the header 'SML_VERSION: 2.0'.
-3. You MUST provide all five mandatory sections using the exact uppercase keys below.
+2. Do NOT emit any text, greeting, preamble, postamble, ANSI escape sequences, control characters, bidi controls, or blank lines before, between, or after the required delimiter lines.
+3. Output plain UTF-8 text (LF line endings) starting on line 1 with the exact line 'SML_VERSION: 2.0' and ending on the final line with the exact line 'END_EVIDENCE_TYPE'.
+4. Place every opening header and closing 'END_*' delimiter alone on its own line (exact uppercase spelling, no leading or trailing spaces, no content on the delimiter line).
+5. Provide at least one non-empty line inside every section body. Do NOT place any reserved marker line (SML_VERSION: 2.0, LISTEN_SUMMARY:, END_LISTEN_SUMMARY, CONVERSATION_OUTCOME:, END_CONVERSATION_OUTCOME, PROPOSED_TRANSITION:, END_PROPOSED_TRANSITION, EVIDENCE_TYPE:, END_EVIDENCE_TYPE) alone on a line inside any section body.
+6. Inside the EVIDENCE_TYPE section body, output exactly one of: FACTUAL, ANALYTICAL, PROCEDURAL, CONVERSATIONAL, or SYNTHETIC.
 
-SKELETON TEMPLATE:
+REQUIRED OUTPUT FORMAT:
 SML_VERSION: 2.0
-LISTEN_SUMMARY: <Concise, 1-2 sentence synthesis of your understanding of the user request and intent>
-CONVERSATION_OUTCOME: <The comprehensive, direct, and detailed answer or solution to the user prompt>
-PROPOSED_TRANSITION: <Next logical step, actionable follow-up, or clean conversational closure>
-EVIDENCE_TYPE: <One of: FACTUAL | ANALYTICAL | PROCEDURAL | CONVERSATIONAL | SYNTHETIC>
+LISTEN_SUMMARY:
+<Concise, 1-2 sentence synthesis of your understanding of the user request and intent>
+END_LISTEN_SUMMARY
+CONVERSATION_OUTCOME:
+<The comprehensive, direct, and detailed answer or solution to the user prompt>
+END_CONVERSATION_OUTCOME
+PROPOSED_TRANSITION:
+<Next logical step, actionable follow-up, or clean conversational closure>
+END_PROPOSED_TRANSITION
+EVIDENCE_TYPE:
+<One of: FACTUAL | ANALYTICAL | PROCEDURAL | CONVERSATIONAL | SYNTHETIC>
+END_EVIDENCE_TYPE
 
 ---
 USER REQUEST:
@@ -425,10 +426,10 @@ USER REQUEST:
 
 ### 4.2 Sandboxed Hook: `extras/hooks/sml-gate.sh`
 * **File Path:** `extras/hooks/sml-gate.sh`
-* **Target Category:** T2 Boundary Integration Hook
+* **Target Category:** Post-Execution Semantic & Security Hook
 * **Hook Functions:**
-  * `pre_execution_hook()`: Pass-through (returns 0).
-  * `post_execution_hook()`: Validates headers, strips enclosing markdown fences via `awk`, and emits `TRANSFORMED_PAYLOAD`.
+  * `pre_execution_hook()`: Validates SML policy environment variables (`_sml_validate_policy_env`, returns `rc=17` if invalid) and emits `BASH4LLM_RATE_LIMIT` when `BASH4LLM_SML_GATE_RATE_LIMIT` is set.
+  * `post_execution_hook()`: Enforces SML v2.0 structure with `END_*` delimiters, validates `EVIDENCE_TYPE` (`BASH4LLM_SML_ALLOWED_EVIDENCE` / `DENY_EVIDENCE`), blocks halt transitions in `PROPOSED_TRANSITION` (`BASH4LLM_SML_FAIL_ON_HALT_TRANSITION=1` / `BLOCK_TRANSITIONS`), rejects leaked secrets and invisible/Bidi/ANSI Unicode (`rc=17`), optionally unwraps Markdown fences (`BASH4LLM_SML_UNWRAP_FENCES=1`, default `0`), and emits Base64 `TRANSFORMED_PAYLOAD` only when normalized (`rc=0`, `13`, or `17`).
 
 ---
 
@@ -455,8 +456,10 @@ The legacy `extras/test/scintilla-t3.sh` script has been removed; SML validation
 
 ### 6.2 Manual CLI Verification Scenarios
 
-#### Scenario A: Compliant SML Inference (prepend `BASH4LLM_HOOK_MODULE=sml-gate` to enable the hook as well)
+#### Scenario A: Compliant SML Inference (with `sml-gate` enabled)
 ```bash
+BASH4LLM_TEMPLATES_DIR=./bash4llm.d/extras/templates \
+BASH4LLM_HOOK_MODULE=sml-gate \
 ./bash4llm --template sml.txt --validate-sml "Analyze the benefits of immutable infrastructure"
 ```
 
