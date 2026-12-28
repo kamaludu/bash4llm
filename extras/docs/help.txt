@@ -99,8 +99,8 @@ Maintenance & Runtime Controls:
   --install-extras [dir]   Verify Ed25519 manifest and atomically install extras
                            into BASH4LLM_DIR (alias: --install-extra;
                            also: --install-extras=<dir>, --install-extra=<dir>)
-  --test                   Reserved for future Test Suite v2 (verifies/executes
-                           extras/test/run-all-tests.sh only if installed and signed)
+  --test                   Reserved placeholder for future use (exits rc=15;
+                           repository tests live in tests/)
   --bootstrap-only         Run bootstrap/checks and exit without API request
   --dry-run                Build payload locally without network calls
                            (cannot be combined with --validate-sml, --validate-regex,

@@ -154,7 +154,7 @@ Key primitives (documented)
   Write stdin to temp file inside dest's parent folder, apply mode 600, lock parent, and mv atomically to dest.
 - extract_text_from_resp()
   Resilient extraction of assistant text from RESP JSON. Supports OpenAI delta/message content, plain text,
-  custom outputs, and recursive fallback; writes malformed/diagnostic indicators to ERRF.
+  custom outputs, and recursive fallback; logs warnings via log_warn ("EXTRACT") and returns 1 or 2.
 - ensure_run_tmpdir([--print])
   Create per-run isolated RUN_TMPDIR (mode 700) under BASH4LLM_TMPDIR; export PAYLOAD/RESP/ERRF (mode 600);
   install EXIT/INT/TERM cleanup trap.
@@ -196,17 +196,18 @@ Key primitives (documented)
 Blocks of Code / Flows
 - PRECORE_BOOT_SETUP_SHELL: Set restrictive options (`set -euo pipefail`) only when executed directly.
 - PRECORE_BOOT_SETUP_ENV_CMDS: Validate presence of mandatory core commands.
-- PRECORE_BOOT_EARLY_HELPERS: Load safe_mkdir, check_required_arg, and resolution routines.
-- PRECORE_BOOT_DIR_PATH: Resolve BASH4LLM_DIR structures and directories.
-- PRECORE_BOOT_HELPERS: Expose Base64, staging, and static linting checkers.
+- PRECORE_BOOT_EARLY_UTILITIES: Load safe_mkdir, check_required_arg, logging, and resolution routines.
+- PRECORE_BOOT_SECURITY: TTY input, UTF-8/path/symlink security, manifest Ed25519 verification, and Vault key retrieval.
+- PRECORE_BOOT_DIR_PATH: Resolve BASH4LLM_DIR structures, mount classification, and directories.
+- PRECORE_BOOT_STORAGE_LOCKS: Expose Base64, staging, locking, atomic writes, and static linting checkers.
 - PRECORE_BOOT_CLI_HELPERS: Parse early metadata queries, print path directories, and trigger config check.
 
 ----------------------------------------
 PRECORE_RUN (runtime primitives: history, manifest, thread, cache)
 ----------------------------------------
 Purpose
-Provide atomic, lock-protected runtime primitives for history rotation, multimodal
-manifest staging, thread NDJSON handling, and thread cache.
+Provide atomic, lock-protected runtime primitives for history rotation,
+thread NDJSON handling, and thread cache.
 
 Key primitives (documented)
 - rotate_history([timeout])
@@ -264,10 +265,9 @@ Key primitives (documented)
 
 Blocks of Code / Flows
 - PRECORE_RUN_HISTORY: Handles rotating history, array mapping, and saving files.
-- PRECORE_RUN_MANIFEST: Initializing and appending Base64 files to multimedia manifests.
-- PRECORE_RUN_UTIL_HELPERS: Perms, owner, temp files, and atomic check utilities.
-- PRECORE_RUN_THREAD_MVP: Core thread mechanics, indexing, locks, and appends.
-- PRECORE_RUN_THREAD_CACHE: Exposes caching, caching keys, and invalidation.
+- PRECORE_RUN_MANIFEST: Empty placeholder (legacy manifest_create/add_part/read helpers removed in C2a).
+- PRECORE_RUN_UTIL_HELPERS: Perms, owner, temp files, hook isolation, rate limit, and signature utilities.
+- PRECORE_RUN_THREAD_ENGINE: Core thread mechanics, indexing, locks, appends, and thread cache.
 - PRECORE_RUN_RUNTIME_GLOBALS: Initialize non-destructive default values and normalize global environment flags.
 
 ----------------------------------------
@@ -394,11 +394,11 @@ Key flows and functions (documented)
   Native stateful ECMA-48/C0/C1/UTF-8/Bidi output sanitizer (enabled via --sanitize / SANITIZE_OUTPUT=1).
 - perform_request_once()
   Execute call_api_once with linear backoff retry loops (up to MAX_RETRIES). Extract text, detect empty completions,
-  parse errors, update last_api.json, and finalize outputs. In DRY_RUN or BASH4LLM_SKIP_NETWORK mode, short-circuits to return 0.
+  parse errors, update last_api.json, and finalize outputs. Runs VALIDATE_SML/VALIDATE_REGEX before the DRY_RUN/BASH4LLM_SKIP_NETWORK early return 0 (note: CLI rejects --dry-run combined with --validate-*, rc=15).
 - collect_input_from_files(file_list...)
   Concatenate source files with visual delimiters separating structures; validates inputs and exits with 17 on binary files.
 - expand_args_to_content(args...)
-  Read existing files or append arguments literally to build prompt content.
+  Concatenate positional arguments literally (separated by blank lines); never reads files (use -f).
 - file_readable(path)
   Confirm file is regular and readable.
 - trim_space(string)
@@ -406,7 +406,7 @@ Key flows and functions (documented)
 - is_supported_model(model)
   Filter out non-textual model formats (vision, audio, whisper, tts, embedding, multimodal) to prevent errors.
 - list_models_cli()
-  Print local models to stderr, highlighting unsupported non-textual models.
+  Print local models to stdout (empty-catalog notice goes to stderr), highlighting unsupported non-textual models.
 - validate_model_core(model)
   Central validation routine: normalize names, verify against local files, and check is_supported_model.
 - load_local_config()
@@ -430,8 +430,8 @@ Blocks of Code / Flows
 - CORE_SETUP_NORM_FLAGS: Validates API callers, normalizes flag booleans, and dynamically populates provider lists.
 - CORE_SETUP_ACTIONS: Static/raw listings, --install-extras (writes strictly inside BASH4LLM_DIR,
   verifies Ed25519 manifest + closed allowlist, applies 700 dirs / 600 files / 700 on output-sanitizer.sh,
-  tui-repl.sh, gui-py/gui-py.sh, atomic swap with rollback), --test (reserved for Test Suite v2;
-  verified if installed), --man/--man-it (Ed25519-verified manual pager), --gui/--webapp delegation, and thread ops.
+  tui-repl.sh, gui-py/gui-py.sh, atomic swap with rollback), --test (neutral reserved placeholder;
+  rc=15), --man/--man-it (Ed25519-verified manual pager), --gui/--webapp delegation, and thread ops.
 
 ----------------------------------------
 CORE_PROVIDER (discovery, selection, persistence)
@@ -441,19 +441,20 @@ Discover available providers (builtin + extras), persist provider choice, resolv
 
 Key behaviors (documented)
 - validate_provider_interface(provider)
-  Verify that the loaded provider module defines the mandatory buildpayload_<p> and call_api_<p> functions; exits with BASH4LLM_ERR_SEC (17) on failure.
+  Verify that the loaded provider module defines the mandatory buildpayload_<p> and call_api_<p> functions; returns 1 on failure (callers exit with BASH4LLM_ERR_SEC / 17).
 - assemble_content()
   Build the prompt $CONTENT with strict priorities:
     1) Clear content if JSON_INPUT is defined.
-    2) Concatenate files from FILE_INPUTS and append pos args (propagating subshell exit codes like 17).
-    3) Apply TEMPLATE placeholders (replacing {{CONTENT}} with the prompt).
-    4) Use captured standard input ($STDIN_CONTENT).
+    2) Apply TEMPLATE placeholders (replacing {{CONTENT}} with FILE_INPUTS/stdin/args).
+    3) Concatenate files from FILE_INPUTS and append positional args (propagating exit codes like 17).
+    4) Use captured standard input ($STDIN_CONTENT) and append positional args.
     5) Fall back to expanding $ARGS.
 
 Blocks of Code / Flows
 - CORE_PROVIDER_PRO_LOAD: Interactive selectors, provider validations, and key integrations.
 - CORE_PROVIDER_SHOW: Diagnostics checks, path queries, and TLS connection tests.
-- CORE_PROVIDER_MAIN: Bootstrap gates, content assembly, and request loops (Batch, TUI, or Standard).
+- CORE_PROVIDER_PROMPT_ASSEMBLY: Model refresh, bootstrap-only gate, stdin/JSON validation, and prompt assembly.
+- CORE_PROVIDER_PIPELINE_EXEC: Batch, TUI delegation, streaming, and standard request loops.
 
 ----------------------------------------
 THREAD CACHE (explicit)
@@ -462,7 +463,7 @@ Purpose
 Reduce repeated work by caching thread-derived payloads/responses.
 
 Key points
-- thread_cache_key(tid, params) => tid|sha256(params_string).
+- thread_cache_key(tid, params) => tid@sha256(params_string).
 - Cache file format: first line expiry_epoch; subsequent lines payload JSON.
 - thread_cache_get removes expired files and returns 0 on hit; thread_cache_set writes atomically.
 - Cache stored under ${BASH4LLM_CONFIG_DIR%/}/thread_cache with perms 600.
@@ -492,7 +493,7 @@ Key points
   - If DRY_RUN => block real network calls (simulate successfully with exit status 0).
   - If BASH4LLM_SKIP_NETWORK=1 => block network (simulate successfully with exit status 0).
   - If QUIET and BASH4LLM_ENFORCE_NO_NETWORK_IF_QUIET=1 => block network.
-  - When blocked by policy violation, call_api_* produces RESP diagnostic and fails with exit status 12.
+  - When blocked by policy violation, _b4l_provider_call_sync/_b4l_provider_call_streaming logs a NETWORK error and returns exit status 12.
 - All provider call sites must call enforce_network_policy() before curl.
 
 ----------------------------------------
@@ -547,7 +548,7 @@ QUIET, THREAD_ID, SAFE_THREAD_ID, THREAD_WINDOW, OUTPUT_MODE, FORCE_SAVE_MODE, T
 BASH4LLM_TMPDIR, BASH4LLM_HISTORY_DIR, BASH4LLM_RUN_DIR, BASH4LLM_LOCKS_DIR, BASH4LLM_RATES_DIR,
 BASH4LLM_RATE_LIMIT, FALLBACK_PAYLOAD, BASH4LLM_AUTH_TOKEN, BASH4LLM_LOCK_TIMEOUT_*, BASH4LLM_ROTATE_HISTORY,
 BASH4LLM_HISTORY_MAX_FILES, BASH4LLM_HISTORY_MAX_BYTES, BASH4LLM_HISTORY_KEEP_DAYS, ALLOWED_MODELS, MAX_MODELS,
-CURL_BASE_OPTS, FORMAT, BASH4LLM_API_KEY, BASH4LLM_API_URL, BASH4LLM_PROVIDER_URL, B64_WRAP_OPT,
+CURL_BASE_OPTS, FORMAT, BASH4LLM_API_KEY, BASH4LLM_API_URL, BASH4LLM_PROVIDER_URL,
 B64_DECODE_OPT, GROQ_API_KEY, PROVIDER_API_ENV_groq, SCRIPT_NAME, SCRIPT_VERSION, SCRIPT_DATE, SCRIPTDIR,
 BASH4LLM_CORE_SCRIPT, CANONICAL_EXTRAS_DIR, LEGACY_EXTRAS_DIR, BASH4LLM_MODELS_DIR, BASH4LLM_TEMPLATES_DIR,
 THREAD_DIR, HISTORY_LOCK, TMP_LOCK, BASH4LLM_LOCK_TIMEOUT_TMP, BASH4LLM_LOCK_TIMEOUT_MODELS, BASH4LLM_LOCK_TIMEOUT_HISTORY,
@@ -589,9 +590,9 @@ OPERATIONAL TIPS (concise)
 ----------------------------------------
 - To add a provider: install bash4llm.d/extras/providers/<prov>.sh implementing buildpayload_<prov> and call_api_<prov>.
 - To refresh models: bash4llm --refresh-models (dispatches to refresh_models_<prov>).
-- Automated test suite (--test): reserved for future Test Suite v2 (extras/test/ excluded).
+- Automated test suite: run tests/smoke.sh and tests/regression_tests.sh (--test is a reserved placeholder returning rc=15).
 - To launch the Python WebApp GUI: bash4llm --gui or --webapp (requires Python >= 3.10 + fastapi, uvicorn, pydantic, python-multipart; on Termux/PEP 668 activate a venv, e.g. PATH="$HOME/.venv/bin:$PATH" ./bash4llm --gui).
-- To debug model selection: check bash4llm.d/config/model.<provider>, bash4llm.d/models/models.txt, and MODEL env.
+- To debug model selection: check bash4llm.d/config/model.<provider>, bash4llm.d/models/<provider>.txt (legacy fallback: models.txt), and MODEL env.
 - Preflight checklist before release: verify perms (700/600), ensure _tmpf rejects /tmp, run static checks (--check-config), test enforce_network_policy with DRY_RUN.
 - To resolve BASH4LLM_ERR_SEC (17), secure your configuration files by running: chmod 600 bash4llm.d/config/config && chmod 700 bash4llm.d
 
@@ -599,7 +600,7 @@ OPERATIONAL TIPS (concise)
 CHANGE NOTES (summary)
 ----------------------------------------
 This document provides the reference core notes aligned to:
-- bash4llm (v2.9.0.0, 2026-12-20) — post-C3 hardened Core (--man/--man-it with Ed25519 verification; legacy test aliases removed), 11 P-NEUTRAL helpers, mandatory Ed25519 manifest snapshot, B4LV2 Encrypt-then-MAC Vault, hardened WebApp GUI (extras/gui-py/).
+- bash4llm (v2.9.0.0, 2026-12-20) — post-C4 hardened Core (--man/--man-it with Ed25519 verification; legacy test aliases and extras/test gatekeeper removed; --test reserved placeholder rc=15), 11 P-NEUTRAL helpers, mandatory Ed25519 manifest snapshot, B4LV2 Encrypt-then-MAC Vault, hardened WebApp GUI (extras/gui-py/).
 - Tested runtime: Termux aarch64 (bash 5.3.20, OpenSSL 4.1.1, lockdir); other OSes/versions remain [UNKNOWN].
 All critical primitives, structures, aliases, and invariants from the SPEC are documented above.
 

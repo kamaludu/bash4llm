@@ -52,7 +52,6 @@ extras/
 │   └── openrouter.sh
 ├── security/                 # Active Security, Encryption & Output Sanitization
 │   ├── OPENSSL-HELPER.md
-│   ├── generate-manifest.sh  # Official Extras Manifest Generator & Ed25519 Signer
 │   ├── openssl-helper.sh     # Encrypted OpenSSL Key Vault Engine (chmod 600, sourced)
 │   └── output-sanitizer.sh   # Zero-Eval ANSI Filter & Output Sanitizer (chmod 700)
 ├── session/                  # Token-Aware Session Engine Extension
@@ -71,7 +70,7 @@ extras/
 
 `./bash4llm --install-extras [</path/to/extras/>]` *(opzionale; default `./extras`; supportati anche `--install-extra` e la forma `=<dir>`)*
 
-> **Nota / Note:** `extras/security/generate-manifest.sh` è uno strumento di manutenzione del repository escluso dal bundle runtime distribuito/installato in `bash4llm.d/extras/`. La directory `extras/test/` è riservata alla futura **Test Suite v2** (`./bash4llm --test`).
+> **Nota / Note:** Lo strumento di generazione e firma del manifest risiede in `tools/generate-manifest.sh` (fuori dal bundle runtime `extras/`, così `./bash4llm --install-extras ./extras` è direttamente utilizzabile senza staging). L'opzione `./bash4llm --test` è un segnaposto neutro riservato a uso futuro (`rc=15`); i test automatici del repository risiedono in `tests/`.
 
 ## [🇮🇹 Italiano](#sezione-italiana) / [🇬🇧 English](#english-section)
 
@@ -87,7 +86,7 @@ La cartella `extras/` ospita l'ecosistema di estensioni modulari e opzionali per
 Tutti i componenti in `extras/` operano in conformità a quattro invarianti architetturali primarie:
 1. **Zero-Eval**: Nessun uso del comando dinamico `eval` sui flussi di input, payload o risposte generate.
 2. **Isolamento Workspace**: Nessuna allocazione nella directory condivisa `/tmp`. I file temporanei risiedono esclusivamente sotto `BASH4LLM_TMPDIR` / `RUN_TMPDIR` con permessi `0700` (`umask 077`).
-3. **Principio del Minimo Privilegio**: Dopo la verifica di `--install-extras`, le directory sono impostate a `0700` e i file regolari a `0600`. Il bit di esecuzione (`0700`) è concesso esclusivamente agli entrypoint runtime autorizzati (`chat/tui-repl.sh`, `gui-py/gui-py.sh`, `security/output-sanitizer.sh`), oltre agli script `.sh` sotto `test/` quando presenti per la futura Test Suite v2.
+3. **Principio del Minimo Privilegio**: Dopo la verifica di `--install-extras`, le directory sono impostate a `0700` e i file regolari a `0600`. Il bit di esecuzione (`0700`) è concesso esclusivamente agli entrypoint runtime autorizzati (`chat/tui-repl.sh`, `gui-py/gui-py.sh`, `security/output-sanitizer.sh`).
 4. **Modello Manifest-Authorized (Ed25519 + SHA-256)**: Nessun modulo `vendor` viene caricato o eseguito implicitamente; ogni risorsa deve superare `validate_path_security` (`nlink == 1`, assenza di symlink, proprietà UID, permessi non scrivibili da gruppo/altri), essere registrata in `extras/manifest.sha256` (*closed allowlist* durante `--install-extras`) e superare la verifica obbligatoria della firma **Ed25519** (`manifest.sha256.sig` + `official-ed25519.pub`) su copia di staging isolata. Qualsiasi firma mancante/invalida, mismatch SHA-256 o violazione di percorso applica una politica *fail-closed* immediata restituendo `17` (`BASH4LLM_ERR_SEC`).
 
 ---
@@ -101,7 +100,7 @@ extras/
 ├── gui-py/        # WebApp GUI locale basata su FastAPI / Python 3.10+
 ├── hooks/         # Gate semantici e filtri post-esecuzione (SML Gate)
 ├── providers/     # Moduli driver per provider LLM OpenAI-compatibili
-├── security/      # Key Vault cifrato OpenSSL, sanitizzazione ANSI e generatore manifest
+├── security/      # Key Vault cifrato OpenSSL e sanitizzazione ANSI
 └── session/       # Advanced Session Engine (NDJSON segmentato, rotazione e cache)
 ```
 
@@ -146,7 +145,7 @@ extras/
 ### 6. Autocompletamento e Documentazione (`extras/docs/`)
 * **Shell Completion Module (`bash4llm-completion.sh`)**
   * **Attivazione:** Sourcing diretto (`source extras/docs/bash4llm-completion.sh`) oppure sourcing del Core (`. ./bash4llm`), che carica lo script solo dopo copia di staging in `BASH4LLM_TMPDIR` e verifica obbligatoria Ed25519 + SHA-256.
-  * **Caratteristiche:** Autocompletamento contestuale nativo per Bash 4.0+ per le 70 opzioni/alias CLI del Core (`post-C3`), modelli locali per provider attivo e codici di errore diagnostici.
+  * **Caratteristiche:** Autocompletamento contestuale nativo per Bash 4.0+ per le 69 opzioni/alias CLI in `opts=()` del Core (`post-C4`, escluso `--` e le forme `=`), modelli locali per provider attivo e codici di errore diagnostici.
 * **Guide e Manuali:**
   * `help.txt` (`./bash4llm -h` / `--help`)
   * `manual-en.txt` (`./bash4llm --man`) e `manual-it.txt` (`./bash4llm --man-it`) — verificati via Ed25519 + SHA-256 su staging copy prima della paginazione (`less` con `LESSSECURE=1` in `_run_clean_env` su TTY, fallback a `cat`; `rc=15` se file assente, nessun fallback tra lingue)
@@ -156,17 +155,17 @@ extras/
 
 ## Gestione dell'Integrità Crittografica del Manifest
 
-Nel Core `v2.9.0.0` (`post-C3`), l'integrità di `extras/` richiede obbligatoriamente **entrambi** i controlli: il manifest `manifest.sha256` (*closed allowlist*) e la firma Ed25519 valida (`manifest.sha256.sig` verificata con `official-ed25519.pub`). L'assenza della firma causa rifiuto *fail-closed* (`rc=17`) sia con `--install-extras` sia a runtime.
+Nel Core `v2.9.0.0` (`post-C4`), l'integrità di `extras/` richiede obbligatoriamente **entrambi** i controlli: il manifest `manifest.sha256` (*closed allowlist*) e la firma Ed25519 valida (`manifest.sha256.sig` verificata con `official-ed25519.pub`). L'assenza della firma causa rifiuto *fail-closed* (`rc=17`) sia con `--install-extras` sia a runtime.
 
 ```bash
-# 1. Generazione di una nuova coppia di chiavi Ed25519 e firma completa (richiesto per uso con Core post-C3)
-./extras/security/generate-manifest.sh --generate-key
+# 1. Generazione di una nuova coppia di chiavi Ed25519 e firma completa (chiave privata fuori dal repository)
+./tools/generate-manifest.sh --generate-key --key /percorso/fuori-dal-repo/extras-private-key.pem
 
 # 2. Firma con chiave privata Ed25519 esistente
-./extras/security/generate-manifest.sh --key /percorso/alla/chiave-privata.pem
+./tools/generate-manifest.sh --key /percorso/fuori-dal-repo/extras-private-key.pem
 
 # 3. Solo rigenerazione locale dei checksum (NON installabile né caricabile dal Core senza successiva firma .sig)
-./extras/security/generate-manifest.sh --no-sign-if-missing-key
+./tools/generate-manifest.sh --no-sign-if-missing-key
 ```
 
 > **Avvertenza:** Per aggiungere provider personalizzati non firmati senza rigenerare e rifirmare il manifest ufficiale, collocarli in `bash4llm.d/local-extras/providers/<nome>.sh` e invocarli con `--provider local:<nome>`.
@@ -183,7 +182,7 @@ The `extras/` directory hosts the modular, optional extension ecosystem for **Ba
 All components residing in `extras/` strictly adhere to four primary architectural invariants:
 1. **Zero-Eval**: Zero usage of dynamic `eval` commands on inputs, payload construction, or generated outputs.
 2. **Isolated Workspace**: Absolute avoidance of the shared system `/tmp` directory. All temporary files reside under `BASH4LLM_TMPDIR` / `RUN_TMPDIR` with restrictive `0700` permissions (`umask 077`).
-3. **Principle of Least Privilege**: Upon `--install-extras`, directories are strictly set to `0700` and regular files to `0600`. Executable bits (`0700`) are strictly restricted to the authorized runtime entrypoints (`chat/tui-repl.sh`, `gui-py/gui-py.sh`, `security/output-sanitizer.sh`), plus `test/*.sh` scripts when present for the upcoming Test Suite v2.
+3. **Principle of Least Privilege**: Upon `--install-extras`, directories are strictly set to `0700` and regular files to `0600`. Executable bits (`0700`) are strictly restricted to the authorized runtime entrypoints (`chat/tui-repl.sh`, `gui-py/gui-py.sh`, `security/output-sanitizer.sh`).
 4. **Manifest-Authorized Security Model (Ed25519 + SHA-256)**: No `vendor` module is implicitly executed from disk; every resource must pass `validate_path_security` (`nlink == 1`, no symlinks, UID ownership, non-group/world-writable), be listed in `extras/manifest.sha256` (enforced as a closed allowlist by `--install-extras`), and pass mandatory **Ed25519** signature verification (`manifest.sha256.sig` + `official-ed25519.pub`) via isolated staging copy. Any missing/invalid signature, hash mismatch, or path violation triggers a fail-closed exit with code `17` (`BASH4LLM_ERR_SEC`).
 
 ---
@@ -197,7 +196,7 @@ extras/
 ├── gui-py/        # Local WebApp GUI powered by FastAPI / Python 3.10+
 ├── hooks/         # Semantic safety gates and post-execution hooks (SML Gate)
 ├── providers/     # Modular drivers for OpenAI-compatible LLM providers
-├── security/      # Encrypted OpenSSL Key Vault, ANSI sanitizer, and manifest generator
+├── security/      # Encrypted OpenSSL Key Vault and ANSI sanitizer
 └── session/       # Advanced Session Engine (Segmented NDJSON, rotation, caching)
 ```
 
@@ -242,7 +241,7 @@ extras/
 ### 6. Autocompletion & Documentation (`extras/docs/`)
 * **Native Shell Completion (`bash4llm-completion.sh`)**
   * **Activation:** Direct source (`source extras/docs/bash4llm-completion.sh`) or core sourcing (`. ./bash4llm`), which stages the script into `BASH4LLM_TMPDIR` and verifies its Ed25519 signature and SHA-256 digest before sourcing.
-  * **Features:** Contextual autocompletion for Bash 4.0+ covering the 70 Core CLI options/aliases (`post-C3`), cached local provider models, and diagnostic error codes.
+  * **Features:** Contextual autocompletion for Bash 4.0+ covering the 69 Core CLI options/aliases in `opts=()` (`post-C4`, excluding `--` and `=` forms), cached local provider models, and diagnostic error codes.
 * **Technical Manuals:**
   * `help.txt` (`./bash4llm -h` / `--help`)
   * `manual-en.txt` (`./bash4llm --man`) and `manual-it.txt` (`./bash4llm --man-it`) — verified via Ed25519 + SHA-256 on a staging copy before display (`less` with `LESSSECURE=1` inside `_run_clean_env` on TTY, fallback to `cat`; explicit `rc=15` if missing, no cross-language fallback)
@@ -252,17 +251,17 @@ extras/
 
 ## Supply Chain Security & Manifest Integrity
 
-In Core `v2.9.0.0` (`post-C3`), `extras/` integrity enforces **both** `manifest.sha256` (closed allowlist) and a valid Ed25519 signature (`manifest.sha256.sig` verified against `official-ed25519.pub`). Missing or invalid signatures fail closed (`rc=17`) both during `--install-extras` and at runtime.
+In Core `v2.9.0.0` (`post-C4`), `extras/` integrity enforces **both** `manifest.sha256` (closed allowlist) and a valid Ed25519 signature (`manifest.sha256.sig` verified against `official-ed25519.pub`). Missing or invalid signatures fail closed (`rc=17`) both during `--install-extras` and at runtime.
 
 ```bash
-# 1. Generate a new Ed25519 key pair and sign the manifest (required for Core post-C3)
-./extras/security/generate-manifest.sh --generate-key
+# 1. Generate a new Ed25519 key pair and sign the manifest (keep private key outside repository)
+./tools/generate-manifest.sh --generate-key --key /path/outside/repo/extras-private-key.pem
 
 # 2. Sign manifest with an existing Ed25519 private key
-./extras/security/generate-manifest.sh --key /path/to/private-key.pem
+./tools/generate-manifest.sh --key /path/outside/repo/extras-private-key.pem
 
 # 3. Regenerate checksums locally without signing (NOT installable or loadable by Core until signed)
-./extras/security/generate-manifest.sh --no-sign-if-missing-key
+./tools/generate-manifest.sh --no-sign-if-missing-key
 ```
 
 > **Note:** Unsigned user-created providers do not belong in signed `extras/`; place them in `bash4llm.d/local-extras/providers/<name>.sh` and invoke them with `--provider local:<name>`.

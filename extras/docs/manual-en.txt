@@ -247,8 +247,8 @@ OPTIONS
         overwrites it transactionally and securely.
 
     --threshold NUMBER
-        Sets the threshold limit, expressed in text characters (default 1000 
-        characters), above which the response produced by the LLM is 
+        Sets the threshold limit, expressed in bytes (default 1000 bytes),
+        above which the response produced by the LLM is
         automatically and permanently saved in the interaction history directory.
 
     --save
@@ -369,8 +369,8 @@ OPTIONS
         warnings on standard error.
 
     --debug
-        Enables advanced diagnostics mode for developers. Writes detailed log 
-        messages to standard error and preserves temporary runtime files.
+        Enables advanced diagnostics mode for developers. Writes detailed log
+        messages to standard error (set DEBUG_PRESERVE=1 to keep RUN_TMPDIR on exit).
 
     --show-config
         Generates a structured tabular view of current runtime parameters 
@@ -406,9 +406,9 @@ OPTIONS
         Emits single-line structured JSON diagnostics on standard error.
 
     --test
-        Reserved for future Test Suite v2 (extras/test/ is currently excluded).
-        Core verifies Ed25519 signature and delegates to
-        extras/test/run-all-tests.sh only if that suite is present and signed.
+        Reserved placeholder for future use. Prints a neutral notice and exits
+        with code 15 (BASH4LLM_ERR_TMP). Automated repository tests reside in
+        tests/ (smoke.sh and regression_tests.sh).
 
     --bootstrap-only
         Executes environment bootstrap and exit without making API calls.
@@ -663,9 +663,9 @@ EXIT CODES
         Provider API rejected the request, returned HTTP error status, or yielded empty completion.
 
     17 (BASH4LLM_ERR_SEC)
-        Security policy violation: insecure group/world writable file permissions, 
-        symbolic link detected on critical path, or cryptographic SHA-256 module 
-        integrity check failure against manifest.sha256.
+        Security policy violation: insecure group/world writable file permissions,
+        symbolic link or multiple hard-links (nlink != 1) detected on critical
+        path, or mandatory Ed25519 signature / SHA-256 manifest verification failure.
 
 OPERATIONAL MODES
     bash4llm implements seven main operational modes:
@@ -711,14 +711,16 @@ INTERNAL IMPLEMENTATION DETAILS
     secrets in argv / ps), and deleted immediately upon return.
 
   2. Cryptographic Module Integrity, Manifest Verification and Read-Only Guards
-    Vendor extras (providers, hooks, openssl-helper.sh, session-engine.sh,
-    bash4llm-completion.sh, tui-repl.sh, gui-py.sh) are validated via
-    validate_path_security (no symlinks, EUID match, no group/world write,
-    nlink == 1 on regular files), copied to private staging files via
-    _safe_copy_regular_file, and verified fail-closed (rc=17) against a
-    snapshot of manifest.sha256, its mandatory Ed25519 signature (.sig), and
-    official-ed25519.pub. At bootstrap end, _lock_security_guards marks
-    security/stat/P-NEUTRAL functions and probed tool paths readonly.
+    Vendor extras are validated via validate_path_security (no symlinks, EUID
+    match, no group/world write, nlink == 1 on regular files) and verified
+    fail-closed (rc=17) against a snapshot of manifest.sha256, its mandatory
+    Ed25519 signature (.sig), and official-ed25519.pub. Sourced/read assets
+    (providers, hooks, openssl-helper.sh, session-engine.sh,
+    bash4llm-completion.sh, manual-*.txt) are copied to private staging files
+    via _safe_copy_regular_file first; exec-delegated entrypoints (tui-repl.sh,
+    gui-py.sh) are verified in-place prior to exec bash. At bootstrap end,
+    _lock_security_guards marks security/stat/P-NEUTRAL functions and probed
+    tool paths readonly.
 
   3. Thread PII Anonymization and Locking
     Raw thread IDs are validated first by thread_validate_id and then hashed to
