@@ -6706,7 +6706,7 @@ _b4l_provider_call_streaming() {
       return "${BASH4LLM_ERR_SEC:-17}"
     fi
     if [ "${buf_size:-0}" -gt "$mode_b_limit" ]; then
-      log_error "TMP" "Streaming buffer exceeded ${mode_b_limit} bytes limit (Modalita B)"
+      log_error "TMP" "Streaming buffer exceeded ${mode_b_limit} bytes limit (Mode B)"
       rm -f -- "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" "$hdr_dump" 2>/dev/null || true
       return "${BASH4LLM_ERR_TMP:-15}"
     fi
@@ -6731,7 +6731,7 @@ _b4l_provider_call_streaming() {
       return "$BASH4LLM_ERR_API"
     fi
     if [ "$rc_jq" -ne 0 ] || [ "$rc_dm" -ne 0 ] || [ "$rc_san" -ne 0 ] || [ "$rc_head" -ne 0 ]; then
-      log_error "CURL" "Streaming Modalita B pipeline failed (jq=${rc_jq}, dm=${rc_dm}, san=${rc_san}, head=${rc_head})"
+      log_error "CURL" "Streaming Mode B pipeline failed (jq=${rc_jq}, dm=${rc_dm}, san=${rc_san}, head=${rc_head})"
       rm -f -- "$stream_buf" "$err_flag" "$resp_raw" "$raw_cap" "$resp_lines" "$resp_valid" "$resp_chunks" "$curl_err_log" 2>/dev/null || true
       return "$BASH4LLM_ERR_CURL_FAILED"
     fi
@@ -8539,7 +8539,7 @@ perform_request_once() {
         return "$BASH4LLM_ERR_API"
       fi
 
-      # SYNTAX & SML VALIDATION ENGINE (Executed BEFORE dry-run early exit; parity with Modalita B / B-13.1)
+      # SYNTAX & SML VALIDATION ENGINE (Executed BEFORE dry-run early exit; parity with Mode B / B-13.1)
       if is_truthy "${VALIDATE_SML:-0}" || [ -n "${VALIDATE_REGEX:-}" ]; then
         local val_raw="" val_buf=""
         val_raw="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" val.raw 2>/dev/null)" || { release_thread_lock; return "${BASH4LLM_ERR_TMP:-15}"; }
@@ -9163,7 +9163,7 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
     fi
   fi
 
-  # Auto-load shell completion script via staging copy (D7c Modello A / D10 / T7b)
+  # Auto-load shell completion script via staging copy (D7c Model A / D10 / T7b)
   _comp_extras_base="${BASH4LLM_EXTRAS_DIR:-}"
   _comp_extras_base="${_comp_extras_base%/}"
   if [ -n "$_comp_extras_base" ]; then
