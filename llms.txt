@@ -30,7 +30,7 @@ Operating system environment: Linux (Debian/Ubuntu/Fedora), macOS (Homebrew Bash
 - [CLI Help Reference](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/docs/help.txt): Command-line flags, options syntax, and exit code definitions.
 - [User Manual (Canonical - EN)](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/docs/manual-en.txt): Comprehensive manual covering configuration, streaming, templates, and batch processing (accessible via `./bash4llm --man` with Ed25519 integrity verification).
 - [User Manual (Italian Translation)](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/docs/manual-it.txt): Comprehensive usage manual in Italian (accessible via `./bash4llm --man-it` with Ed25519 integrity verification).
-- [Core Technical Notes](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/docs/core-notes.sh): Executable technical documentation script detailing internal helper functions and diagnostic mappings.
+- [Core Technical Notes](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/docs/core-notes.sh): Non-executing technical documentation script parsed read-only via AWK, detailing internal helper functions and diagnostic mappings.
 - [Shell Completion Script](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/docs/bash4llm-completion.sh): Context-aware Bash autocompletion script for subcommands, flags, models, and providers.
 
 ---
@@ -42,7 +42,7 @@ Operating system environment: Linux (Debian/Ubuntu/Fedora), macOS (Homebrew Bash
 - [OpenSSL Encrypted Vault Guide](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/security/OPENSSL-HELPER.md): Cryptographic vault architecture (`keys.enc`, `keys.rec`, `keys.dat`), master key wrapping, and RAM session context (`_B4L_RT_CTX`).
 - [OpenSSL Helper Module](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/security/openssl-helper.sh): Cryptographic engine providing non-interactive vault decryption, offline recovery, and TLS diagnostics.
 - [Output Sanitizer Engine](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/security/output-sanitizer.sh): Zero-eval stream sanitizer filtering ANSI escape sequences, non-printable bytes, and shell metacharacters.
-- [Manifest Generator](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/security/generate-manifest.sh): Maintenance script generating SHA-256 checksums and Ed25519 signatures for vendor extras modules (excluded from deployed runtime extras bundle).
+- [Manifest Generator](https://raw.githubusercontent.com/kamaludu/bash4llm/main/tools/generate-manifest.sh): Maintenance script generating SHA-256 checksums and Ed25519 signatures for vendor extras modules (lives in `tools/`, outside the runtime `extras/` bundle).
 - [Integrity Manifest (SHA-256)](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/manifest.sha256): Cryptographic manifest used by `verify_module_integrity` and `--install-extras` for closed-allowlist fail-closed verification.
 - [Integrity Signature](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/manifest.sha256.sig): Mandatory Ed25519 cryptographic signature of the manifest file.
 - [Official Public Key](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/official-ed25519.pub): Official Ed25519 public key used for manifest signature verification.
@@ -90,8 +90,8 @@ Operating system environment: Linux (Debian/Ubuntu/Fedora), macOS (Homebrew Bash
 
 ## QA & Test Suite
 
-- [Test Suite v2 Entrypoint](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/test/run-all-tests.sh): Reserved entrypoint for the verified automated test suite orchestrator (invoked via `./bash4llm --test`; the legacy test directory `extras/test/` is excluded from the deployed extras bundle pending replacement by Test Suite v2; legacy `--run-all-test` and `--run-all-tests` flags have been removed).
-- [Test Suite Overview (Legacy Reference)](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/test/README-tests.md): Historical reference for the 6-level test harness architecture.
+- [Smoke Test](https://raw.githubusercontent.com/kamaludu/bash4llm/main/tests/smoke.sh): Offline dry-run smoke test verifying isolated payload generation and zero `curl` calls.
+- [Regression Test Suite](https://raw.githubusercontent.com/kamaludu/bash4llm/main/tests/regression_tests.sh): Offline static, CLI, functional, security, and isolation suite (the legacy `extras/test/` gatekeeper has been removed; `--test` is a neutral reserved placeholder returning `rc=15`).
 
 ---
 
