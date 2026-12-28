@@ -93,7 +93,7 @@ I moduli aggiuntivi (provider `gemini`, `huggingface`, `mistral`, `openrouter`, 
 
 #### Meccanismi di Sicurezza dell'Installer:
 1. **Verifica Firma Ed25519, SHA-256 e Closed Allowlist**: L'installer copia in una directory di staging dentro `bash4llm.d/` ed esige firma **Ed25519** valida (`manifest.sha256.sig` + `official-ed25519.pub`), corrispondenza SHA-256 per ogni modulo e assenza di file non elencati in `extras/manifest.sha256` (*closed allowlist*). Ogni violazione arresta l'installazione in modo atomico (`rc=17`, `BASH4LLM_ERR_SEC`) prima di sostituire la destinazione.
-2. **Principio del Minimo Privilegio e Permessi del Filesystem**: Solo dopo la verifica crittografica, le directory ricevono `0700` e i file regolari `0600`. Il bit eseguibile (`0700`) viene applicato esclusivamente a `security/output-sanitizer.sh`, `chat/tui-repl.sh`, `gui-py/gui-py.sh` e agli eventuali `test/*.sh` per la futura Test Suite v2.
+2. **Principio del Minimo Privilegio e Permessi del Filesystem**: Solo dopo la verifica crittografica, le directory ricevono `0700` e i file regolari `0600`. Il bit eseguibile (`0700`) viene applicato esclusivamente a `security/output-sanitizer.sh`, `chat/tui-repl.sh` e `gui-py/gui-py.sh`.
 3. **Rifiuto Symlink, File Speciali e Hardlink**: L'installer rifiuta symlink, file non regolari, caratteri di controllo/`\` nei path e metadati con `nlink != 1`; la destinazione deve risiedere strettamente dentro `BASH4LLM_DIR` senza collidere con altre sottocartelle gestite.
 
 ---
@@ -165,8 +165,7 @@ bash4llm.d/
     ├── docs/                              # Documentazione (core-notes.sh, help.txt, manual-en.txt, manual-it.txt, bash4llm-completion.sh)
     ├── providers/                         # Provider Vendor (gemini.sh, huggingface.sh, mistral.sh, openrouter.sh)
     ├── session/                           # Gestore di sessione avanzato (session-engine.sh)
-    ├── templates/                         # Template inclusi (sml.txt)
-    └── test/                              # Riservata alla futura Test Suite v2 (--test, attualmente esclusa)
+    └── templates/                         # Template inclusi (sml.txt)
 ```
 
 ---
