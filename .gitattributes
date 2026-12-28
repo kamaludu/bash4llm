@@ -1,0 +1,9 @@
+# Preserve LF line endings for shell scripts, Core, and integrity metadata
+bin/bash4llm text eol=lf
+*.sh text eol=lf
+extras/manifest.sha256 text eol=lf
+extras/official-ed25519.pub text eol=lf
+tests/good.json text eol=lf
+
+# Keep detached cryptographic signatures strictly binary (never normalize EOL)
+*.sig binary

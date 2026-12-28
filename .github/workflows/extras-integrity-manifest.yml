@@ -7,6 +7,7 @@ on:
       - 'bash4llm'
       - 'bin/bash4llm'
       - 'extras/**'
+      - 'tools/generate-manifest.sh'
       - '!extras/manifest.sha256'
       - '!extras/manifest.sha256.sig'
       - '.github/workflows/extras-integrity-manifest.yml'
@@ -16,6 +17,7 @@ on:
       - 'bash4llm'
       - 'bin/bash4llm'
       - 'extras/**'
+      - 'tools/generate-manifest.sh'
       - '.github/workflows/extras-integrity-manifest.yml'
   workflow_dispatch:
 
@@ -36,8 +38,8 @@ jobs:
           ED25519_PRIVATE_KEY: ${{ secrets.ED25519_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          chmod +x extras/security/generate-manifest.sh
-          
+          chmod +x tools/generate-manifest.sh
+
           if [ -n "${ED25519_PRIVATE_KEY:-}" ]; then
             CI_KEY_DIR="$(mktemp -d "${RUNNER_TEMP:-$PWD}/.b4l-key.XXXXXX")"
             trap 'rm -rf -- "${CI_KEY_DIR:-}"' EXIT
@@ -45,10 +47,10 @@ jobs:
             CI_KEY_FILE="${CI_KEY_DIR}/ed25519.pem"
             ( umask 077; printf '%s\n' "$ED25519_PRIVATE_KEY" | tr -d '\r' > "$CI_KEY_FILE" )
             chmod 600 "$CI_KEY_FILE"
-            ./extras/security/generate-manifest.sh --key "$CI_KEY_FILE"
+            ./tools/generate-manifest.sh --key "$CI_KEY_FILE"
           else
             echo "ℹ️ Private key secret not set. Generating manifest without signature..."
-            ./extras/security/generate-manifest.sh --no-sign-if-missing-key
+            ./tools/generate-manifest.sh --no-sign-if-missing-key
           fi
 
       - name: 2. Commit & Push Official Manifest Updates (Main & Dispatch Only)
@@ -131,10 +133,9 @@ jobs:
           mkdir -p "${CI_WORK}/bash4llm.d" "${CI_WORK}/extras-src"
           chmod 700 "$CI_WORK" "${CI_WORK}/bash4llm.d" "${CI_WORK}/extras-src"
 
-          # Stage clean runtime bundle excluding maintainer-only generate-manifest.sh
-          # (explicitly excluded by generate-manifest.sh; any other unlisted file still fails rc=17)
+          # Stage ./extras unmodified (only tightening permissions to go-rwx for validate_path_security).
+          # With generate-manifest.sh moved to tools/, the entire extras/ tree must match the closed allowlist.
           cp -R -P ./extras/. "${CI_WORK}/extras-src/"
-          rm -f -- "${CI_WORK}/extras-src/security/generate-manifest.sh"
           chmod -R go-rwx -- "${CI_WORK}/extras-src"
 
           # Core v2.9.0.0 requires a valid Ed25519 signature (fail-closed rc=17 if missing/invalid).
