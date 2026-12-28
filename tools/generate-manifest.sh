@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # ======================================
 # Bash4LLM⁺ — Bash-first wrapper for the LLM
-# File: extras/security/generate-manifest.sh
+# File: tools/generate-manifest.sh
 # Component: Official Extras Manifest Generator & Ed25519 Signer
 # License: GPL-3.0-or-later
 # Repository: https://github.com/kamaludu/bash4llm
@@ -13,8 +13,8 @@ set -euo pipefail
 umask 077
 
 SCRIPT_NAME="generate-manifest.sh"
-SCRIPT_VERSION="1.2.0"
-SCRIPT_DATE="2026-12-25"
+SCRIPT_VERSION="1.2.1"
+SCRIPT_DATE="2026-12-28"
 
 # --------------------------------------------------
 # Pre-parse arguments for early flags
@@ -95,20 +95,26 @@ ${C_BCYAN}Options:${C_RST}
   ${C_BGREEN}-h, --help${C_RST}                    Show this help message
 
 ${C_BCYAN}Examples:${C_RST}
-  ./generate-manifest.sh --generate-key
-  ./generate-manifest.sh --key /path/to/private.pem --extras-dir ./bash4llm.d/extras
+  ./tools/generate-manifest.sh --generate-key --key /path/outside/repo/extras-private-key.pem
+  ./tools/generate-manifest.sh --key /path/outside/repo/extras-private-key.pem --extras-dir ./bash4llm.d/extras
 EOF
 }
 
 # Resolve script directory
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd -P)"
 
-# Intelligent auto-detection of extras directory
+# Intelligent auto-detection of extras directory (supports tools/, extras/, or extras/security/)
+_parent_dir="$(cd -- "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd -P)"
 if [ -d "${SCRIPT_DIR}/providers" ] || [ -f "${SCRIPT_DIR}/manifest.sha256" ]; then
   EXTRAS_DIR="$SCRIPT_DIR"
+elif [ -d "${_parent_dir}/providers" ] || [ -f "${_parent_dir}/manifest.sha256" ]; then
+  EXTRAS_DIR="$_parent_dir"
+elif [ -e "${_parent_dir%/}/extras" ] || [ -L "${_parent_dir%/}/extras" ]; then
+  EXTRAS_DIR="${_parent_dir%/}/extras"
 else
-  EXTRAS_DIR="$(cd -- "$SCRIPT_DIR/.." >/dev/null 2>&1 && pwd -P)"
+  EXTRAS_DIR=""
 fi
+unset _parent_dir
 
 KEY_FILE=""
 GENERATE_KEY=0
@@ -422,7 +428,7 @@ while IFS= read -r -d '' f; do
     manifest.sha256|manifest.sha256.sig|official-ed25519.pub|.b4l-gm.*)
       continue
       ;;
-    security/generate-manifest.sh|generate-manifest.sh|.*|*/.*|tools/*|*/tools/*|test/*|*/test/*|*.sig|*.pub|*.pem|*.key|*.tmp*|*.b64|*.swp|*~|*.bak|*.orig)
+    .*|*/.*|tools/*|*/tools/*|test/*|*/test/*|*.sig|*.pub|*.pem|*.key|*.tmp*|*.b64|*.swp|*~|*.bak|*.bak.*|*.orig)
       has_excluded_unlisted=1
       if [ -z "$excluded_examples" ]; then excluded_examples="$rel"; fi
       continue
