@@ -41,12 +41,12 @@
 * **Validatore SML v2.0 Nativo**: Il Core integra il controllo sintattico EBNF SML v2.0 in AWK puro (`_validate_sml_file`), verificando la conformità byte pre/post sanitizzazione e la corretta transizione degli stati per i 5 blocchi obbligatori. L'hook opzionale `sml-gate.sh` (`BASH4LLM_HOOK_MODULE=sml-gate`) effettua lo stripping dei fence Markdown e la convalida semantica dell'enum `EVIDENCE_TYPE`.
 
 ### Invarianti di Non-Interferenza CLI & Esecuzione Batch
-* **Anti-Conflict Gates (Fail-Closed `rc=15`)**: Rifiuto all'avvio di combinazioni di opzioni incompatibili: `--stream` con `--json`/`--pretty` (D2); `--json-input` con `--thread` (B-07) o con `--batch` (ADV-3.1); `--dry-run` con validatori sintattici, comandi persistenti o `--vault` (D5).
+* **Anti-Conflict Gates (Fail-Closed `rc=15`)**: Rifiuto all'avvio di combinazioni di opzioni incompatibili: `--stream` con `--json`/`--pretty`; `--json-input` con `--thread` o con `--batch`; `--dry-run` con validatori sintattici, comandi persistenti o `--vault`.
 * **Ranking dei Codici d'Uscita in Modalità Batch (`_batch_exit_rank`)**: Se durante l'esecuzione di `--batch` si verificano errori eterogenei, il Core restituisce deterministicamente il codice a gravità maggiore ($17 > 15 > 10 > 11 > 16 > 12 > 13 > 14 > 0$) e registra ogni fallimento atomico in `history/batch-errors.log`.
 * **Sandboxing Isolato per `--dry-run`**: La simulazione di `buildpayload_*` viene isolata in una sandbox temporanea effimera ripulita da chiavi e certificati (`*vault*`, `*.enc`, `*.dat`, `*.key`), con verifica del perimetro prima di promuovere il payload.
 
 ### Riorganizzazione Test Suite e Tooling
-* **Rimozione gatekeeper `extras/test/` e suite del repository (`tests/`)**: Rimossi i vecchi flag CLI `--run-all-test` / `--run-all-tests` (C-07) e il gatekeeper verso `extras/test/run-all-tests.sh` (`post-C4`). Il flag **`--test`** resta un segnaposto neutro riservato a uso futuro (`rc=15`); i test automatici offline del repository risiedono in `tests/smoke.sh` e `tests/regression_tests.sh`.
+* **Rimozione gatekeeper `extras/test/` e suite del repository (`tests/`)**: Rimossi i vecchi flag CLI `--run-all-test` / `--run-all-tests` e il gatekeeper verso `extras/test/run-all-tests.sh`. Il flag **`--test`** resta un segnaposto neutro riservato a uso futuro (`rc=15`); i test automatici offline del repository risiedono in `tests/smoke.sh` e `tests/regression_tests.sh`.
 * **Ricollocazione generatore manifest (`tools/generate-manifest.sh`)**: Spostato fuori da `extras/` in `tools/` così `extras/` resta un bundle runtime puro direttamente installabile con `./bash4llm --install-extras ./extras` senza staging.
 
 ---
@@ -83,12 +83,12 @@
 * **Native SML v2.0 Validator**: Core integrates native EBNF SML v2.0 validation in pure AWK (`_validate_sml_file`), verifying pre/post sanitization byte identity and state transitions across all 5 mandatory sections. The opt-in `sml-gate.sh` hook (`BASH4LLM_HOOK_MODULE=sml-gate`) handles Markdown fence stripping and `EVIDENCE_TYPE` enum validation.
 
 ### CLI Anti-Conflict Invariants & Batch Execution
-* **Anti-Conflict Gates (Fail-Closed `rc=15`)**: Early rejection of conflicting option combinations: `--stream` with `--json`/`--pretty` (D2); `--json-input` with `--thread` (B-07) or with `--batch` (ADV-3.1); `--dry-run` with syntax validators, persistent commands, or `--vault` (D5).
+* **Anti-Conflict Gates (Fail-Closed `rc=15`)**: Early rejection of conflicting option combinations: `--stream` with `--json`/`--pretty`; `--json-input` with `--thread` or with `--batch`; `--dry-run` with syntax validators, persistent commands, or `--vault`.
 * **Batch Exit Code Ranking (`_batch_exit_rank`)**: When `--batch` encounters heterogeneous failures, Core deterministically returns the highest-severity exit code ($17 > 15 > 10 > 11 > 16 > 12 > 13 > 14 > 0$) and appends structured error entries to `history/batch-errors.log`.
 * **Isolated Sandboxing for `--dry-run`**: Execution of `buildpayload_*` is sandboxed within a temporary mock directory stripped of secret files (`*vault*`, `*.enc`, `*.dat`, `*.key`), validating path containment prior to payload promotion.
 
 ### Test Suite & Tooling Reorganization
-* **Removal of `extras/test/` gatekeeper and repository suite (`tests/`)**: Removed legacy CLI flags `--run-all-test` / `--run-all-tests` (C-07) and the gatekeeper delegating to `extras/test/run-all-tests.sh` (`post-C4`). The **`--test`** flag remains a neutral placeholder reserved for future use (`rc=15`); automated offline repository tests reside in `tests/smoke.sh` and `tests/regression_tests.sh`.
+* **Removal of `extras/test/` gatekeeper and repository suite (`tests/`)**: Removed legacy CLI flags `--run-all-test` / `--run-all-tests` and the gatekeeper delegating to `extras/test/run-all-tests.sh`. The **`--test`** flag remains a neutral placeholder reserved for future use (`rc=15`); automated offline repository tests reside in `tests/smoke.sh` and `tests/regression_tests.sh`.
 * **Manifest generator relocation (`tools/generate-manifest.sh`)**: Moved outside `extras/` into `tools/` so `extras/` stays a pure runtime bundle directly installable via `./bash4llm --install-extras ./extras` without staging.
 
 ---
