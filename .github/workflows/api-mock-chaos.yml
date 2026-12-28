@@ -5,11 +5,13 @@ on:
     branches: [ main ]
     paths:
       - 'bash4llm'
+      - 'bin/bash4llm'
       - '.github/workflows/api-mock-chaos.yml'
   pull_request:
     branches: [ main ]
     paths:
       - 'bash4llm'
+      - 'bin/bash4llm'
       - '.github/workflows/api-mock-chaos.yml'
   workflow_dispatch:
 
@@ -29,15 +31,21 @@ jobs:
           fi
 
           if [ -z "$B4L_BIN" ] || [ ! -f "$B4L_BIN" ]; then
-            echo "❌ ERROR: Executable file '\''bash4llm'\'' not found in repository!"
+            printf '%s\n' "❌ ERROR: Executable file 'bash4llm' not found in repository!"
             exit 1
           fi
 
           chmod +x "$B4L_BIN"
 
-          # Pre-create local model whitelist to ensure resolve_model succeeds
-          mkdir -p bash4llm.d/models
-          echo "llama-3.3-70b-versatile" > bash4llm.d/models/groq.txt
+          # Isolated BASH4LLM_DIR aligned regardless of bin/bash4llm vs ./bash4llm
+          CI_WORK="$(mktemp -d "${RUNNER_TEMP:-$PWD}/.b4l-chaos.XXXXXX")"
+          export BASH4LLM_DIR="${CI_WORK}/bash4llm.d"
+          export BASH4LLM_VAULT_ENABLED=0
+          export BASH4LLM_ALLOW_INSECURE_LOOPBACK=1
+          mkdir -p "${BASH4LLM_DIR}/models"
+          chmod 700 "$CI_WORK" "$BASH4LLM_DIR" "${BASH4LLM_DIR}/models"
+          echo "llama-3.3-70b-versatile" > "${BASH4LLM_DIR}/models/groq.txt"
+          chmod 600 "${BASH4LLM_DIR}/models/groq.txt"
 
           # 1. Start Python Mock HTTP Server with Reusable Socket and Content-Length Headers
           python3 -c '
@@ -82,12 +90,12 @@ jobs:
           ' &
           SERVER_PID=$!
 
-          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+          trap 'kill $SERVER_PID 2>/dev/null || true; rm -rf -- "${CI_WORK:-}"' EXIT
 
           # 2. Active Socket Polling
           echo "Waiting for Mock Server on port 18080..."
           READY=0
-          for i in {1..30}; do
+          for _ in {1..30}; do
             if python3 -c 'import socket; s = socket.socket(); s.connect(("127.0.0.1", 18080)); s.close()' 2>/dev/null; then
               READY=1
               break

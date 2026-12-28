@@ -13,12 +13,15 @@
 import asyncio
 from contextlib import asynccontextmanager
 import hashlib
+import html
 import json
+import math
 import os
 import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -36,9 +39,25 @@ from models import (
     VaultUnlockRequest, VaultKeyRequest, SetDefaultModelRequest
 )
 from security import (
-    validate_runtime_tmpdir,
+    MAX_ATTACHMENTS,
+    MAX_REQUEST_BODY_BYTES,
+    MAX_UPLOAD_BYTES,
+    MODEL_NAME_REGEX,
+    PROVIDER_NAME_REGEX,
+    TEMPLATE_NAME_REGEX,
+    THREAD_ID_REGEX,
+    VAULT_PROVIDER_REGEX,
     acquire_single_instance_lock,
-    verify_security_headers
+    apply_security_response_headers,
+    atomic_write_text,
+    is_path_no_symlinks,
+    read_safe_bytes,
+    resolve_verified_attachment_path,
+    validate_runtime_tmpdir,
+    validate_text_bytes,
+    verify_loopback_host,
+    verify_safe_regular_file,
+    verify_security_headers,
 )
 from ipc import (
     execute_job_subprocess,
@@ -48,8 +67,22 @@ from ipc import (
     test_vault_unlock_ipc,
     save_vault_api_key_ipc,
     get_vault_keys_ipc,
-    THREAD_ID_REGEX
 )
+
+SESSION_IDLE_SECONDS = 1800.0
+MAX_CONCURRENT_JOBS = 10
+MAX_THREADS_INDEX = 500
+MAX_VAULT_UNLOCK_FAILURES = 5
+VAULT_UNLOCK_WINDOW_SECONDS = 60.0
+_vault_unlock_failures: List[float] = []
+
+_STRIPPED_ENV_KEYS = frozenset({
+    "BASH_ENV", "ENV", "CDPATH", "GLOBIGNORE", "PS4", "BASH_XTRACEFD",
+    "BASH_LOADABLES_PATH", "BASH4LLM_AUTH_TOKEN", "BASH4LLM_VAULT_PASS",
+    "BASH4LLM_DECRYPTED_VAULT_JSON", "RUN_TMPDIR", "_B4L_RT_CTX",
+    "PYTHONSTARTUP",
+})
+_STRIPPED_ENV_PREFIXES = ("B4L_IPC_", "BASH_FUNC_")
 
 # Termux / Android Environment Detection
 IS_TERMUX = "TERMUX_VERSION" in os.environ or os.path.exists("/data/data/com.termux")
@@ -91,65 +124,228 @@ def _safe_float(value: Any, default: Optional[float] = None) -> Optional[float]:
         return default
 
 
-def _get_threads_index_path() -> str:
+def _safe_core_script_path() -> str:
+    try:
+        return config.core_script_path
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc))
+
+
+def _validate_provider_arg(provider: Optional[str], allow_none: bool = False) -> Optional[str]:
+    if provider is None:
+        if allow_none:
+            return None
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Provider is required")
+    val = provider.strip()
+    if not val or val == "list" or not PROVIDER_NAME_REGEX.match(val):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid provider identifier")
+    return val
+
+
+def _validate_model_arg(model: Optional[str]) -> Optional[str]:
+    if model is None:
+        return None
+    val = model.strip()
+    if not val:
+        return None
+    if not MODEL_NAME_REGEX.match(val):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid model identifier")
+    return val
+
+
+def _validate_template_arg(template: Optional[str]) -> Optional[str]:
+    if template is None:
+        return None
+    val = template.strip()
+    if not val:
+        return None
+    if not TEMPLATE_NAME_REGEX.match(val):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid template name")
+    return val
+
+
+def _read_safe_first_line(path: str) -> Optional[str]:
+    if not verify_safe_regular_file(path, check_nlink=True):
+        return None
+    try:
+        raw = read_safe_bytes(path, 4096, check_nlink=True)
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        return lines[0].strip() if lines else None
+    except Exception:
+        return None
+
+
+def _inspect_vault_state() -> Tuple[bool, bool, bool]:
+    """Returns (vault_exists, is_symlink_or_unsafe, is_partial)."""
+    cfg_dir = config.BASH4LLM_CONFIG_DIR.rstrip(os.sep)
+    if os.path.islink(cfg_dir):
+        return False, True, False
+    if os.path.exists(cfg_dir) and not is_path_no_symlinks(cfg_dir, allow_nonexistent=False):
+        return False, True, False
+
+    enc_f = os.path.join(cfg_dir, "keys.enc")
+    rec_f = os.path.join(cfg_dir, "keys.rec")
+    dat_f = os.path.join(cfg_dir, "keys.dat")
+
+    for f in (enc_f, rec_f, dat_f):
+        if os.path.islink(f):
+            return False, True, False
+        if os.path.lexists(f) and not verify_safe_regular_file(f, check_nlink=True):
+            return False, True, False
+
+    enc_e = os.path.isfile(enc_f)
+    rec_e = os.path.isfile(rec_f)
+    dat_e = os.path.isfile(dat_f)
+    if enc_e and dat_e:
+        return True, False, False
+    if enc_e or rec_e or dat_e:
+        return False, False, True
+    return False, False, False
+
+
+def _is_valid_session(session_id: Optional[str]) -> bool:
+    if not session_id or session_id not in sessions:
+        return False
+    now = time.time()
+    if (now - sessions[session_id]) > SESSION_IDLE_SECONDS:
+        sessions.pop(session_id, None)
+        return False
+    return True
+
+
+async def _read_limited_body(request: Request, max_bytes: int) -> bytes:
+    cl = request.headers.get("content-length")
+    if cl:
+        if not cl.isdigit() or int(cl) > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Request body exceeds maximum allowed size"
+            )
+    chunks: List[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Request body exceeds maximum allowed size"
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _run_core_cmd(
+    args: List[str],
+    include_vault_ctx: bool = False,
+    timeout: float = 15.0
+) -> Tuple[int, bytes, bytes]:
+    bash_bin = shutil.which("bash") or "bash"
+    cmd = [bash_bin, _safe_core_script_path(), *args]
+    popen_kwargs: Dict[str, Any] = {
+        "stdout": asyncio.subprocess.PIPE,
+        "stderr": asyncio.subprocess.PIPE,
+        "env": get_canonical_env(include_vault_ctx=include_vault_ctx),
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+
+    proc = await asyncio.create_subprocess_exec(*cmd, **popen_kwargs)
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        return (proc.returncode if proc.returncode is not None else 1), stdout, stderr
+    except asyncio.TimeoutError:
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            pass
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=3.0)
+        except Exception:
+            pass
+        return 124, b"", b"Core command timeout"
+
+
+def _get_threads_index_path() -> Optional[str]:
     threads_dir = os.path.join(config.BASH4LLM_CONFIG_DIR, "ui_state", "threads")
-    os.makedirs(threads_dir, mode=0o700, exist_ok=True)
-    return os.path.join(threads_dir, "index.json")
+    if not is_path_no_symlinks(threads_dir, allow_nonexistent=True):
+        return None
+    if not os.path.exists(threads_dir):
+        os.makedirs(threads_dir, mode=0o700, exist_ok=True)
+    if not is_path_no_symlinks(threads_dir, allow_nonexistent=False) or not os.path.isdir(threads_dir):
+        return None
+    index_file = os.path.join(threads_dir, "index.json")
+    if os.path.islink(index_file) or (os.path.exists(index_file) and not os.path.isfile(index_file)):
+        return None
+    return index_file
 
 
 def _read_persisted_threads() -> List[str]:
     index_file = _get_threads_index_path()
     threads_set = {"default"}
-    if os.path.isfile(index_file):
+    if index_file and verify_safe_regular_file(index_file, check_nlink=True):
         try:
-            with open(index_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            raw = read_safe_bytes(index_file, MAX_REQUEST_BODY_BYTES, check_nlink=True)
+            data = json.loads(raw.decode("utf-8", errors="strict"))
+            if isinstance(data, dict):
                 raw_threads = data.get("threads", [])
-                for t in raw_threads:
-                    tid = t if isinstance(t, str) else t.get("id")
-                    if tid and THREAD_ID_REGEX.match(str(tid)):
-                        threads_set.add(str(tid))
+                if isinstance(raw_threads, list):
+                    for t in raw_threads:
+                        tid = t if isinstance(t, str) else (t.get("id") if isinstance(t, dict) else None)
+                        if isinstance(tid, str) and THREAD_ID_REGEX.match(tid):
+                            threads_set.add(tid)
         except Exception:
             pass
-    
     return sorted(list(threads_set), key=lambda x: (x != "default", x))
 
 
 def _save_thread_to_index(thread_id: str) -> None:
     if not THREAD_ID_REGEX.match(thread_id):
         return
+    index_file = _get_threads_index_path()
+    if not index_file:
+        return
     threads = _read_persisted_threads()
     if thread_id not in threads:
+        if len(threads) >= MAX_THREADS_INDEX:
+            return
         threads.append(thread_id)
         threads = sorted(list(set(threads)), key=lambda x: (x != "default", x))
-    index_file = _get_threads_index_path()
     try:
-        with open(index_file, "w", encoding="utf-8") as f:
-            json.dump({"threads": threads}, f, indent=2)
+        atomic_write_text(index_file, json.dumps({"threads": threads}, indent=2), mode=0o600)
     except Exception:
         pass
 
 
 def _remove_thread_from_index(thread_id: str) -> None:
+    index_file = _get_threads_index_path()
+    if not index_file:
+        return
     threads = [t for t in _read_persisted_threads() if t != thread_id]
     if "default" not in threads:
         threads.insert(0, "default")
-    index_file = _get_threads_index_path()
     try:
-        with open(index_file, "w", encoding="utf-8") as f:
-            json.dump({"threads": threads}, f, indent=2)
+        atomic_write_text(index_file, json.dumps({"threads": threads}, indent=2), mode=0o600)
     except Exception:
         pass
 
 
-def get_canonical_env() -> Dict[str, str]:
+def get_canonical_env(include_vault_ctx: bool = False) -> Dict[str, str]:
     """
-    Constructs an authoritative environment dictionary for all subprocess invocations.
-    Guarantees that bash4llm never falls back to unaligned relative paths.
+    Constructs a sanitized environment dictionary for bash4llm subprocess invocations.
+    Propagates _B4L_RT_CTX strictly when include_vault_ctx=True (chat/refresh only).
+    Omits RUN_TMPDIR so Core allocates an isolated per-invocation run.XXXXXX directory.
     """
     env = {
         k: v for k, v in os.environ.items()
-        if not (k.endswith("_SECRET") or (k.endswith("_TOKEN") and k != "BASH4LLM_AUTH_TOKEN"))
+        if k not in _STRIPPED_ENV_KEYS
+        and not k.startswith(_STRIPPED_ENV_PREFIXES)
+        and not k.endswith("_SECRET")
+        and not k.endswith("_TOKEN")
     }
     env["BASH4LLM_DIR"] = config.BASH4LLM_DIR
     env["BASH4LLM_TMPDIR"] = config.BASH4LLM_TMPDIR
@@ -158,9 +354,8 @@ def get_canonical_env() -> Dict[str, str]:
     env["BASH4LLM_RUN_DIR"] = config.BASH4LLM_RUN_DIR
     env["BASH4LLM_EXTRAS_DIR"] = config.BASH4LLM_EXTRAS_DIR
     env["BASH4LLM_TEMPLATES_DIR"] = config.BASH4LLM_TEMPLATES_DIR
-    env["RUN_TMPDIR"] = config.BASH4LLM_TMPDIR
 
-    if config.vault_session_context:
+    if include_vault_ctx and config.vault_session_context:
         env["_B4L_RT_CTX"] = config.vault_session_context
 
     return env
@@ -168,8 +363,8 @@ def get_canonical_env() -> Dict[str, str]:
 
 def prune_expired_memory_records() -> None:
     """
-    Prevents unbounded RAM growth by evicting completed jobs older than 2 hours
-    or trimming excess capacity while protecting active executing jobs.
+    Prevents unbounded RAM growth by evicting completed jobs, stale SSE queues,
+    and expired idempotency records while protecting active executing jobs.
     """
     now = time.time()
     MAX_RECORDS = 200
@@ -181,6 +376,7 @@ def prune_expired_memory_records() -> None:
     ]
     for jid in expired_job_ids:
         jobs_registry.pop(jid, None)
+        job_queues.pop(jid, None)
 
     if len(jobs_registry) > MAX_RECORDS:
         inactive_jids = [
@@ -194,6 +390,11 @@ def prune_expired_memory_records() -> None:
         excess_count = len(jobs_registry) - MAX_RECORDS
         for jid in sorted_inactive[:excess_count]:
             jobs_registry.pop(jid, None)
+            job_queues.pop(jid, None)
+
+    orphan_queues = [jid for jid in job_queues if jid not in jobs_registry]
+    for jid in orphan_queues:
+        job_queues.pop(jid, None)
 
     expired_idem_keys = [
         k for k, j in idempotency_store.items()
@@ -252,36 +453,40 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-# Mount Static Files and Languages Directories
+# Mount Static Files and Languages Directories (reject symlinks)
 static_dir = os.path.join(config.script_dir, "static")
-if os.path.exists(static_dir):
+if os.path.isdir(static_dir) and not os.path.islink(static_dir):
     app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
 langs_dir = os.path.join(config.script_dir, "langs")
-if os.path.exists(langs_dir):
+if os.path.isdir(langs_dir) and not os.path.islink(langs_dir):
     app.mount("/langs", StaticFiles(directory=langs_dir), name="langs")
 
 
 def render_error_page(status_code: int, title: str, message: str) -> HTMLResponse:
     """
-    Safely renders error.html by replacing template placeholders server-side.
+    Safely renders error.html with strict HTML escaping on dynamic fields.
     """
+    safe_code = html.escape(f"HTTP {int(status_code)}", quote=True)
+    safe_title = html.escape(str(title), quote=True)
+    safe_message = html.escape(str(message), quote=True)
+
     error_html_path = os.path.join(static_dir, "error.html")
-    if os.path.exists(error_html_path):
+    if verify_safe_regular_file(error_html_path, check_nlink=True):
         try:
             with open(error_html_path, "r", encoding="utf-8") as f:
                 template = f.read()
             content = (
                 template
-                .replace("{{ERROR_STATUS_CODE}}", f"HTTP {status_code}")
-                .replace("{{ERROR_TITLE}}", title)
-                .replace("{{ERROR_MESSAGE}}", message)
+                .replace("{{ERROR_STATUS_CODE}}", safe_code)
+                .replace("{{ERROR_TITLE}}", safe_title)
+                .replace("{{ERROR_MESSAGE}}", safe_message)
             )
             return HTMLResponse(content=content, status_code=status_code)
         except Exception:
             pass
     return HTMLResponse(
-        content=f"<h1>HTTP {status_code} - {title}</h1><p>{message}</p>",
+        content=f"<h1>{safe_code} - {safe_title}</h1><p>{safe_message}</p>",
         status_code=status_code
     )
 
@@ -289,10 +494,9 @@ def render_error_page(status_code: int, title: str, message: str) -> HTMLRespons
 def _render_index_html() -> HTMLResponse:
     """
     Centralized helper to render index.html with HTTP 200 OK.
-    Guarantees visual and functional parity between / and /auth endpoints.
     """
     index_path = os.path.join(static_dir, "index.html")
-    if os.path.exists(index_path):
+    if verify_safe_regular_file(index_path, check_nlink=True):
         try:
             with open(index_path, "r", encoding="utf-8") as f:
                 return HTMLResponse(content=f.read(), status_code=status.HTTP_200_OK)
@@ -314,7 +518,7 @@ def find_available_loopback_port(start_port: int = 19970, max_attempts: int = 10
 
 def get_current_session(request: Request) -> str:
     session_id = request.cookies.get("session_id")
-    if not session_id or session_id not in sessions:
+    if not _is_valid_session(session_id):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Unauthorized session")
     sessions[session_id] = time.time()
     global server_has_seen_first_client
@@ -323,17 +527,56 @@ def get_current_session(request: Request) -> str:
 
 
 @app.middleware("http")
-async def protect_html_routes_middleware(request: Request, call_next):
+async def security_and_auth_middleware(request: Request, call_next):
+    try:
+        verify_loopback_host(request)
+    except HTTPException as exc:
+        accept_header = request.headers.get("accept", "").lower()
+        if "text/html" in accept_header and not request.url.path.startswith("/api"):
+            resp: Response = render_error_page(
+                status_code=exc.status_code,
+                title="Access Forbidden",
+                message=str(exc.detail)
+            )
+        else:
+            resp = JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+        apply_security_response_headers(resp)
+        return resp
+
     path = request.url.path
+    if request.method == "POST" and path == "/api/upload":
+        cl = request.headers.get("content-length")
+        if cl and (not cl.isdigit() or int(cl) > (MAX_UPLOAD_BYTES + 1048576)):
+            resp = JSONResponse(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                content={"detail": "Upload request exceeds maximum allowed size"}
+            )
+            apply_security_response_headers(resp)
+            return resp
+    elif request.method == "POST" and path == "/api/chat":
+        cl = request.headers.get("content-length")
+        if cl and (not cl.isdigit() or int(cl) > MAX_REQUEST_BODY_BYTES):
+            resp = JSONResponse(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                content={"detail": "Chat request exceeds maximum allowed size"}
+            )
+            apply_security_response_headers(resp)
+            return resp
+
     if path in ("/", "/index.html"):
         session_id = request.cookies.get("session_id")
-        if not session_id or session_id not in sessions:
-            return render_error_page(
+        if not _is_valid_session(session_id):
+            resp = render_error_page(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 title="Session Missing or Expired",
                 message="Your session is missing, expired, or access was denied by the backend security layer."
             )
-    return await call_next(request)
+            apply_security_response_headers(resp)
+            return resp
+
+    response = await call_next(request)
+    apply_security_response_headers(response)
+    return response
 
 
 @app.exception_handler(HTTPException)
@@ -352,7 +595,9 @@ async def custom_http_exception_handler(request: Request, exc: HTTPException):
         404: "Page Not Found",
         405: "Method Not Allowed",
         409: "Conflict",
+        413: "Payload Too Large",
         422: "Unprocessable Entity",
+        429: "Too Many Requests",
         500: "Internal Server Error"
     }
     title = title_map.get(status_code, f"HTTP Error {status_code}")
@@ -366,24 +611,26 @@ async def custom_http_exception_handler(request: Request, exc: HTTPException):
 @app.get("/auth")
 async def authenticate(one_time_token: str, request: Request):
     """
-    Validates single-use authentication token and directly establishes the authenticated GUI session.
-    Eliminates intermediate 302 redirects to prevent browser cookie drops on external invocations.
-    Executes synchronous in-memory token consumption without yields.
+    Validates single-use authentication token and consumes it strictly on valid match
+    (synchronous check-and-consume with zero await points).
     """
     global active_one_time_token
     token_to_verify = active_one_time_token
-    active_one_time_token = None  # Consume token immediately in memory before verification
 
-    if not token_to_verify or not secrets.compare_digest(one_time_token, token_to_verify):
+    if not token_to_verify or not one_time_token or not secrets.compare_digest(
+        one_time_token.encode("utf-8"),
+        token_to_verify.encode("utf-8")
+    ):
         return render_error_page(
             status_code=status.HTTP_401_UNAUTHORIZED,
             title="Invalid or Spent Token",
             message="The one-time authentication token provided in the URL is invalid, already spent, or expired."
         )
-    
+
+    active_one_time_token = None
     new_session_id = secrets.token_hex(32)
     sessions[new_session_id] = time.time()
-    
+
     global server_has_seen_first_client
     server_has_seen_first_client = True
 
@@ -430,10 +677,11 @@ async def heartbeat(request: Request, session_id: str = Depends(get_current_sess
 @app.post("/api/shutdown")
 async def shutdown_server(request: Request, session_id: str = Depends(get_current_session)):
     """
-    Triggers clean graceful shutdown of the GUI adapter instance.
+    Triggers clean graceful shutdown and clears in-memory Vault session context.
     """
     verify_security_headers(request, active_csrf_token, session_id)
-    
+    config.vault_session_context = None
+
     def _trigger_shutdown():
         time.sleep(0.5)
         os.kill(os.getpid(), signal.SIGINT)
@@ -449,41 +697,27 @@ async def list_models(
     session_id: str = Depends(get_current_session)
 ):
     verify_security_headers(request, active_csrf_token, session_id)
-    
-    active_provider = provider
+
+    active_provider = _validate_provider_arg(provider, allow_none=True)
     if not active_provider:
         provider_file = os.path.join(config.BASH4LLM_CONFIG_DIR, "provider")
-        if os.path.isfile(provider_file):
-            try:
-                with open(provider_file, "r", encoding="utf-8") as f:
-                    line = f.readline().strip()
-                    if line:
-                        active_provider = line
-            except Exception:
-                pass
+        saved_prov = _read_safe_first_line(provider_file)
+        if saved_prov and saved_prov != "list" and PROVIDER_NAME_REGEX.match(saved_prov):
+            active_provider = saved_prov
     active_provider = active_provider or "groq"
 
-    cmd = ["bash", config.core_script_path, "--provider", active_provider, "--list-models-raw"]
-
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=get_canonical_env()
+    rc, stdout, _ = await _run_core_cmd(
+        ["--provider", active_provider, "--list-models-raw"],
+        include_vault_ctx=False,
+        timeout=15.0
     )
-    stdout, _ = await proc.communicate()
-    models = [line.strip() for line in stdout.decode('utf-8', errors='replace').splitlines() if line.strip()]
+    if rc == 17:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Security policy rejected model lookup")
+    models = [line.strip() for line in stdout.decode("utf-8", errors="replace").splitlines() if line.strip()]
 
-    model_file = os.path.join(config.BASH4LLM_CONFIG_DIR, f"model.{active_provider}")
-    default_model = None
-    if os.path.isfile(model_file):
-        try:
-            with open(model_file, "r", encoding="utf-8") as f:
-                line = f.readline().strip()
-                if line:
-                    default_model = line
-        except Exception:
-            pass
+    prov_base = active_provider.split(":", 1)[-1]
+    model_file = os.path.join(config.BASH4LLM_CONFIG_DIR, f"model.{prov_base}")
+    default_model = _read_safe_first_line(model_file)
 
     return {
         "models": models,
@@ -499,18 +733,21 @@ async def set_default_model(
     session_id: str = Depends(get_current_session)
 ):
     verify_security_headers(request, active_csrf_token, session_id)
-    proc = await asyncio.create_subprocess_exec(
-        "bash", config.core_script_path,
-        "--provider", payload.provider,
-        "--set-default", payload.model,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=get_canonical_env()
+    prov = _validate_provider_arg(payload.provider, allow_none=False)
+    model = _validate_model_arg(payload.model)
+    if not model:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid model identifier")
+
+    rc, _, _ = await _run_core_cmd(
+        ["--provider", prov, "--set-default", model],
+        include_vault_ctx=False,
+        timeout=15.0
     )
-    await proc.communicate()
-    if proc.returncode != 0:
+    if rc == 17:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Security policy rejected default model update")
+    if rc != 0:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to set default model")
-    return {"status": "default_model_set", "provider": payload.provider, "model": payload.model}
+    return {"status": "default_model_set", "provider": prov, "model": model}
 
 
 @app.post("/api/models/refresh")
@@ -520,34 +757,29 @@ async def refresh_models(
     session_id: str = Depends(get_current_session)
 ):
     verify_security_headers(request, active_csrf_token, session_id)
-    cmd = ["bash", config.core_script_path]
-    if provider:
-        cmd.extend(["--provider", provider])
-    cmd.append("--refresh-models")
+    prov = _validate_provider_arg(provider, allow_none=True)
+    args: List[str] = []
+    if prov:
+        args.extend(["--provider", prov])
+    args.append("--refresh-models")
 
-    proc = await asyncio.create_subprocess_exec(
-        *cmd,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=get_canonical_env()
-    )
-    await proc.communicate()
-    if proc.returncode != 0:
+    rc, _, _ = await _run_core_cmd(args, include_vault_ctx=True, timeout=60.0)
+    if rc == 17:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Security policy rejected model refresh")
+    if rc == 10:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="API key missing or Vault locked")
+    if rc != 0:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to refresh models")
-    return {"status": "refreshed", "provider": provider or "default"}
+    return {"status": "refreshed", "provider": prov or "default"}
 
 
 @app.get("/api/providers")
 async def list_providers(request: Request, session_id: str = Depends(get_current_session)):
     verify_security_headers(request, active_csrf_token, session_id)
-    proc = await asyncio.create_subprocess_exec(
-        "bash", config.core_script_path, "--list-providers-raw",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=get_canonical_env()
-    )
-    stdout, _ = await proc.communicate()
-    providers = [line.strip() for line in stdout.decode('utf-8', errors='replace').splitlines() if line.strip()]
+    rc, stdout, _ = await _run_core_cmd(["--list-providers-raw"], include_vault_ctx=False, timeout=15.0)
+    if rc == 17:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Security policy rejected provider listing")
+    providers = [line.strip() for line in stdout.decode("utf-8", errors="replace").splitlines() if line.strip()]
     return {"providers": providers}
 
 
@@ -556,22 +788,24 @@ async def list_templates(request: Request, session_id: str = Depends(get_current
     verify_security_headers(request, active_csrf_token, session_id)
     templates_dir = config.BASH4LLM_TEMPLATES_DIR
     templates = []
-    if os.path.exists(templates_dir) and os.path.isdir(templates_dir):
+    if is_path_no_symlinks(templates_dir, allow_nonexistent=False) and os.path.isdir(templates_dir):
         for fname in sorted(os.listdir(templates_dir)):
-            if fname.endswith(".txt") and not fname.startswith("."):
-                templates.append(fname)
+            if fname.endswith(".txt") and not fname.startswith(".") and TEMPLATE_NAME_REGEX.match(fname):
+                if verify_safe_regular_file(os.path.join(templates_dir, fname), check_nlink=True):
+                    templates.append(fname)
     return {"templates": templates}
 
 
 @app.get("/api/vault/status")
 async def get_vault_status(request: Request, session_id: str = Depends(get_current_session)):
     verify_security_headers(request, active_csrf_token, session_id)
-    vault_file = os.path.join(config.BASH4LLM_CONFIG_DIR, "keys.enc")
-    vault_exists = os.path.isfile(vault_file)
-    unlocked = config.vault_session_context is not None
+    vault_exists, is_unsafe, is_partial = _inspect_vault_state()
+    if is_unsafe:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Unsafe vault path detected")
     return {
         "vault_exists": vault_exists,
-        "unlocked": unlocked
+        "vault_corrupted": is_partial,
+        "unlocked": config.vault_session_context is not None
     }
 
 
@@ -580,13 +814,21 @@ async def list_vault_keys(request: Request, session_id: str = Depends(get_curren
     verify_security_headers(request, active_csrf_token, session_id)
     if not config.vault_session_context:
         return {"keys": []}
-    
-    keys = await get_vault_keys_ipc(
+
+    keys, rc = await get_vault_keys_ipc(
         extras_dir=config.BASH4LLM_EXTRAS_DIR,
         config_dir=config.BASH4LLM_CONFIG_DIR,
         tmp_dir=config.BASH4LLM_TMPDIR,
-        master_password=config.vault_session_context
+        master_password=config.vault_session_context,
+        core_script_path=_safe_core_script_path(),
+        bash4llm_dir=config.BASH4LLM_DIR
     )
+    if rc == 17:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Vault security or integrity verification failed")
+    if rc == 2:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Vault authentication or MAC check failed")
+    if rc != 0:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to read vault keys")
     return {"keys": keys}
 
 
@@ -597,27 +839,62 @@ async def unlock_vault(
     session_id: str = Depends(get_current_session)
 ):
     verify_security_headers(request, active_csrf_token, session_id)
-    
-    vault_file = os.path.join(config.BASH4LLM_CONFIG_DIR, "keys.enc")
-    vault_exists = os.path.isfile(vault_file)
 
-    if not vault_exists and len(payload.master_password) < 11:
+    now = time.time()
+    _vault_unlock_failures[:] = [t for t in _vault_unlock_failures if (now - t) <= VAULT_UNLOCK_WINDOW_SECONDS]
+    if len(_vault_unlock_failures) >= MAX_VAULT_UNLOCK_FAILURES:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed unlock attempts. Wait 60 seconds and try again."
+        )
+
+    vault_exists, is_unsafe, is_partial = _inspect_vault_state()
+    if is_unsafe:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Unsafe vault path detected")
+    if is_partial:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Partial or corrupted vault files detected (keys.enc/keys.rec/keys.dat)"
+        )
+
+    master_pw = payload.master_password
+    if any(c in master_pw for c in ("\n", "\r", "\x00")) or not master_pw.strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Master Password must not be whitespace-only or contain line breaks"
+        )
+    if not vault_exists and len(master_pw) < 11:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Master Password must be at least 11 characters long"
         )
 
-    valid = await test_vault_unlock_ipc(
+    valid, rc, recovery_key = await test_vault_unlock_ipc(
         extras_dir=config.BASH4LLM_EXTRAS_DIR,
         config_dir=config.BASH4LLM_CONFIG_DIR,
         tmp_dir=config.BASH4LLM_TMPDIR,
-        master_password=payload.master_password
+        master_password=master_pw,
+        core_script_path=_safe_core_script_path(),
+        bash4llm_dir=config.BASH4LLM_DIR
     )
-    if not valid:
+    if rc == 17:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Vault security or integrity verification failed")
+    if rc == 3:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Master Password must be at least 11 characters long"
+        )
+    if rc == 1:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Vault initialization or I/O error")
+    if not valid or rc != 0:
+        _vault_unlock_failures.append(now)
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid master password")
-    
-    config.vault_session_context = payload.master_password
-    return {"status": "unlocked"}
+
+    _vault_unlock_failures.clear()
+    config.vault_session_context = master_pw
+    if recovery_key:
+        return {"status": "unlocked", "initialized": True, "recovery_key": recovery_key}
+    return {"status": "unlocked", "initialized": False}
 
 
 @app.post("/api/vault/keys")
@@ -629,18 +906,37 @@ async def save_vault_key(
     verify_security_headers(request, active_csrf_token, session_id)
     if not config.vault_session_context:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Vault is locked. Unlock vault first.")
-    
-    success = await save_vault_api_key_ipc(
+
+    prov = payload.provider.strip().lower()
+    if not VAULT_PROVIDER_REGEX.match(prov):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid provider name (allowed: a-z, 0-9, _, -)"
+        )
+    api_key = payload.api_key.strip()
+    if not api_key or any(c in api_key for c in ("\n", "\r", "\x00")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="API key must be non-empty and must not contain line breaks"
+        )
+
+    success, rc = await save_vault_api_key_ipc(
         extras_dir=config.BASH4LLM_EXTRAS_DIR,
         config_dir=config.BASH4LLM_CONFIG_DIR,
         tmp_dir=config.BASH4LLM_TMPDIR,
         master_password=config.vault_session_context,
-        provider=payload.provider,
-        api_key=payload.api_key
+        provider=prov,
+        api_key=api_key,
+        core_script_path=_safe_core_script_path(),
+        bash4llm_dir=config.BASH4LLM_DIR
     )
-    if not success:
+    if rc == 17:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Vault security or integrity verification failed")
+    if rc == 2:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Vault authentication or MAC check failed")
+    if not success or rc != 0:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to save key in vault")
-    return {"status": "key_saved", "provider": payload.provider}
+    return {"status": "key_saved", "provider": prov}
 
 
 @app.post("/api/upload")
@@ -650,23 +946,70 @@ async def upload_attachment(
     session_id: str = Depends(get_current_session)
 ):
     verify_security_headers(request, active_csrf_token, session_id)
-    
-    filename = os.path.basename(file.filename or "attachment.tmp")
-    safe_filename = "".join(c for c in filename if c.isalnum() or c in "._-")
-    if not safe_filename:
-        safe_filename = "attachment.tmp"
-    
-    upload_dir = os.path.join(config.BASH4LLM_TMPDIR, "gui_uploads")
-    os.makedirs(upload_dir, mode=0o700, exist_ok=True)
-    
-    file_path = os.path.join(upload_dir, f"{secrets.token_hex(8)}_{safe_filename}")
-    
-    content = await file.read()
-    with open(file_path, "wb") as f:
-        f.write(content)
-    os.chmod(file_path, 0o600)
 
-    return {"filename": safe_filename, "file_path": file_path, "size": len(content)}
+    raw_name = os.path.basename(file.filename or "attachment.txt")
+    safe_filename = "".join(c for c in raw_name if c.isalnum() or c in "._-").lstrip(".")[:100]
+    if not safe_filename or safe_filename in (".", ".."):
+        safe_filename = "attachment.txt"
+
+    upload_dir = os.path.join(config.BASH4LLM_TMPDIR, "gui_uploads")
+    if not is_path_no_symlinks(upload_dir, allow_nonexistent=True):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Unsafe upload directory")
+    if not os.path.exists(upload_dir):
+        os.makedirs(upload_dir, mode=0o700, exist_ok=True)
+    if not is_path_no_symlinks(upload_dir, allow_nonexistent=False) or not os.path.isdir(upload_dir):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Unsafe upload directory")
+    if sys.platform != "win32":
+        os.chmod(upload_dir, 0o700)
+
+    chunks: List[bytes] = []
+    total_size = 0
+    while True:
+        chunk = await file.read(65536)
+        if not chunk:
+            break
+        total_size += len(chunk)
+        if total_size > MAX_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"Attachment exceeds maximum allowed size ({MAX_UPLOAD_BYTES} bytes)"
+            )
+        chunks.append(chunk)
+
+    content = b"".join(chunks)
+    if total_size == 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Attachment is empty")
+    if not validate_text_bytes(content):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Attachment rejected: binary, invalid UTF-8, or disallowed control/bidi bytes detected"
+        )
+
+    file_path = os.path.join(upload_dir, f"{secrets.token_hex(8)}_{safe_filename}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = -1
+    try:
+        fd = os.open(file_path, flags, 0o600)
+        if sys.platform != "win32":
+            os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(content)
+            f.flush()
+    except OSError:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if not os.path.islink(file_path) and os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to store attachment")
+
+    return {"filename": safe_filename, "file_path": file_path, "size": total_size}
 
 
 @app.get("/api/threads")
@@ -680,13 +1023,19 @@ async def list_threads(request: Request, session_id: str = Depends(get_current_s
 async def create_thread(request: Request, session_id: str = Depends(get_current_session)):
     verify_security_headers(request, active_csrf_token, session_id)
     try:
-        body = await request.json()
-        thread_id = str(body.get("thread_id", "")).strip()
+        body_bytes = await _read_limited_body(request, 8192)
+        body = json.loads(body_bytes.decode("utf-8"))
+        thread_id = str(body.get("thread_id", "")).strip() if isinstance(body, dict) else ""
+    except HTTPException:
+        raise
     except Exception:
         thread_id = ""
 
     if not thread_id or not THREAD_ID_REGEX.match(thread_id):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid thread_id format")
+
+    if len(_read_persisted_threads()) >= MAX_THREADS_INDEX:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Maximum thread limit reached")
 
     _save_thread_to_index(thread_id)
     return {"status": "created", "thread_id": thread_id}
@@ -713,8 +1062,15 @@ async def get_thread_snapshot(thread_id: str, request: Request, session_id: str 
         config_dir=config.BASH4LLM_CONFIG_DIR,
         history_dir=config.BASH4LLM_HISTORY_DIR,
         tmp_dir=config.BASH4LLM_TMPDIR,
-        thread_id=thread_id
+        thread_id=thread_id,
+        core_script_path=_safe_core_script_path(),
+        bash4llm_dir=config.BASH4LLM_DIR
     )
+    if isinstance(snapshot, dict) and snapshot.get("_sec_error"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(snapshot.get("error", "Session Engine security check failed"))
+        )
     return snapshot
 
 
@@ -724,37 +1080,35 @@ async def delete_thread(thread_id: str, request: Request, session_id: str = Depe
     if not THREAD_ID_REGEX.match(thread_id):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid thread_id format")
 
-    proc = await asyncio.create_subprocess_exec(
-        "bash", config.core_script_path, "--delete-thread", thread_id,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        env=get_canonical_env()
+    rc, _, stderr = await _run_core_cmd(
+        ["--delete-thread", thread_id],
+        include_vault_ctx=False,
+        timeout=15.0
     )
-    await proc.communicate()
-    
-    # Complete cleanup of all matching files on disk (threads & sessions)
-    sha256_hex = hashlib.sha256(thread_id.encode('utf-8')).hexdigest()
-    for sub in ("sessions", "threads"):
-        d = os.path.join(config.BASH4LLM_HISTORY_DIR, sub)
-        if os.path.isdir(d):
-            for fname in (f"{thread_id}.ndjson", f"{sha256_hex}.ndjson"):
-                fp = os.path.join(d, fname)
-                if os.path.isfile(fp):
-                    try:
-                        os.remove(fp)
-                    except OSError:
-                        pass
-            try:
-                for f in os.listdir(d):
-                    if f.startswith(f"{thread_id}.") or f.startswith(f"{sha256_hex}."):
+    if rc == 17:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Security policy rejected thread deletion")
+    if rc != 0:
+        err_msg = stderr.decode("utf-8", errors="replace").strip() or "Failed to delete thread (locked or unavailable)"
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=err_msg[:512])
+
+    # Clean only legacy exact/SHA-256 residual files after Core succeeded (never symlink-following)
+    sha256_hex = hashlib.sha256(thread_id.encode("utf-8")).hexdigest()
+    sessions_dir = os.path.join(config.BASH4LLM_HISTORY_DIR, "sessions")
+    if is_path_no_symlinks(sessions_dir, allow_nonexistent=False) and os.path.isdir(sessions_dir):
+        try:
+            for fname in os.listdir(sessions_dir):
+                if fname == f"{thread_id}.ndjson" or fname == f"{sha256_hex}.ndjson" or fname.startswith(f"{sha256_hex}."):
+                    fp = os.path.join(sessions_dir, fname)
+                    if not os.path.islink(fp):
                         try:
-                            os.remove(os.path.join(d, f))
+                            if stat.S_ISREG(os.lstat(fp).st_mode):
+                                os.remove(fp)
                         except OSError:
                             pass
-            except Exception:
-                pass
+        except OSError:
+            pass
 
     _remove_thread_from_index(thread_id)
-
     return {"status": "deleted", "thread_id": thread_id}
 
 
@@ -763,16 +1117,19 @@ async def rename_thread(thread_id: str, payload: RenameThreadRequest, request: R
     verify_security_headers(request, active_csrf_token, session_id)
     if not THREAD_ID_REGEX.match(thread_id):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid thread_id format")
+    if any(c in payload.title for c in ("\n", "\r", "\x00")):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid control character in title")
 
-    proc = await asyncio.create_subprocess_exec(
-        "bash", config.core_script_path, "--rename-thread", thread_id, "--title", payload.title,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        env=get_canonical_env()
+    rc, _, stderr = await _run_core_cmd(
+        ["--rename-thread", thread_id, "--title", payload.title],
+        include_vault_ctx=False,
+        timeout=15.0
     )
-    _, stderr = await proc.communicate()
-    if proc.returncode != 0:
-        err_msg = stderr.decode('utf-8', errors='replace').strip() or "Failed to rename thread"
-        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=err_msg)
+    if rc == 17:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Security policy rejected thread rename")
+    if rc != 0:
+        err_msg = stderr.decode("utf-8", errors="replace").strip() or "Failed to rename thread"
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=err_msg[:512])
 
     return {"status": "renamed", "thread_id": thread_id, "title": payload.title}
 
@@ -785,43 +1142,108 @@ async def create_chat_job(
 ):
     verify_security_headers(request, active_csrf_token, session_id)
 
+    if idempotency_key is not None and len(idempotency_key) > 256:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Idempotency-Key too long")
+
+    active_count = sum(
+        1 for j in jobs_registry.values()
+        if j.state in (JobState.CREATED, JobState.STARTING, JobState.RUNNING, JobState.STREAMING, JobState.CANCEL_REQUESTED)
+    )
+    if active_count >= MAX_CONCURRENT_JOBS:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many concurrent jobs running"
+        )
+
     content_type = request.headers.get("content-type", "").lower()
     if "application/x-www-form-urlencoded" in content_type or "multipart/form-data" in content_type:
+        cl = request.headers.get("content-length")
+        if cl and (not cl.isdigit() or int(cl) > MAX_REQUEST_BODY_BYTES):
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail="Request body exceeds maximum allowed size"
+            )
         form_data = await request.form()
         raw_attachments = form_data.getlist("attachments") if hasattr(form_data, "getlist") else []
-        payload = ChatRequest(
-            thread_id=str(form_data.get("thread_id", "default") or "default"),
-            prompt=str(form_data.get("prompt", "")),
-            stream=str(form_data.get("stream", "true")).lower() in ("true", "1", "yes"),
-            thread_window=_safe_int(form_data.get("thread_window"), 10) or 10,
-            provider=str(form_data.get("provider")) if form_data.get("provider") else None,
-            model=str(form_data.get("model")) if form_data.get("model") else None,
-            temperature=_safe_float(form_data.get("temperature")),
-            max_tokens=_safe_int(form_data.get("max_tokens")),
-            system_prompt=str(form_data.get("system_prompt")) if form_data.get("system_prompt") else None,
-            target_bytes=_safe_int(form_data.get("target_bytes")),
-            template=str(form_data.get("template")) if form_data.get("template") else None,
-            attachments=[str(a) for a in raw_attachments if a],
-            validate_sml=str(form_data.get("validate_sml", "false")).lower() in ("true", "1", "yes"),
-            sanitize_output=str(form_data.get("sanitize_output", "true")).lower() in ("true", "1", "yes")
-        )
+        try:
+            payload = ChatRequest(
+                thread_id=str(form_data.get("thread_id", "default") or "default"),
+                prompt=str(form_data.get("prompt", "")),
+                stream=str(form_data.get("stream", "true")).lower() in ("true", "1", "yes"),
+                thread_window=_safe_int(form_data.get("thread_window"), 10) if form_data.get("thread_window") is not None else 10,
+                provider=str(form_data.get("provider")) if form_data.get("provider") else None,
+                model=str(form_data.get("model")) if form_data.get("model") else None,
+                temperature=_safe_float(form_data.get("temperature")),
+                max_tokens=_safe_int(form_data.get("max_tokens")),
+                system_prompt=str(form_data.get("system_prompt")) if form_data.get("system_prompt") else None,
+                target_bytes=_safe_int(form_data.get("target_bytes")),
+                template=str(form_data.get("template")) if form_data.get("template") else None,
+                attachments=[str(a) for a in raw_attachments if a],
+                validate_sml=str(form_data.get("validate_sml", "false")).lower() in ("true", "1", "yes"),
+                sanitize_output=str(form_data.get("sanitize_output", "true")).lower() in ("true", "1", "yes")
+            )
+        except Exception as e:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Invalid form payload: {str(e)}"
+            )
     else:
         try:
-            body_bytes = await request.body()
-            payload_dict = json.loads(body_bytes.decode('utf-8'))
+            body_bytes = await _read_limited_body(request, MAX_REQUEST_BODY_BYTES)
+            payload_dict = json.loads(body_bytes.decode("utf-8"))
+            if not isinstance(payload_dict, dict):
+                raise ValueError("JSON body must be an object")
             payload = ChatRequest(**payload_dict)
+        except HTTPException:
+            raise
         except Exception as e:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=f"Invalid JSON payload: {str(e)}"
             )
 
-    if payload.thread_id:
-        _save_thread_to_index(payload.thread_id)
+    if not THREAD_ID_REGEX.match(payload.thread_id):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid thread_id format")
+    validated_provider = _validate_provider_arg(payload.provider, allow_none=True)
+    validated_model = _validate_model_arg(payload.model)
+    validated_template = _validate_template_arg(payload.template)
+    if payload.temperature is not None and not math.isfinite(payload.temperature):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid temperature value")
+
+    verified_attachments: List[str] = []
+    if payload.attachments:
+        if len(payload.attachments) > MAX_ATTACHMENTS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Too many attachments (max {MAX_ATTACHMENTS})"
+            )
+        upload_dir = os.path.join(config.BASH4LLM_TMPDIR, "gui_uploads")
+        total_att_bytes = 0
+        for att_path in payload.attachments:
+            try:
+                att_real = resolve_verified_attachment_path(att_path, upload_dir, MAX_UPLOAD_BYTES)
+                total_att_bytes += os.lstat(att_real).st_size
+            except PermissionError as exc:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=f"Attachment rejected: {exc}")
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Attachment rejected: {exc}")
+            if total_att_bytes > MAX_UPLOAD_BYTES:
+                raise HTTPException(
+                    status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                    detail=f"Combined attachments exceed {MAX_UPLOAD_BYTES} bytes"
+                )
+            verified_attachments.append(att_real)
+
+    core_path = _safe_core_script_path()
+    _save_thread_to_index(payload.thread_id)
 
     payload_dict = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
+    payload_dict["provider"] = validated_provider
+    payload_dict["model"] = validated_model
+    payload_dict["template"] = validated_template
+    payload_dict["attachments"] = verified_attachments
     payload_json = json.dumps(payload_dict, sort_keys=True)
-    fingerprint = hashlib.sha256(payload_json.encode('utf-8')).hexdigest()
+    fingerprint = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
 
     if idempotency_key:
         idem_key = (session_id, idempotency_key)
@@ -846,14 +1268,14 @@ async def create_chat_job(
         prompt=payload.prompt,
         thread_window=payload.thread_window,
         stream=payload.stream,
-        provider=payload.provider,
-        model=payload.model,
+        provider=validated_provider,
+        model=validated_model,
         temperature=payload.temperature,
         max_tokens=payload.max_tokens,
         system_prompt=payload.system_prompt,
         target_bytes=payload.target_bytes,
-        template=payload.template,
-        attachments=payload.attachments or [],
+        template=validated_template,
+        attachments=verified_attachments,
         validate_sml=payload.validate_sml,
         sanitize_output=payload.sanitize_output
     )
@@ -862,15 +1284,15 @@ async def create_chat_job(
     sse_queue: asyncio.Queue = asyncio.Queue()
     job_queues[job.job_id] = sse_queue
 
-    if idempotency_key:
+    if idempotency_key and len(idempotency_store) < 500:
         idempotency_store[(session_id, idempotency_key)] = job
 
-    sanitized_env = get_canonical_env()
+    sanitized_env = get_canonical_env(include_vault_ctx=True)
 
     asyncio.create_task(
         execute_job_subprocess(
             job=job,
-            core_script_path=config.core_script_path,
+            core_script_path=core_path,
             sanitized_env=sanitized_env,
             runtime_dir=config.BASH4LLM_TMPDIR,
             sse_queue=sse_queue
@@ -883,11 +1305,17 @@ async def create_chat_job(
     )
 
 
+def _job_belongs_to_session(job: Optional[Job], session_id: str) -> bool:
+    if not job or not job.owner_session_id or not session_id:
+        return False
+    return secrets.compare_digest(job.owner_session_id.encode("utf-8"), session_id.encode("utf-8"))
+
+
 @app.get("/api/jobs/{job_id}")
 async def get_job_status(job_id: str, request: Request, session_id: str = Depends(get_current_session)):
     verify_security_headers(request, active_csrf_token, session_id)
     job = jobs_registry.get(job_id)
-    if not job or job.owner_session_id != session_id:
+    if not _job_belongs_to_session(job, session_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
 
     return {
@@ -904,7 +1332,7 @@ async def get_job_status(job_id: str, request: Request, session_id: str = Depend
 async def cancel_job(job_id: str, request: Request, session_id: str = Depends(get_current_session)):
     verify_security_headers(request, active_csrf_token, session_id)
     job = jobs_registry.get(job_id)
-    if not job or job.owner_session_id != session_id:
+    if not _job_belongs_to_session(job, session_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
 
     cancelled = await cancel_job_process(job)
@@ -915,7 +1343,7 @@ async def cancel_job(job_id: str, request: Request, session_id: str = Depends(ge
 async def stream_job_tokens(job_id: str, request: Request, session_id: str = Depends(get_current_session)):
     verify_security_headers(request, active_csrf_token, session_id)
     job = jobs_registry.get(job_id)
-    if not job or job.owner_session_id != session_id:
+    if not _job_belongs_to_session(job, session_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Job not found")
 
     sse_queue = job_queues.get(job_id)
@@ -1047,8 +1475,9 @@ def _launch_browser_async(url: str, port: int) -> None:
 
 
 if __name__ == "__main__":
-    runtime_tmp = validate_runtime_tmpdir(config.BASH4LLM_TMPDIR)
-    
+    os.umask(0o077)
+    runtime_tmp = validate_runtime_tmpdir(config.BASH4LLM_TMPDIR, config.BASH4LLM_DIR)
+
     lock_path = os.path.join(runtime_tmp, "gui_adapter.lock")
     if not acquire_single_instance_lock(lock_path):
         print("FATAL: Another instance of bash4llm GUI adapter is already running.", file=sys.stderr)
@@ -1056,13 +1485,13 @@ if __name__ == "__main__":
 
     port = find_available_loopback_port(start_port=19970)
     auth_url = f"http://127.0.0.1:{port}/auth?one_time_token={active_one_time_token}"
-    
+
     print("=" * 40)
     print(" Bash4LLM WebApp GUI Adapter running at:")
     print(f" http://127.0.0.1:{port}/")
     print(" One-Time Auth URL (Copy to Browser):\n")
     print(f" {auth_url}\n")
     print("=" * 40)
-    
+
     threading.Thread(target=_launch_browser_async, args=(auth_url, port), daemon=True).start()
-    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning")
+    uvicorn.run(app, host="127.0.0.1", port=port, log_level="warning", access_log=False)

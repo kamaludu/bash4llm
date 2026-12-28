@@ -8,89 +8,92 @@ Questo documento descrive il modello di minaccia, le assunzioni del filesystem, 
 
 ## 1. Versioni supportate
 
-La manutenzione e il rilascio di patch di sicurezza vengono forniti esclusivamente per l'ultima versione stabile presente sul ramo `main` del repository.
+La manutenzione e il rilascio di patch di sicurezza vengono forniti esclusivamente per l'ultima versione stabile presente sul ramo `main` del repository (attualmente Core **`v2.9.0.0`** / checkpoint `post-C3`).
 
 ---
 
 ## 2. Modello di minaccia (Threat Model)
 
 Bash4LLM⁺ è progettato per operare in contesti **single-user** controllati:
-* Computer desktop e laptop personali.
-* Server dedicati, nodi di calcolo privati o istanze Docker a singolo proprietario.
-* Terminali locali sandboxed come Termux su dispositivi Android personali.
-* Ambienti di sviluppo WSL (Windows) o console utente standard Unix/Linux/BSD.
+* Computer desktop e laptop personali (Linux, macOS con Homebrew Bash >= 4.0, FreeBSD/OpenBSD/NetBSD/DragonFly BSD).
+* Server dedicati, nodi di calcolo privati o container a singolo proprietario.
+* Terminali locali sandboxed come Termux su dispositivi Android personali *(unico ambiente finora testato empiricamente su `aarch64` / Bash 5.3.20 / `lockdir`; altri OS target `[UNKNOWN]`)*.
+* Ambienti **WSL 2** su filesystem **Tier-1 (`ext4`/`tmpfs`)** o **Cygwin** (`acl`/`noacl`, senza percorsi UNC `//`).
 
-Bash4LLM⁺ **non è progettato** per:
-* Ambienti server multi-tenant condivisi con utenti non autorizzati.
-* Sistemi in cui utenti concorrenti dispongono di accesso in scrittura fisica alla directory di lavoro dello script.
-* Esecuzione da parte dell'utente `root` in contesti di rete esposti.
+Bash4LLM⁺ **non è progettato** per (e rifiuta esplicitamente):
+* Ambienti server multi-tenant condivisi con utenti concorrenti dotati di accesso in scrittura alla directory di lavoro.
+* Esecuzione da parte di `root` in contesti di rete esposti.
+* **MSYS2 / MinGW / Git Bash** (`rc=15`), **Bash < 4.0** (incluso `/bin/bash 3.2` su macOS) o shell non-Bash (`rc=15`).
+* Directory gestite (`BASH4LLM_DIR`, ecc.) su mount **WSL 2 Tier-2 (`drvfs`/`9p`/`virtiofs`)**, rifiutati *fail-closed* (`rc=17`).
 
 ### Assunzioni di sicurezza del filesystem
 Il runtime presuppone che:
-1. L'utente che esegue lo script sia l'esclusivo proprietario e detentore dei diritti di accesso sulla directory di lavoro principale (`bash4llm.d/`) e sulle relative sottocartelle.
-2. I moduli esterni posizionati nella cartella `extras/` provengano da fonti verificate, corrispondano alle impronte crittografiche registrate e superino la convalida della firma Ed25519 d'autore. I moduli utente locali non tracciati dal manifesto vendor risiedono nel dominio separato `local-extras/`.
-3. Lo spazio di memoria RAM del processo utente non sia accessibile a utenze locali non privileged.
+1. L'utente che esegue lo script sia l'esclusivo proprietario (UID numerico coincidente) della directory `bash4llm.d/` e dei relativi file, privi di permessi di scrittura per gruppo/altri, privi di symlink (unica eccezione macOS `/var -> private/var` con proprietà UID 0) e con **`nlink == 1` su ogni file regolare** (incompatibile con copie/backup basati su hardlink come `cp -l`).
+2. I moduli esterni `vendor` in `extras/` provengano da fonti verificate, siano elencati in `extras/manifest.sha256` (*closed allowlist* durante `--install-extras`) e superino obbligatoriamente la firma **Ed25519** (`manifest.sha256.sig` + `official-ed25519.pub`). I moduli utente non firmati risiedono nel dominio separato `local-extras/` (`--provider local:<nome>`), verificati tramite `validate_path_security`.
+3. Lo spazio di memoria RAM del processo utente non sia accessibile a utenze locali non privilegiate.
 
 ---
 
 ## 3. Mitigazioni di sicurezza integrate
 
-### Redazione delle credenziali nei vettori d'argomento del processo (`argv`)
-Tutte le chiamate di rete HTTP (sincrone, streaming, aggiornamento modelli e validazione chiavi) sono convogliate nella funzione centrale `_exec_curl_secure()`. Le chiavi API ed i token Bearer vengono scritti esclusivamente in file di header temporanei con permessi `0600` e inoltrati a `curl` tramite reindirizzamento di File Descriptor (`/dev/fd/3`). In questo modo, le credenziali **non compaiono mai nei vettori d'argomento della riga di comando (`argv`)** e sono protette dall'ispezione della tabella dei processi (`ps aux` o `/proc/<pid>/cmdline`).
+### Redazione credenziali (`argv`), ambiente pulito (`_run_clean_env`) e HTTPS rigoroso
+Tutte le chiamate HTTP sono convogliate in `_exec_curl_secure()`. Le chiavi API e gli header autorizzativi vengono scritti esclusivamente in un file temporaneo privato `0600` (`hdr_file` dentro `RUN_TMPDIR`/`BASH4LLM_TMPDIR`), passati a `curl` via `-H @"$hdr_file"` dentro un subshell ripulito (`_run_clean_env`, che rimuove le variabili non whitelisted e chiude i file descriptor `3` e `8`), ed eliminati subito dopo la richiesta; le credenziali **non compaiono mai in `argv`** (`ps aux` / `/proc/<pid>/cmdline`). Gli URL vengono validati da `_validate_provider_url()` imponendo `--max-redirs 0` e `--proto '=https'` (HTTP è consentito solo su loopback con `BASH4LLM_ALLOW_INSECURE_LOOPBACK=1`). All'avvio `BASH4LLM_AUTH_TOKEN` e le variabili ad alto rischio (`BASH_ENV`, `ENV`, `CDPATH`, `GLOBIGNORE`, `PS4`, ecc.) vengono rimosse tramite `unset`, e i file temporanei di chiave/vault non vengono esportati (`export -n`).
 
 ### Prevenzione della Remote Code Execution (RCE)
-Bash4LLM⁺ riceve, visualizza ed eventualmente archivia l'output testuale restituito dalle API. Lo script **non esegue mai** il testo generato dal modello all'interno dell'interprete shell, prevenendo vulnerabilità RCE derivanti da attacchi di Prompt Injection.
+Bash4LLM⁺ non valuta né esegue mai l'output testuale restituito dai modelli all'interno della shell. Nei moduli esterni l'uso della WebApp GUI applica inoltre `Content-Security-Policy: default-src 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, validazione Host/Origin/`Sec-Fetch-Site`/CSRF, zero `innerHTML` in `app.js`, blocco dell'option-injection sui parametri CLI e passaggio dei segreti al Core su `stdin` delimitati da NUL.
 
-### Assenza di costrutti di valutazione dinamica (`eval`)
-In conformità all'invariante di sicurezza **[INV-3]**, è vietata l'introduzione di nuovi costrutti `eval`. L'unica istruzione preesistente per il ripristino delle trap dei segnali è isolata e documentata. Il caricamento dei moduli e l'analisi dell'output degli hook utilizzano un parser Zero-Eval basato su whitelist.
+### Zero-Eval Integrale (`_restore_trap_no_eval`)
+In conformità all'invariante **[INV-3]**, il Core non contiene alcun costrutto `eval`: anche il ripristino dei signal handler avviene senza `eval` tramite `_restore_trap_no_eval()`. Il caricamento degli hook (`execute_isolated_hook`) e dei documenti (`_extract_notes_section`) impiega parser deterministici basati su whitelist e AWK.
 
-### Isolamento dei file temporanei e divieto di uso di `/tmp`
-In conformità all'invariante **[INV-2]**, lo script **non utilizza mai la directory condivisa di sistema `/tmp`**. Tutti i file temporanei, le risposte grezze e i file di errore vengono allocati all'interno della directory isolata di runtime (`RUN_TMPDIR`), creata come sottocartella locale di `bash4llm.d/tmp/` con permessi restrittivi `0700` e file a permessi `0600` (`umask 077`).
+### Isolamento dei file temporanei e divieto di runtime in `/tmp`
+Tutti i dati applicativi, payload, header e risposte risiedono esclusivamente sotto `BASH4LLM_TMPDIR` / `RUN_TMPDIR` dentro `bash4llm.d/tmp/` (`0700` per directory, `0600` per file, `umask 077`); `_tmpf` e la validazione di avvio vietano `/tmp`, `/var/tmp`, `/dev/shm`, `/private/tmp`, `/data/local/tmp` e `$PREFIX/tmp` tramite `_is_forbidden_tmp_root()`. *(A livello di boot iniziale prima dell'uso applicativo, le sole probe stateless `_probe_mktemp_dir`/`_probe_stat_candidate` possono verificare la capacità di `mktemp -d` e `stat` creando ed eliminando subito una directory vuota `0700`)*.
 
-### Caricamento isolato dei moduli, firma Ed25519 e filtro whitelist (Fail-Closed)
-I moduli dei provider e gli hook caricati dalla directory `extras/` vengono analizzati in una copia di staging temporanea isolata (protezione anti-TOCTOU). Prima di ogni caricamento:
-1. La funzione `verify_module_integrity()` esegue la verifica della sicurezza del percorso (`validate_path_security`), la convalida della firma crittografica Ed25519 del manifesto (`_verify_manifest_signature` con chiave `official-ed25519.pub`) e il controllo dell'hash SHA-256 rispetto a `extras/manifest.sha256`.
-2. Viene verificato il contratto di versione dell'API del provider (`BASH4LLM_PROVIDER_API_VERSION`).
-3. Le definizioni di funzione vengono filtrate tramite whitelist (`comm -13`) per impedire l'esportazione di funzioni non autorizzate (function hijacking).
+### Caricamento isolato, snapshot Ed25519 obbligatorio e whitelist (Fail-Closed)
+Tutti gli artefatti `vendor` in `extras/` (provider, hook, `openssl-helper.sh`, `session-engine.sh`, `bash4llm-completion.sh`, `manual-*.txt`, `gui-py.sh`, `tui-repl.sh`, `run-all-tests.sh`) vengono copiati in staging senza seguire symlink tramite `_safe_copy_regular_file()` e verificati da `verify_module_integrity()`:
+1. Controllo `validate_path_security()` su percorso, UID, permessi, symlink e `nlink == 1`.
+2. Snapshot di `manifest.sha256`, `manifest.sha256.sig` e `official-ed25519.pub` in `BASH4LLM_TMPDIR`, verifica **sempre obbligatoria** della firma **Ed25519** (`_verify_manifest_signature` con OpenSSL `pkeyutl -rawin` o `ssh-keygen -Y verify`) e confronto SHA-256 univoco.
+3. Per i provider esterni: controllo del contratto API (`BASH4LLM_SUPPORTED_PROVIDER_API=1`), rimozione delle variabili segrete (`_strip_secret_vars`) in subshell isolato e filtro whitelist delle funzioni esportate tramite `comm -13` (prevenzione *function hijacking*).
 
-Qualsiasi manomissione, firma non valida o fallimento nell'integrità arresta immediatamente l'esecuzione con codice di uscita `17` (`BASH4LLM_ERR_SEC`). La firma può essere resa obbligatoria impostando `BASH4LLM_REQUIRE_MANIFEST_SIG=1`.
+Qualsiasi firma assente/invalida, manomissione o violazione arresta l'esecuzione in modalità *fail-closed* con codice `17` (`BASH4LLM_ERR_SEC`).
 
 ### Protezione delle funzioni di guardia a runtime (`readonly -f`)
-Al termine dell'inizializzazione del Core, la funzione `_lock_security_guards()` marca le funzioni di sicurezza, mediazione, rete e gestione del filesystem (`_exec_curl_secure`, `verify_module_integrity`, `validate_path_security`, `atomic_write`, `check_local_rate_limit`, `read_secure_input`, `enforce_network_policy`, `execute_isolated_hook`) come `readonly -f`. Questo impedisce qualsiasi tentativo di sovrascittura o cancellazione in memoria delle funzioni di guardia da parte di moduli esterni o script derivati.
+Al termine dell'inizializzazione del Core, `_lock_security_guards()` marca come `readonly -f` **54** funzioni critiche (tra cui `_exec_curl_secure`, `verify_module_integrity`, `_verify_path_no_symlinks`, `validate_path_security`, `atomic_write`, `check_local_rate_limit`, `read_secure_input`, `enforce_network_policy`, `execute_isolated_hook`, `_safe_copy_regular_file`, `_run_clean_env`, `_strip_secret_vars`, `_restore_trap_no_eval`, i helper mount/WSL2/Cygwin/lstat e gli 11 helper condivisi `_b4l_provider_*`), oltre alle variabili `BASH4LLM_STAT_BIN`, `BASH4LLM_STAT_DIALECT` e `BASH4LLM_HEAD_C_BIN`.
 
-### Cifratura locale delle chiavi API ed enforcement del Vault (`--vault`)
-Tramite il modulo opzionale basato su OpenSSL (`--vault`), le chiavi API possono essere memorizzate in forma cifrata sul filesystem (`keys.dat`). La protezione utilizza l'algoritmo AES-256-CBC con derivazione PBKDF2 (100.000 iterazioni) e Master Password. Il riutilizzo del contesto di sessione sbloccato (`_B4L_RT_CTX`) consente l'uso continuativo senza scrittura di credenziali in chiaro su disco. Attivando la variabile `export BASH4LLM_REQUIRE_VAULT=1`, il sistema vieta tassativamente il recupero di chiavi da variabili d'ambiente non cifrate.
+### Cifratura locale delle chiavi API (`B4LV2` Encrypt-then-MAC) ed enforcement Vault
+Il modulo opzionale OpenSSL (`--vault`) protegge le chiavi API nello schema **`B4LV2` Encrypt-then-MAC**: chiave master e chiave di recupero cifrate in `keys.enc` / `keys.rec` (`pbkdf2-sha512`, `220000` iterazioni) e archivio dati cifrato in `keys.dat` con chiavi distinte derivate tramite HMAC-SHA256 (RFC 2104) e verifica MAC a lunghezza costante prima di `enc -d`. Le passphrase sono trasmesse via `-pass fd:3` (zero `env:`/`argv`), senza fallback PRNG deboli e con arresto *fail-closed* (`rc=17`) in assenza di PBKDF2. È supportato lo sblocco in RAM per sessione (`. ./bash4llm` con `_B4L_RT_CTX`) e l'obbligo rigoroso tramite `BASH4LLM_REQUIRE_VAULT=1`. Nella WebApp GUI le richieste di sblocco `/api/vault/unlock` sono protette da rate limiting e IPC `B4LV2` verso il Core verificato Ed25519; la GUI si arresta automaticamente dopo 30 minuti (`1800s`) di inattività.
 
-### Anonimizzazione PII degli ID Thread
-Per prevenire l'esposizione di informazioni personali identificabili (PII) o percorsi riservati nei metadati e nel registro delle conversazioni, la funzione `anonymize_thread_id` converte ogni ID thread in un hash crittografico SHA-256/MD5 prima di qualsiasi scrittura su disco.
+### Anonimizzazione PII degli ID Thread (solo SHA-256)
+Prima di qualsiasi operazione su disco, `anonymize_thread_id` valida l'identificativo (`thread_validate_id`, charset `[A-Za-z0-9._-]{1,128}`, esclusi `.` e `..`) e lo converte esclusivamente tramite **SHA-256** (`sha256sum`, `openssl` o `shasum`; il vecchio fallback MD5 è stato rimosso e l'assenza di un digest valido restituisce `rc=17`).
 
 ### Rate Limiting locale a finestra scorrevole
-La funzione `check_local_rate_limit` traccia le transazioni dei thread nella cartella isolata `tmp/rates/` ed applica un limite di frequenza configurabile (finestra di 30 secondi). Il superamento del limite interrompe la richiesta con codice di uscita `17`.
+`check_local_rate_limit` applica un limite configurabile (`BASH4LLM_RATE_LIMIT`, finestra di 30 secondi per thread sotto `tmp/rates/` protetto da `lock_exec`). Se impostato a un intero positivo richiede `--thread` (`rc=15` se mancante) e blocca il superamento della soglia con `rc=17` (`BASH4LLM_AUTH_TOKEN` viene eliminata all'avvio e non aggira mai il limite).
 
-### Validazione dell'input file e filtro dati binari
-Prima dell'elaborazione di file forniti tramite l'opzione `-f` o argomenti posizionali, la funzione `validate_file_input` verifica che il file non sia vuoto e non contenga byte nulli o caratteri di controllo binari non validi, bloccando immediatamente l'esecuzione con errore `17` in caso di anomalie.
+### Validazione dell'input file e filtro byte binari / UTF-8
+Prima di elaborare file letti tramite `-f`, `--batch` o flussi JSON/stdin (entro `BASH4LLM_MAX_INPUT_BYTES`, default 10 MiB), `validate_file_input` verifica che i dati non contengano byte NUL, caratteri di controllo C0/C1, Bidi override o sequenze UTF-8 malformate, bloccando le anomalie (`rc=17`). Gli argomenti posizionali da riga di comando non vengono mai interpretati come percorsi di file.
 
-### Sanitizzazione Output ed Estensioni Deterministiche
-Il runtime supporta il filtraggio ANSI zero-eval dell'output (`--sanitize` tramite `output-sanitizer.sh`), la validazione sintattica della risposta dell'LLM (`--validate-sml` per lo standard SML v2.0 e `--validate-regex`), e l'emissione della diagnostica di errore in formato JSON strutturato (`--json-diagnostics`).
+### Sanitizzazione Output, Streaming Mode A/B ed Estensioni Deterministiche
+Il flag `--sanitize` esegue il filtro nativo stateful del Core `_sanitize_ecma48_utf8` (ECMA-48, C0/C1, Bidi e UTF-8 RFC 3629), mentre `extras/security/output-sanitizer.sh` è disponibile separatamente come post-filtro opt-in. Il Core supporta inoltre `--validate-sml` (SML v2.0), `--validate-regex`, streaming Mode A (`20 MiB`) e Mode B (`10 MiB` con `head`/`ghead -c`), hook esplicito opt-in `BASH4LLM_HOOK_MODULE=sml-gate` e `--json-diagnostics`.
 
-### Gestione della memoria per l'input interattivo (Session Sandboxing)
-L'acquisizione manuale delle credenziali avviene tramite mascheramento dell'input TTY (`stty -echo`). Quando l'utente sceglie di esportare la chiave per la sessione corrente, lo script esegue la sostituzione del processo via `exec "${SHELL:-bash}"`, mantenendo la variabile esclusivamente nella RAM della sotto-shell senza scriverla nei file di cronologia del terminale (`.bash_history`).
+### Gestione sicura dell'input interattivo su TTY
+L'inserimento manuale delle chiavi API avviene su `/dev/tty` tramite `read_secure_input` con eco disabilitato (`stty -echo` ripristinato su `EXIT`/`INT`/`TERM`). La chiave acquisita resta non esportata (`export -n`) nella sola memoria del processo attivo (esportata solo temporaneamente nei wrapper provider in `_with_scoped_provider_key_export`, mai propagata a `_run_clean_env`) e non viene mai scritta in file di cronologia della shell.
 
-### Gestione della concorrenza su Termux (Android)
-In ambienti Android/Termux, dove `flock` può essere soggetto a restrizioni del kernel o di SELinux, la gestione dei lock viene reindirizzata in modo trasparente sul meccanismo atomico basato su directory (`mkdir`).
+### Locking portabile (`flock` vs `lockdir`)
+Su Linux, WSL 2 e Cygwin la concorrenza è gestita con `flock`; su Termux (Android), macOS e BSD viene usato il meccanismo atomico basato su directory (`mkdir` `.lockdir`) con recupero dei lock stantii verificato per PID e identità del file.
 
 ---
 
 ## 4. Limitazioni note
 
-* **Finestra di gara su filesystem POSIX (TOCTOU):** Sui filesystem POSIX standard, esiste una finestra teorica di gara (Time-of-Check to Time-of-Use) tra la verifica dei permessi di un file e la successiva operazione di lettura/scrittura. Tale rischio è mitigato dall'uso di directory isolate `0700` sotto il controllo esclusivo dell'utente e dal caricamento dei moduli tramite copie di staging temporanee create con permessi `0600`.
-* **Persistenza dei file temporanei in modalità Debug:** L'attivazione della modalità di debug (`--debug` o `DEBUG=1`) preserva i file temporanei della transazione all'interno di `RUN_TMPDIR` per consentire l'ispezione delle risposte. Si raccomanda di disattivare la modalità debug in ambienti di produzione.
+* **Finestra di gara su filesystem POSIX (TOCTOU) e limiti pure-Bash:** In pure Bash non sono disponibili primitive atomiche kernel-level come `openat2`/`O_NOFOLLOW`/`fstat` o `renameat2`; una finestra teorica TOCTOU rimane pertanto aperta contro processi concorrenti dello stesso UID o `root`, così come limiti residui in `.lockdir` (riuso PID o `kill -0` cross-UID `EPERM`) e sui placeholder NTFS cloud-only su Windows (`[NOT_VERIFIABLE]`). Il rischio è mitigato tramite directory `0700`, verifiche `dev|ino`, `_safe_copy_regular_file` e snapshot su copia di staging `0600`.
+* **Incompatibilità con hardlink (`nlink != 1`):** `validate_path_security` rifiuta file regolari con `nlink != 1` (interrompendo eventuali backup o deduplicazioni basate su `cp -l` / `rsync --link-dest` nelle cartelle gestite).
+* **Debug e conservazione di `RUN_TMPDIR`:** `--debug` (`DEBUG=1`) applica comunque la redazione dei payload (`_redact_payload_summary`) e ripulisce `RUN_TMPDIR` all'uscita; la conservazione dei temporanei avviene **solo** impostando esplicitamente `DEBUG_PRESERVE=1` (da evitare in produzione).
+* **Copertura di test multipiattaforma:** Ad oggi il comportamento è stato verificato su **Termux `aarch64` (Bash 5.3.20 / `lockdir`)**; l'esecuzione su Linux, macOS, WSL 2, Cygwin e BSD è classificata `[UNKNOWN]`.
 
 ---
 
 ## 5. Raccomandazioni per la configurazione sicura
 
-1. **Installazione in directory utente riservata:**
+1. **Installazione in directory utente riservata (su WSL 2 rigorosamente su partizione `ext4`/`tmpfs`):**
    ```sh
    mkdir -p "$HOME/.local/bin"
    cp bash4llm "$HOME/.local/bin/"
@@ -98,18 +101,19 @@ In ambienti Android/Termux, dove `flock` può essere soggetto a restrizioni del 
    ```
 2. **Permessi restrittivi sulla cartella di dati:**
    ```sh
-   chmod 700 "$HOME/bash4llm.d"
+   chmod 700 "$HOME/bash4llm.d" "$HOME/bash4llm.d/config"
    chmod 600 "$HOME/bash4llm.d/config/config"
    ```
-3. **Attivazione delle policy di sicurezza stringenti:**
+3. **Attivazione delle policy di sicurezza consigliate:**
    ```sh
-   export BASH4LLM_REQUIRE_VAULT=1         # Forza l'uso esclusivo del Vault cifrato
-   export BASH4LLM_REQUIRE_MANIFEST_SIG=1  # Rende vincolante la firma Ed25519 del manifesto
+   export BASH4LLM_REQUIRE_VAULT=1  # Forza l'uso esclusivo del Vault cifrato B4LV2
+   export BASH4LLM_RATE_LIMIT=10    # Limita a 10 richieste ogni 30s (richiede --thread)
    ```
-4. **Verifica della configurazione:**
-   Eseguire periodicamente il controllo statico dei permessi tramite il comando:
+   *(La firma Ed25519 del manifesto `extras/` è sempre obbligatoria nel Core `v2.9.0.0`, senza necessità di variabili aggiuntive).*
+4. **Verifica periodica di configurazione e diagnostica TLS/sistema:**
    ```sh
    ./bash4llm --check-config
+   ./bash4llm --diagnostics
    ```
 
 ---
@@ -137,11 +141,12 @@ sudo chflags schg /path/to/bash4llm
 chmod 500 ~/bash4llm
 ```
 
-### WSL / Cygwin
+### WSL 2 / Cygwin
 ```bash
 setfacl -b /path/to/bash4llm 2>/dev/null
 chmod 755 /path/to/bash4llm
 ```
+* Su **WSL 2**, tutte le directory gestite (`BASH4LLM_DIR`, ecc.) devono risiedere su filesystem Tier-1 (`ext4` o `tmpfs`, es. `~`); i mount `drvfs`/`9p`/`virtiofs` vengono rifiutati (`rc=17`). Su **Cygwin**, i path UNC (`//`) sono respinti e `BASH4LLM_IGNORE_SEC_CHECKS` non è onorata (la de-escalation a `WARN` si applica solo automaticamente a mount non-POSIX ammessi come WSL 2 Tier-2 senza `metadata` o Cygwin `noacl`/FAT).
 
 ---
 

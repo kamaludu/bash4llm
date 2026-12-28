@@ -8,89 +8,92 @@ This document describes the threat model, filesystem assumptions, built-in secur
 
 ## 1. Supported versions
 
-Maintenance and security patch releases are provided exclusively for the latest stable version on the `main` branch of the repository.
+Maintenance and security patch releases are provided exclusively for the latest stable version on the `main` branch of the repository (currently Core **`v2.9.0.0`** / checkpoint `post-C3`).
 
 ---
 
 ## 2. Threat Model
 
 Bash4LLM⁺ is designed to operate in controlled **single-user** contexts:
-* Personal desktop computers and laptops.
-* Dedicated servers, private compute nodes, or single-owner Docker instances.
-* Sandboxed local terminals such as Termux on personal Android devices.
-* WSL (Windows) development environments or standard Unix/Linux/BSD user consoles.
+* Personal desktop computers and laptops (Linux, macOS with Homebrew Bash >= 4.0, FreeBSD/OpenBSD/NetBSD/DragonFly BSD).
+* Dedicated servers, private compute nodes, or single-owner containers.
+* Sandboxed local terminals such as Termux on personal Android devices *(the only environment empirically tested so far on `aarch64` / Bash 5.3.20 / `lockdir`; other target OSes `[UNKNOWN]`)*.
+* **WSL 2** environments on **Tier-1 (`ext4`/`tmpfs`)** filesystems or **Cygwin** (`acl`/`noacl`, without UNC `//` paths).
 
-Bash4LLM⁺ is **not designed** for:
-* Shared multi-tenant server environments with unauthorized users.
-* Systems where concurrent users have physical write access to the script's working directory.
-* Execution by the `root` user in exposed network contexts.
+Bash4LLM⁺ is **not designed** for (and explicitly rejects):
+* Shared multi-tenant server environments where concurrent users have write access to the working directory.
+* Execution by `root` in exposed network contexts.
+* **MSYS2 / MinGW / Git Bash** (`rc=15`), **Bash < 4.0** (including macOS `/bin/bash 3.2`), or non-Bash shells (`rc=15`).
+* Managed directories (`BASH4LLM_DIR`, etc.) on **WSL 2 Tier-2 (`drvfs`/`9p`/`virtiofs`)** mounts, rejected fail-closed (`rc=17`).
 
 ### Filesystem security assumptions
 The runtime assumes that:
-1. The user executing the script is the exclusive owner and holder of access rights on the main working directory (`bash4llm.d/`) and its subfolders.
-2. External modules located in the `extras/` folder originate from verified sources, match registered cryptographic fingerprints, and pass validation of the author's Ed25519 signature. Local user modules not tracked by the vendor manifest reside in the separate domain `local-extras/`.
+1. The user executing the script is the exclusive owner (matching numeric UID) of `bash4llm.d/` and its files, with no group/world write permissions, no symlinks (sole controlled exception on macOS for `/var -> private/var` owned by UID 0), and **`nlink == 1` on every regular file** (incompatible with hardlink-based copies/backups such as `cp -l`).
+2. External `vendor` modules in `extras/` originate from verified sources, appear in `extras/manifest.sha256` (closed allowlist during `--install-extras`), and pass mandatory **Ed25519** signature verification (`manifest.sha256.sig` + `official-ed25519.pub`). Unsigned user modules reside in the separate `local-extras/` domain (`--provider local:<name>`), verified via `validate_path_security`.
 3. The RAM memory space of the user process is not accessible to unprivileged local users.
 
 ---
 
 ## 3. Built-in security mitigations
 
-### Credential redaction in process argument vectors (`argv`)
-All HTTP network calls (synchronous, streaming, model refresh, and key validation) are routed through the central function `_exec_curl_secure()`. API keys and Bearer tokens are written exclusively to temporary header files with `0600` permissions and forwarded to `curl` via File Descriptor redirection (`/dev/fd/3`). In this way, credentials **never appear in command-line argument vectors (`argv`)** and are protected from process table inspection (`ps aux` or `/proc/<pid>/cmdline`).
+### Credential redaction (`argv`), clean environment (`_run_clean_env`), and strict HTTPS
+All HTTP calls are routed through `_exec_curl_secure()`. API keys and authorization headers are written exclusively to a private `0600` temp file (`hdr_file` inside `RUN_TMPDIR`/`BASH4LLM_TMPDIR`), passed to `curl` via `-H @"$hdr_file"` inside a sanitized subshell (`_run_clean_env`, which strips non-whitelisted variables and closes file descriptors `3` and `8`), and removed immediately after the request; credentials **never appear in `argv`** (`ps aux` / `/proc/<pid>/cmdline`). URLs are validated by `_validate_provider_url()` enforcing `--max-redirs 0` and `--proto '=https'` (HTTP is permitted on loopback only when `BASH4LLM_ALLOW_INSECURE_LOOPBACK=1`). At startup, `BASH4LLM_AUTH_TOKEN` and high-risk variables (`BASH_ENV`, `ENV`, `CDPATH`, `GLOBIGNORE`, `PS4`, etc.) are removed via `unset`, and key/vault variables remain unexported (`export -n`).
 
 ### Prevention of Remote Code Execution (RCE)
-Bash4LLM⁺ receives, displays, and optionally archives the text output returned by APIs. The script **never executes** the text generated by the model inside the shell interpreter, preventing RCE vulnerabilities arising from Prompt Injection attacks.
+Bash4LLM⁺ never evaluates or executes model text output inside the shell. When using the optional WebApp GUI module, security headers further enforce `Content-Security-Policy: default-src 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, Host/Origin/`Sec-Fetch-Site`/CSRF validation, zero `innerHTML` usage in `app.js`, CLI option-injection blocking, and NUL-delimited `stdin` secret passing to the Core.
 
-### Absence of dynamic evaluation constructs (`eval`)
-In accordance with security invariant **[INV-3]**, the introduction of new `eval` constructs is forbidden. The only pre-existing instruction for restoring signal traps is isolated and documented. Module loading and hook output analysis use a whitelist-based Zero-Eval parser.
+### Full Zero-Eval Design (`_restore_trap_no_eval`)
+In accordance with invariant **[INV-3]**, the Core contains zero `eval` constructs: signal trap restoration also operates without `eval` via `_restore_trap_no_eval()`. Hook execution (`execute_isolated_hook`) and documentation parsing (`_extract_notes_section`) rely on deterministic whitelist and AWK parsers.
 
-### Temporary file isolation and prohibition of `/tmp` usage
-In accordance with invariant **[INV-2]**, the script **never uses the system shared directory `/tmp`**. All temporary files, raw responses, and error files are allocated inside the isolated runtime directory (`RUN_TMPDIR`), created as a local subfolder of `bash4llm.d/tmp/` with restrictive `0700` permissions and files with `0600` permissions (`umask 077`).
+### Temporary file isolation and runtime prohibition on `/tmp`
+All application data, payloads, headers, and responses reside strictly under `BASH4LLM_TMPDIR` / `RUN_TMPDIR` inside `bash4llm.d/tmp/` (`0700` directories, `0600` files, `umask 077`); `_tmpf` and startup checks forbid `/tmp`, `/var/tmp`, `/dev/shm`, `/private/tmp`, `/data/local/tmp`, and `$PREFIX/tmp` via `_is_forbidden_tmp_root()`. *(During initial startup before runtime use, only the stateless boot probes `_probe_mktemp_dir`/`_probe_stat_candidate` test `mktemp -d` and `stat` capability by creating and immediately removing an empty `0700` directory).*
 
-### Isolated module loading, Ed25519 signature, and whitelist filter (Fail-Closed)
-Provider modules and hooks loaded from the `extras/` directory are analyzed in an isolated temporary staging copy (anti-TOCTOU protection). Before each loading:
-1. The `verify_module_integrity()` function performs path security verification (`validate_path_security`), validation of the Ed25519 cryptographic signature of the manifest (`_verify_manifest_signature` with `official-ed25519.pub` key), and SHA-256 hash check against `extras/manifest.sha256`.
-2. The provider API version contract (`BASH4LLM_PROVIDER_API_VERSION`) is verified.
-3. Function definitions are filtered via whitelist (`comm -13`) to prevent export of unauthorized functions (function hijacking).
+### Isolated module loading, mandatory Ed25519 snapshot, and whitelist (Fail-Closed)
+All `vendor` artifacts in `extras/` (providers, hooks, `openssl-helper.sh`, `session-engine.sh`, `bash4llm-completion.sh`, `manual-*.txt`, `gui-py.sh`, `tui-repl.sh`, `run-all-tests.sh`) are copied to staging without following symlinks via `_safe_copy_regular_file()` and verified by `verify_module_integrity()`:
+1. `validate_path_security()` check on path, UID, permissions, symlinks, and `nlink == 1`.
+2. Snapshot of `manifest.sha256`, `manifest.sha256.sig`, and `official-ed25519.pub` inside `BASH4LLM_TMPDIR`, **always mandatory** **Ed25519** signature verification (`_verify_manifest_signature` via OpenSSL `pkeyutl -rawin` or `ssh-keygen -Y verify`), and unique SHA-256 verification.
+3. For external providers: API contract check (`BASH4LLM_SUPPORTED_PROVIDER_API=1`), secret stripping (`_strip_secret_vars`) in an isolated subshell, and function whitelist filtering via `comm -13` (preventing function hijacking).
 
-Any tampering, invalid signature, or integrity failure immediately halts execution with exit code `17` (`BASH4LLM_ERR_SEC`). Signing can be made mandatory by setting `BASH4LLM_REQUIRE_MANIFEST_SIG=1`.
+Any missing/invalid signature, tampering, or policy violation halts execution fail-closed with exit code `17` (`BASH4LLM_ERR_SEC`).
 
 ### Protection of runtime guard functions (`readonly -f`)
-At the end of Core initialization, the `_lock_security_guards()` function marks security, mediation, network, and filesystem management functions (`_exec_curl_secure`, `verify_module_integrity`, `validate_path_security`, `atomic_write`, `check_local_rate_limit`, `read_secure_input`, `enforce_network_policy`, `execute_isolated_hook`) as `readonly -f`. This prevents any attempt to overwrite or delete guard functions in memory by external modules or derived scripts.
+At the end of Core initialization, `_lock_security_guards()` marks **54** critical functions as `readonly -f` (including `_exec_curl_secure`, `verify_module_integrity`, `_verify_path_no_symlinks`, `validate_path_security`, `atomic_write`, `check_local_rate_limit`, `read_secure_input`, `enforce_network_policy`, `execute_isolated_hook`, `_safe_copy_regular_file`, `_run_clean_env`, `_strip_secret_vars`, `_restore_trap_no_eval`, mount/WSL2/Cygwin/lstat helpers, and the 11 shared `_b4l_provider_*` helpers), along with `BASH4LLM_STAT_BIN`, `BASH4LLM_STAT_DIALECT`, and `BASH4LLM_HEAD_C_BIN`.
 
-### Local API key encryption and Vault enforcement (`--vault`)
-Through the optional OpenSSL-based module (`--vault`), API keys can be stored in encrypted form on the filesystem (`keys.dat`). Protection uses the AES-256-CBC algorithm with PBKDF2 derivation (100,000 iterations) and Master Password. Reuse of the unlocked session context (`_B4L_RT_CTX`) allows continuous use without writing plaintext credentials to disk. Activating the variable `export BASH4LLM_REQUIRE_VAULT=1`, the system strictly forbids key retrieval from unencrypted environment variables.
+### Local API key encryption (`B4LV2` Encrypt-then-MAC) and Vault enforcement
+The optional OpenSSL module (`--vault`) protects API keys under a **`B4LV2` Encrypt-then-MAC** scheme: master and recovery keys encrypted in `keys.enc` / `keys.rec` (`pbkdf2-sha512`, `220000` iterations) and encrypted data store in `keys.dat` with separate keys derived via HMAC-SHA256 (RFC 2104) and constant-time MAC verification prior to `enc -d`. Passphrases are passed via `-pass fd:3` (zero `env:`/`argv`), with zero weak PRNG fallbacks and fail-closed exit (`rc=17`) if PBKDF2 is unavailable. Supports in-RAM session unlock (`. ./bash4llm` with `_B4L_RT_CTX`) and strict enforcement via `BASH4LLM_REQUIRE_VAULT=1`. In the WebApp GUI, `/api/vault/unlock` is rate-limited and runs `B4LV2` IPC via the Ed25519-verified Core; the GUI shuts down automatically after 30 minutes (`1800s`) of inactivity.
 
-### PII anonymization of Thread IDs
-To prevent exposure of personally identifiable information (PII) or confidential paths in metadata and conversation logs, the `anonymize_thread_id` function converts every thread ID into a SHA-256/MD5 cryptographic hash before any write to disk.
+### PII anonymization of Thread IDs (SHA-256 only)
+Before any disk operation, `anonymize_thread_id` validates the identifier (`thread_validate_id`, charset `[A-Za-z0-9._-]{1,128}`, excluding `.` and `..`) and converts it strictly via **SHA-256** (`sha256sum`, `openssl`, or `shasum`; the legacy MD5 fallback has been removed and missing SHA-256 tooling returns `rc=17`).
 
 ### Local sliding-window Rate Limiting
-The `check_local_rate_limit` function tracks thread transactions in the isolated folder `tmp/rates/` and applies a configurable rate limit (30-second window). Exceeding the limit halts the request with exit code `17`.
+`check_local_rate_limit` enforces a configurable limit (`BASH4LLM_RATE_LIMIT`, 30-second window per thread under `tmp/rates/` protected by `lock_exec`). When set to a positive integer, `--thread` is required (`rc=15` if missing) and exceeding the threshold blocks execution with `rc=17` (`BASH4LLM_AUTH_TOKEN` is unset at startup and never bypasses rate limits).
 
-### File input validation and binary data filter
-Before processing files provided via the `-f` option or positional arguments, the `validate_file_input` function verifies that the file is not empty and contains no null bytes or invalid binary control characters, immediately blocking execution with error `17` in case of anomalies.
+### File input validation and binary / UTF-8 filtering
+Before processing files read via `-f`, `--batch`, or JSON/stdin inputs (bounded by `BASH4LLM_MAX_INPUT_BYTES`, default 10 MiB), `validate_file_input` checks that the input contains no NUL bytes, C0/C1 control characters, Bidi overrides, or malformed UTF-8 sequences, blocking anomalies (`rc=17`). Positional CLI arguments are never treated as file paths.
 
-### Output Sanitization and Deterministic Extensions
-The runtime supports zero-eval ANSI filtering of output (`--sanitize` via `output-sanitizer.sh`), syntactic validation of the LLM response (`--validate-sml` for the SML v2.0 standard and `--validate-regex`), and emission of error diagnostics in structured JSON format (`--json-diagnostics`).
+### Output Sanitization, Mode A/B Streaming, and Deterministic Extensions
+The `--sanitize` flag runs the Core's built-in stateful `_sanitize_ecma48_utf8` filter (ECMA-48, C0/C1, Bidi, and RFC 3629 UTF-8), while `extras/security/output-sanitizer.sh` is available separately as an opt-in post-filter. The Core also supports `--validate-sml` (SML v2.0), `--validate-regex`, Mode A (`20 MiB`) and Mode B (`10 MiB` with `head`/`ghead -c`) streaming, explicit opt-in hook `BASH4LLM_HOOK_MODULE=sml-gate`, and `--json-diagnostics`.
 
-### Memory management for interactive input (Session Sandboxing)
-Manual credential acquisition occurs via TTY input masking (`stty -echo`). When the user chooses to export the key for the current session, the script executes process substitution via `exec "${SHELL:-bash}"`, maintaining the variable exclusively in the sub-shell RAM without writing it to terminal history files (`.bash_history`).
+### Secure interactive input handling on TTY
+Manual API key entry occurs on `/dev/tty` via `read_secure_input` with terminal echo disabled (`stty -echo` restored on `EXIT`/`INT`/`TERM`). The captured key remains unexported (`export -n`) in the active process memory only (temporarily exported solely around provider calls in `_with_scoped_provider_key_export`, never propagated to `_run_clean_env`) and is never written to shell history files.
 
-### Concurrency management on Termux (Android)
-In Android/Termux environments, where `flock` may be subject to kernel or SELinux restrictions, lock management is transparently redirected to the atomic directory-based mechanism (`mkdir`).
+### Portable locking (`flock` vs `lockdir`)
+On Linux, WSL 2, and Cygwin, concurrency uses `flock`; on Termux (Android), macOS, and BSD, an atomic directory-based mechanism (`mkdir` `.lockdir`) is used with PID and file-identity-verified stale lock recovery.
 
 ---
 
 ## 4. Known limitations
 
-* **Race window on POSIX filesystem (TOCTOU):** On standard POSIX filesystems, a theoretical race window (Time-of-Check to Time-of-Use) exists between checking file permissions and the subsequent read/write operation. This risk is mitigated by the use of isolated `0700` directories under exclusive user control and module loading via temporary staging copies created with `0600` permissions.
-* **Persistence of temporary files in Debug mode:** Enabling debug mode (`--debug` or `DEBUG=1`) preserves transaction temporary files inside `RUN_TMPDIR` to allow inspecting responses. Disabling debug mode in production environments is recommended.
+* **POSIX filesystem race window (TOCTOU) and pure-Bash limits:** Pure Bash lacks kernel-level atomic primitives such as `openat2`/`O_NOFOLLOW`/`fstat` or `renameat2`; a theoretical TOCTOU window therefore remains open against concurrent same-UID or `root` processes, alongside residual limits in `.lockdir` (PID reuse or cross-UID `kill -0` `EPERM`) and cloud-only dehydrated NTFS placeholders on Windows (`[NOT_VERIFIABLE]`). Risk is mitigated via `0700` directories, `dev|ino` checks, `_safe_copy_regular_file`, and `0600` staging snapshots.
+* **Hardlink incompatibility (`nlink != 1`):** `validate_path_security` rejects regular files with `nlink != 1` (breaking backups or deduplication using `cp -l` / `rsync --link-dest` inside managed folders).
+* **Debug mode and `RUN_TMPDIR` preservation:** `--debug` (`DEBUG=1`) still redacts payload summaries (`_redact_payload_summary`) and cleans up `RUN_TMPDIR` on exit; temporary files are preserved **only** when `DEBUG_PRESERVE=1` is explicitly set (avoid in production).
+* **Cross-platform test coverage:** Runtime behavior has so far been verified on **Termux `aarch64` (Bash 5.3.20 / `lockdir`)**; execution on Linux, macOS, WSL 2, Cygwin, and BSD is classified `[UNKNOWN]`.
 
 ---
 
 ## 5. Recommendations for secure configuration
 
-1. **Installation in reserved user directory:**
+1. **Installation in reserved user directory (strictly on an `ext4`/`tmpfs` partition on WSL 2):**
    ```sh
    mkdir -p "$HOME/.local/bin"
    cp bash4llm "$HOME/.local/bin/"
@@ -98,18 +101,19 @@ In Android/Termux environments, where `flock` may be subject to kernel or SELinu
    ```
 2. **Restrictive permissions on data folder:**
    ```sh
-   chmod 700 "$HOME/bash4llm.d"
+   chmod 700 "$HOME/bash4llm.d" "$HOME/bash4llm.d/config"
    chmod 600 "$HOME/bash4llm.d/config/config"
    ```
-3. **Activation of stringent security policies:**
+3. **Activation of recommended security policies:**
    ```sh
-   export BASH4LLM_REQUIRE_VAULT=1         # Forces exclusive use of encrypted Vault
-   export BASH4LLM_REQUIRE_MANIFEST_SIG=1  # Makes manifest Ed25519 signature mandatory
+   export BASH4LLM_REQUIRE_VAULT=1  # Forces exclusive use of the B4LV2 encrypted Vault
+   export BASH4LLM_RATE_LIMIT=10    # Limits to 10 requests per 30s (requires --thread)
    ```
-4. **Configuration verification:**
-   Periodically perform static permission checks via command:
+   *(Ed25519 signature verification of the `extras/` manifest is always mandatory in Core `v2.9.0.0`, requiring no extra toggle).*
+4. **Periodic configuration check and system/TLS diagnostics:**
    ```sh
    ./bash4llm --check-config
+   ./bash4llm --diagnostics
    ```
 
 ---
@@ -137,11 +141,12 @@ sudo chflags schg /path/to/bash4llm
 chmod 500 ~/bash4llm
 ```
 
-### WSL / Cygwin
+### WSL 2 / Cygwin
 ```bash
 setfacl -b /path/to/bash4llm 2>/dev/null
 chmod 755 /path/to/bash4llm
 ```
+* On **WSL 2**, all managed directories (`BASH4LLM_DIR`, etc.) must reside on a Tier-1 filesystem (`ext4` or `tmpfs`, e.g., under `~`); `drvfs`/`9p`/`virtiofs` mounts are rejected (`rc=17`). On **Cygwin**, UNC paths (`//`) are rejected and `BASH4LLM_IGNORE_SEC_CHECKS` is ignored (de-escalation to `WARN` applies automatically only on permitted non-POSIX mounts such as WSL 2 Tier-2 without `metadata` or Cygwin `noacl`/FAT).
 
 ---
 

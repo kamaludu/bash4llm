@@ -16,83 +16,97 @@ set +o history 2>/dev/null || true
 # Prevent unbound variables
 set -u
 
+# Capture canonical script directory immediately before any cd
+_TUI_SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd -P)"
+if [ -z "$_TUI_SCRIPT_DIR" ] || [ -L "$_TUI_SCRIPT_DIR" ]; then
+  printf 'tui-repl.sh: SECURITY ERROR: Invalid or symlinked script directory.\n' >&2
+  exit 17
+fi
+
 # --- PHASE 1: BOOTSTRAP, SOURCING GUARD, AND CORE LIBRARY IMPORT ---
 CORE_SCRIPT="${BASH4LLM_CORE_SCRIPT:-}"
 
-if [ -z "$CORE_SCRIPT" ] || [ ! -f "$CORE_SCRIPT" ]; then
-  _self_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
-  _repo_root="$(cd "$_self_dir/../../.." >/dev/null 2>&1 && pwd)"
-  if [ -f "$_repo_root/bash4llm" ]; then
-    CORE_SCRIPT="$_repo_root/bash4llm"
-  elif [ -f "$_repo_root/bash4llm.sh" ]; then
-    CORE_SCRIPT="$_repo_root/bash4llm.sh"
+if [ -z "$CORE_SCRIPT" ]; then
+  _cand_2="$(cd -- "$_TUI_SCRIPT_DIR/../.." >/dev/null 2>&1 && pwd -P || true)"
+  _cand_3="$(cd -- "$_TUI_SCRIPT_DIR/../../.." >/dev/null 2>&1 && pwd -P || true)"
+  if [ -n "$_cand_3" ] && [ ! -L "$_cand_3/bash4llm" ] && [ -f "$_cand_3/bash4llm" ]; then
+    CORE_SCRIPT="$_cand_3/bash4llm"
+  elif [ -n "$_cand_2" ] && [ ! -L "$_cand_2/bash4llm" ] && [ -f "$_cand_2/bash4llm" ]; then
+    CORE_SCRIPT="$_cand_2/bash4llm"
   fi
+  unset _cand_2 _cand_3
 fi
 
-if [ -n "$CORE_SCRIPT" ] && [ -f "$CORE_SCRIPT" ]; then
-  export BASH4LLM_SOURCE_ONLY=1
-  # shellcheck source=/dev/null
-  . "$CORE_SCRIPT"
-else
+if [ -z "$CORE_SCRIPT" ] || [ -L "$CORE_SCRIPT" ] || [ ! -f "$CORE_SCRIPT" ] || [ ! -r "$CORE_SCRIPT" ]; then
+  if [ -n "$CORE_SCRIPT" ] && [ -L "$CORE_SCRIPT" ]; then
+    printf 'tui-repl.sh: SECURITY ERROR: Core script path must not be a symbolic link.\n' >&2
+    exit 17
+  fi
   printf 'tui-repl.sh: ERROR: Cannot locate core bash4llm script.\n' >&2
   printf 'Please run directly using: bash4llm --chat\n' >&2
   exit 15
 fi
 
-# Ensure an interactive TTY environment is active
-if [ ! -t 0 ] || [ ! -t 1 ]; then
-  printf 'tui-repl.sh: ERROR: TUI REPL requires a valid and active interactive TTY.\n' >&2
-  exit 15
+export BASH4LLM_SOURCE_ONLY=1
+# shellcheck source=/dev/null
+. "$CORE_SCRIPT"
+export BASH4LLM_SOURCE_ONLY=0
+
+if type validate_path_security >/dev/null 2>&1 && ! validate_path_security "$CORE_SCRIPT"; then
+  printf 'tui-repl.sh: SECURITY ERROR: Core script failed path security check.\n' >&2
+  exit "${BASH4LLM_ERR_SEC:-17}"
+fi
+
+# Ensure an interactive TTY environment is active when executed
+if [ "${B4L_TUI_SOURCE_ONLY:-0}" -ne 1 ]; then
+  if [ ! -t 0 ] || [ ! -t 1 ]; then
+    printf 'tui-repl.sh: ERROR: TUI REPL requires a valid and active interactive TTY.\n' >&2
+    exit 15
+  fi
 fi
 
 # --- PHASE 2: TERMINAL CLEANUP AND SIGNAL LIFECYCLE MANAGEMENT ---
 
 tui_cleanup() {
   local rc=$?
-  
-  # Ensure terminal echo is restored in case of abnormal interruption
-  stty echo 2>/dev/null || true
+
+  # Restore terminal echo and disable Bracketed Paste Mode safely only on TTY
+  if [ -t 0 ] && [ -c /dev/tty ]; then
+    stty echo < /dev/tty 2>/dev/null || true
+    printf '\e[?2004l' >&2
+  fi
 
   # Restore standard Readline TAB binding and remove completion function/cache
   bind -r '\t' 2>/dev/null || true
   unset -f _tui_readline_complete 2>/dev/null || true
   unset -f _tui_load_models_cache 2>/dev/null || true
   unset _TUI_MODELS_CACHE 2>/dev/null || true
-  
-  # Disable Bracketed Paste Mode safely before exiting to restore standard TTY state
-  printf '\e[?2004l' >&2
-  
-  # Release active parent thread locks
-  if type release_thread_lock >/dev/null 2>&1; then
+
+  # Delegate lock release and canonical RUN_TMPDIR cleanup to hardened Core handler
+  if type cleanup_run_tmp_on_exit >/dev/null 2>&1; then
+    cleanup_run_tmp_on_exit || true
+  elif type release_thread_lock >/dev/null 2>&1; then
     release_thread_lock 2>/dev/null || true
   fi
-  
-  # Delete temporary files tied to the current execution process
-  if [ -n "${RUN_TMPDIR:-}" ] && [ -d "$RUN_TMPDIR" ]; then
-    case "$RUN_TMPDIR" in
-      "${BASH4LLM_TMPDIR:-}"/*)
-        rm -rf -- "$RUN_TMPDIR" 2>/dev/null || true
-        ;;
-    esac
-  fi
-  
+
   # Unset EXIT trap before calling exit to prevent redundant recursion
   trap - EXIT
   exit "$rc"
 }
 
-# Trap system signals to ensure graceful shutdown and execution of the cleanup routine
-trap 'exit 130' INT
-trap 'exit 143' TERM
-trap 'exit 1' HUP QUIT
-trap tui_cleanup EXIT
+if [ "${B4L_TUI_SOURCE_ONLY:-0}" -ne 1 ]; then
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 1' HUP QUIT
+  trap tui_cleanup EXIT
+fi
 
 # Override core's tac_fallback with a robust, pipe-compatible version
 tac_fallback() {
   local f="${1:-}"
   if command -v tac >/dev/null 2>&1; then
     if [ -n "$f" ]; then
-      tac "$f"
+      tac -- "$f"
     else
       tac
     fi
@@ -117,16 +131,13 @@ color_attributes() {
   fi
 }
 
-# Stream Cleaning Function
+# Stream Cleaning Function — delegates to Core stateful ECMA-48/C1/Bidi/RFC-3629 engine
 sanitize_llm_output() {
-  # Protects the terminal emulator by removing OSC (Operating System Command)
-  # and DCS (Device Control String) sequences and escapes that are dangerous to terminal 
-  # security, while preserving native ANSI SGR color code formatting (\e[...m).
-  local esc=$'\x1b'
-  sed -E \
-    -e "s/${esc}\\][0-9]*;[^${esc}\x07]*(${esc}\x07|${esc}\\\\)//g" \
-    -e "s/${esc}P[0-9]*;[^${esc}]*${esc}\\\\//g" \
-    -e "s/${esc}\\[[0-9;?]*[a-df-gijln-xzAD-Z]//g"
+  if type _sanitize_ecma48_utf8 >/dev/null 2>&1; then
+    _sanitize_ecma48_utf8
+    return $?
+  fi
+  LC_ALL=C tr -cd '\t\n -~'
 }
 
 # --- PHASE 3: REPL STATE AND VARIABLE INITIALIZATION ---
@@ -169,7 +180,7 @@ _TUI_MODELS_CACHE=""
 
 _tui_load_models_cache() {
   _TUI_MODELS_CACHE=""
-  if [ -f "${MODELS_FILE:-}" ] && [ -s "${MODELS_FILE:-}" ]; then
+  if [ -n "${MODELS_FILE:-}" ] && [ ! -L "$MODELS_FILE" ] && [ -f "$MODELS_FILE" ] && [ -s "$MODELS_FILE" ]; then
     local m_line norm_m
     while IFS= read -r m_line || [ -n "$m_line" ]; do
       [ -z "$m_line" ] && continue
@@ -185,11 +196,11 @@ _tui_load_models_cache() {
 # Combined with tac_fallback, this delivers descending mtime order (newest thread first)
 _tui_list_files_sorted_by_mtime() {
   local dir="${1:-}"
-  [ -d "$dir" ] || return 0
+  [ -n "$dir" ] && [ ! -L "${dir%/}" ] && [ -d "$dir" ] || return 0
   local f mtime
-  for f in "$dir"/*.ndjson; do
-    [ -f "$f" ] || continue
-    mtime=$(_file_mtime "$f")
+  for f in "${dir%/}"/*.ndjson; do
+    [ ! -L "$f" ] && [ -f "$f" ] || continue
+    mtime=$(_file_mtime "$f" 2>/dev/null || echo 0)
     [[ "$mtime" =~ ^[0-9]+$ ]] || mtime=0
     printf '%s|%s\n' "$mtime" "$f"
   done | sort -n -t'|' -k1,1
@@ -198,34 +209,24 @@ _tui_list_files_sorted_by_mtime() {
 # --- PHASE 4: DECLARATIVE DICTIONARIES & SECURE i18n PARSER ---
 declare -A T_MSG
 
-# Load translation properties file with strict alphanumeric key validation
-load_lang_secure() {
-  local lang_code="${1:-en}"
-  T_MSG=()
-  local lang_dir
-  lang_dir="$(dirname "${BASH_SOURCE[0]}")/langs"
-  local lang_file="${lang_dir}/${lang_code}.properties"
-
-  local rx_lang='^[a-z]{2}$'
-  if [[ ! "$lang_code" =~ $rx_lang ]]; then
-    lang_code="en"
-    lang_file="${lang_dir}/en.properties"
+_tui_parse_lang_file() {
+  local lang_file="${1:-}" key="" val="" safe_key="" trimmed_val=""
+  if [ -z "$lang_file" ] || [ -L "$lang_file" ] || { [ -e "$lang_file" ] && [ ! -f "$lang_file" ]; }; then
+    log_error "SEC" "Symbolic link or non-regular language file rejected: $lang_file"
+    return "${BASH4LLM_ERR_SEC:-17}"
   fi
-
   if [ ! -f "$lang_file" ] || [ ! -r "$lang_file" ]; then
-    lang_file="${lang_dir}/en.properties"
-  fi
-
-  if [ ! -f "$lang_file" ]; then
-    if type log_warn >/dev/null 2>&1; then
-      log_warn "I18N" "Language translation files directory is missing or unreadable."
-    else
-      printf 'tui-repl.sh: WARN: Language translation files directory is missing or unreadable.\n' >&2
-    fi
     return 1
   fi
+  if type _verify_path_no_symlinks >/dev/null 2>&1 && ! _verify_path_no_symlinks "$lang_file" 0; then
+    log_error "SEC" "Language file path failed symlink verification: $lang_file"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if type validate_path_security >/dev/null 2>&1 && ! validate_path_security "$lang_file"; then
+    log_error "SEC" "Language file failed path security check: $lang_file"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
 
-  local key val safe_key trimmed_val
   while IFS='=' read -r key val || [ -n "$key" ]; do
     [[ "$key" =~ ^[[:space:]]*# ]] && continue
     [[ -z "$key" ]] && continue
@@ -234,29 +235,79 @@ load_lang_secure() {
     [ -n "$safe_key" ] || continue
 
     trimmed_val="${val//$'\r'/}"
+    trimmed_val="${trimmed_val//$'\e'/}"
     trimmed_val="$(trim_space "$trimmed_val")"
 
     T_MSG["$safe_key"]="$trimmed_val"
   done < "$lang_file"
+  return 0
 }
 
-# Helper to retrieve translated strings by key with formatting support
+# Load translation properties file with strict path/symlink validation and en fallback
+load_lang_secure() {
+  local lang_code="${1:-en}" lang_dir="" en_file="" lang_file="" rc=0
+  T_MSG=()
+  lang_dir="${_TUI_SCRIPT_DIR%/}/langs"
+
+  if [ -L "$lang_dir" ] || { [ -e "$lang_dir" ] && [ ! -d "$lang_dir" ]; }; then
+    log_error "SEC" "Symbolic link or non-directory detected on langs dir: $lang_dir"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if type _verify_path_no_symlinks >/dev/null 2>&1 && ! _verify_path_no_symlinks "$lang_dir" 0; then
+    log_error "SEC" "Languages directory failed path verification: $lang_dir"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+
+  case "$lang_code" in
+    en|it|es|fr|de) ;;
+    *) lang_code="en" ;;
+  esac
+
+  en_file="${lang_dir}/en.properties"
+  _tui_parse_lang_file "$en_file" || rc=$?
+  if [ "$rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+    T_MSG=()
+    return "${BASH4LLM_ERR_SEC:-17}"
+  elif [ "$rc" -ne 0 ]; then
+    if type log_warn >/dev/null 2>&1; then
+      log_warn "I18N" "Language translation files directory is missing or unreadable."
+    else
+      printf 'tui-repl.sh: WARN: Language translation files directory is missing or unreadable.\n' >&2
+    fi
+    return 1
+  fi
+
+  if [ "$lang_code" != "en" ]; then
+    lang_file="${lang_dir}/${lang_code}.properties"
+    if [ -L "$lang_file" ] || [ -e "$lang_file" ]; then
+      rc=0
+      _tui_parse_lang_file "$lang_file" || rc=$?
+      if [ "$rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+        T_MSG=()
+        return "${BASH4LLM_ERR_SEC:-17}"
+      fi
+    fi
+  fi
+  return 0
+}
+
+# Helper to retrieve translated strings by key with safe formatting
 _msg() {
   local key="${1:-}"
   local val=""
-  
+
   if [ -n "$key" ]; then
     if [ "${T_MSG[$key]+x}" = "x" ]; then
       val="${T_MSG[$key]}"
     fi
   fi
-  
+
   if [ -z "$val" ]; then
     val="$key"
   fi
 
   if [ $# -gt 1 ]; then
-    printf "$val" "${@:2}"
+    printf -- "$val" "${@:2}"
   else
     printf '%s' "$val"
   fi
@@ -266,16 +317,20 @@ _msg() {
 get_stored_lang() {
   local cfg_dir="${BASH4LLM_CONFIG_DIR:-}"
   local cfg_file="${cfg_dir%/}/config"
-  local stored_lang=""
-  
-  if [ -f "$cfg_file" ]; then
-    while IFS= read -r line || [[ -n "$line" ]]; do
+  local stored_lang="" line=""
+
+  if type _check_config_file_safe >/dev/null 2>&1 && ! _check_config_file_safe "$cfg_file"; then
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if [ ! -L "$cfg_file" ] && [ -f "$cfg_file" ] && [ -r "$cfg_file" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%$'\015'}"
       if [[ "$line" == BASH4LLM_LANG=* ]]; then
         stored_lang="${line#BASH4LLM_LANG=}"
         break
       fi
     done < "$cfg_file"
-    
+
     stored_lang="${stored_lang// /}"
     stored_lang="${stored_lang,,}"
   fi
@@ -288,30 +343,42 @@ save_lang_config() {
   local cfg_dir="${BASH4LLM_CONFIG_DIR:-}"
   local cfg_file="${cfg_dir%/}/config"
   local tmp_cfg=""
-  
-  safe_mkdir "$(dirname "$cfg_file")" 700
-  
-  tmp_cfg="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" config_update 2>/dev/null)"
+
+  case "$lang" in
+    en|it|es|fr|de) ;;
+    *) lang="en" ;;
+  esac
+
+  if type _check_config_file_safe >/dev/null 2>&1 && ! _check_config_file_safe "$cfg_file"; then
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  safe_mkdir "$(dirname -- "$cfg_file")" 700 || return $?
+
+  tmp_cfg="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" config_update 2>/dev/null || true)"
   if [ -z "$tmp_cfg" ]; then
     log_error "TUI" "Failed to create temporary file for language config update"
     return 1
   fi
-  
+
   if [ -f "$cfg_file" ]; then
     grep -v "^BASH4LLM_LANG=" "$cfg_file" > "$tmp_cfg" 2>/dev/null || true
   fi
-  
+
   printf 'BASH4LLM_LANG=%s\n' "$lang" >> "$tmp_cfg"
-  
-  atomic_write "$cfg_file" 10 < "$tmp_cfg"
-  rm -f "$tmp_cfg" 2>/dev/null || true
+
+  if ! atomic_write "$cfg_file" 10 < "$tmp_cfg"; then
+    rm -f -- "$tmp_cfg" 2>/dev/null || true
+    return 1
+  fi
+  rm -f -- "$tmp_cfg" 2>/dev/null || true
+  return 0
 }
 
 # Interactive language selection wizard
 prompt_lang_selection() {
   local choice=""
   local selected_lang="en"
-  
+
   while true; do
     printf '%b' "
 ${C_BANNER:-} LANGUAGE•LINGUA•IDIOMA•LANGUE•SPRACHE ${C_RST:-}
@@ -342,21 +409,22 @@ ${C_BANNER:-} LANGUAGE•LINGUA•IDIOMA•LANGUE•SPRACHE ${C_RST:-}
     esac
   done
 
-  save_lang_config "$selected_lang"
+  save_lang_config "$selected_lang" || return $?
   BASH4LLM_LANG="$selected_lang"
   export BASH4LLM_LANG
 }
 
 # Perform safe i18n bootstrapping and load language arrays
 bootstrap_i18n() {
-  local lang
-  lang="$(get_stored_lang)"
+  local lang="" gl_rc=0 ls_rc=0
+  lang="$(get_stored_lang)" || gl_rc=$?
+  [ "$gl_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ] && return "${BASH4LLM_ERR_SEC:-17}"
 
   if [ -z "$lang" ]; then
-    # Load fallback language so the prompt itself can render
-    load_lang_secure "en" >/dev/null 2>&1 || true
-    prompt_lang_selection
-    lang="$(get_stored_lang)"
+    load_lang_secure "en" >/dev/null 2>&1 || ls_rc=$?
+    [ "$ls_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ] && return "${BASH4LLM_ERR_SEC:-17}"
+    prompt_lang_selection || return $?
+    lang="$(get_stored_lang)" || true
   fi
 
   case "$lang" in
@@ -369,7 +437,9 @@ bootstrap_i18n() {
   load_lang_secure "$BASH4LLM_LANG"
 }
 
-bootstrap_i18n
+if [ "${B4L_TUI_SOURCE_ONLY:-0}" -ne 1 ]; then
+  bootstrap_i18n || exit $?
+fi
 
 # --- PHASE 5: INPUT HISTORY CONFIGURATION (ISOLATED READLINE) ---
 
@@ -443,10 +513,10 @@ _tui_readline_complete() {
     clean_arg="${clean_arg#\'}"
     clean_arg="${clean_arg%\'}"
 
-    # Expand tilde ~ to $HOME if followed by / or at end of string
+    # Expand tilde ~ to $HOME literally if followed by / or at end of string
     local expanded_arg="$clean_arg"
     if [[ "$clean_arg" =~ ^~(/|$) ]]; then
-      expanded_arg="${clean_arg/#\~/$HOME}"
+      expanded_arg="${HOME%/}${clean_arg#\~}"
     fi
 
     local -a file_matches=()
@@ -707,16 +777,38 @@ print_status_bar() {
 
 # --- PHASE 7: PAGINATED THREAD SELECTION WIZARD ---
 
+_tui_create_new_thread() {
+  local thread_dir="${1:-}" new_id="" new_file="" seq=0
+  safe_mkdir "$thread_dir" 700 || return $?
+  if [ -L "${thread_dir%/}" ]; then
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  new_id="thread-$(date +%Y%m%d-%H%M%S)-${RANDOM}"
+  new_file="${thread_dir%/}/${new_id}.ndjson"
+  while [ -e "$new_file" ] || [ -L "$new_file" ]; do
+    seq=$((seq + 1))
+    new_id="thread-$(date +%Y%m%d-%H%M%S)-${RANDOM}-${seq}"
+    new_file="${thread_dir%/}/${new_id}.ndjson"
+  done
+  ( umask 077; : > "$new_file" ) 2>/dev/null || return 1
+  chmod 600 "$new_file" 2>/dev/null || return 1
+  if type _thread_meta_and_index_locked >/dev/null 2>&1 && [ -n "${HISTORY_LOCK:-}" ]; then
+    lock_exec "$HISTORY_LOCK" 10 -- _thread_meta_and_index_locked "$new_id" "$new_file" "true" "Thread ${new_id:0:8}" >/dev/null 2>&1 || true
+  fi
+  THREAD_ID="$new_id"
+  return 0
+}
+
 # Display previous conversation streams on disk inside a paginated selection menu
 load_threads_wizard() {
   local hist_dir="${BASH4LLM_HISTORY_DIR:-}"
   local thread_dir="${hist_dir%/}/threads"
-  safe_mkdir "$thread_dir" 700
+  safe_mkdir "$thread_dir" 700 || return $?
 
   local -a files=()
   local mtime f
   while IFS='|' read -r mtime f; do
-    if [ -f "$f" ] && [ "${f##*.}" = "ndjson" ]; then
+    if [ ! -L "$f" ] && [ -f "$f" ] && [ "${f##*.}" = "ndjson" ]; then
       files+=("$f")
     fi
   done < <(_tui_list_files_sorted_by_mtime "$thread_dir" | tac_fallback)
@@ -725,10 +817,7 @@ load_threads_wizard() {
 
   # Instantly generate a new thread if no historical logs are found
   if [ "$total_threads" -eq 0 ]; then
-    THREAD_ID="thread-$(date +%Y%m%d-%H%M%S)-${RANDOM}"
-    local new_thread_file="${thread_dir}/${THREAD_ID}.ndjson"
-    : > "$new_thread_file"
-    chmod 600 "$new_thread_file"
+    _tui_create_new_thread "$thread_dir" || return $?
     local init_msg
     init_msg="$(_msg wizard_no_sessions "$THREAD_ID")"
     log_info_user "TUI" "$init_msg"
@@ -757,7 +846,8 @@ load_threads_wizard() {
     [ "$end_idx" -gt "$total_threads" ] && end_idx="$total_threads"
 
     local new_session_label="<$(_msg wizard_new_session)>"
-    local colored_new_session="$(color_attributes "$new_session_label")"
+    local colored_new_session
+    colored_new_session="$(color_attributes "$new_session_label")"
 
     printf "  ${C_BCYAN:-}[ 1]${C_RST:-} %s\n\n" "$colored_new_session" >&2
 
@@ -767,18 +857,20 @@ load_threads_wizard() {
       local filename="${s_file##*/}"
       local s_id="${filename%.ndjson}"
 
-      local last_line last_ts last_date
-      last_line="$(tail -n 1 "$s_file" 2>/dev/null || true)"
-      last_ts="$(printf '%s' "$last_line" | jq -r '.ts // empty' 2>/dev/null || true)"
+      local last_line="" last_ts="" last_date=""
+      if [ ! -L "$s_file" ] && [ -f "$s_file" ]; then
+        last_line="$(tail -n 1 "$s_file" 2>/dev/null || true)"
+        last_ts="$(printf '%s' "$last_line" | jq -r '.ts // empty' 2>/dev/null || true)"
+      fi
       last_date="$(_format_ts "$last_ts")"
 
       local cfg_dir="${BASH4LLM_CONFIG_DIR:-}"
       local meta_file="${cfg_dir%/}/ui_state/threads/${s_id}.json"
       local title=""
-      if [ -f "$meta_file" ]; then
+      if [ ! -L "$meta_file" ] && [ -f "$meta_file" ]; then
         title="$(jq -r '.title // empty' "$meta_file" 2>/dev/null || true)"
       fi
-      if [ -z "$title" ] && [ -f "$s_file" ]; then
+      if [ -z "$title" ] && [ ! -L "$s_file" ] && [ -f "$s_file" ]; then
         title="$(jq -r 'select(.role=="user") | .content' "$s_file" 2>/dev/null | head -n 1 || true)"
         title="${title//$'\n'/}"
         title="${title//$'\r'/}"
@@ -814,10 +906,7 @@ load_threads_wizard() {
         current_page=$(( (current_page - 1 + total_pages) % total_pages ))
         ;;
       1 | c | C | new | NEW)
-        THREAD_ID="thread-$(date +%Y%m%d-%H%M%S)-${RANDOM}"
-        local new_thread_file="${thread_dir}/${THREAD_ID}.ndjson"
-        : > "$new_thread_file"
-        chmod 600 "$new_thread_file"
+        _tui_create_new_thread "$thread_dir" || return $?
         break
         ;;
       q | Q | exit | EXIT)
@@ -831,8 +920,14 @@ load_threads_wizard() {
           if [ "$target_idx" -ge 0 ] && [ "$target_idx" -lt "$total_threads" ] && [ -n "${files[target_idx]+x}" ]; then
             local selected_file="${files[target_idx]}"
             local selfilename="${selected_file##*/}"
-            THREAD_ID="${selfilename%.ndjson}"
-            break
+            local cand_id="${selfilename%.ndjson}"
+            if thread_validate_id "$cand_id"; then
+              THREAD_ID="$cand_id"
+              break
+            else
+              printf '\n  %s%s%s\n' "${C_RED:-}" "$(_msg wizard_invalid_choice)" "${C_RST:-}" >&2
+              sleep 1
+            fi
           else
             printf '\n  %s%s%s\n' "${C_RED:-}" "$(_msg wizard_out_of_range)" "${C_RST:-}" >&2
             sleep 1
@@ -854,7 +949,7 @@ load_threads_wizard() {
 # --- ASSISTED PROVIDER SELECTION (WIZARD) ---
 select_provider_wizard() {
   local -a prov_arr=()
-  local p i sel idx chosen prev_provider target_provider_file
+  local p i sel idx chosen prev_provider target_provider_file lpm_rc=0
 
   IFS=' ' read -r -a prov_arr <<< "${SUPPORTED_PROVIDERS:-groq}"
 
@@ -911,11 +1006,21 @@ select_provider_wizard() {
   fi
 
   prev_provider="${PROVIDER:-}"
+
+  # Load & verify provider module BEFORE persisting config/provider (fail-closed)
+  load_provider_module "$chosen" >/dev/null 2>&1 || lpm_rc=$?
+  if [ "$lpm_rc" -ne 0 ]; then
+    log_error "PROVIDER" "failed to load or verify provider module: $chosen"
+    load_provider_module "$prev_provider" >/dev/null 2>&1 || true
+    PROVIDER="$prev_provider"
+    return 1
+  fi
   PROVIDER="$chosen"
 
   if ! ensure_config_dir; then
     log_error "PROVIDER" "cannot persist provider selection: config dir unavailable."
     PROVIDER="$prev_provider"
+    load_provider_module "$prev_provider" >/dev/null 2>&1 || true
     return 1
   fi
 
@@ -923,13 +1028,14 @@ select_provider_wizard() {
   if ! printf '%s\n' "$PROVIDER" | atomic_write "$target_provider_file" 10; then
     log_error "PROVIDER" "cannot persist provider selection to $target_provider_file."
     PROVIDER="$prev_provider"
+    load_provider_module "$prev_provider" >/dev/null 2>&1 || true
     return 1
   fi
 
   chmod 600 "$target_provider_file" 2>/dev/null || true
-  rm -f "$(canonical_provider_url_file)" 2>/dev/null || true
 
-  load_provider_module "$PROVIDER" >/dev/null 2>&1 || true
+  # Reset in-memory URL cache only; preserve per-provider config/provider-url.<prov>
+  unset BASH4LLM_PROVIDER_URL 2>/dev/null || true
   resolve_provider_url "$PROVIDER" >/dev/null 2>&1 || true
 
   if [ "$prev_provider" != "$PROVIDER" ]; then
@@ -945,7 +1051,11 @@ select_provider_wizard() {
 
 # --- ASSISTED MODEL SELECTION (WIZARD) ---
 select_model_wizard() {
-  if [ ! -s "${MODELS_FILE:-}" ]; then
+  if [ -n "${MODELS_FILE:-}" ] && [ -L "$MODELS_FILE" ]; then
+    log_error "SEC" "Symbolic link detected on models file: $MODELS_FILE"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if [ ! -f "${MODELS_FILE:-}" ] || [ ! -s "${MODELS_FILE:-}" ]; then
     printf '\n  %s%s%s\n' "${C_RED:-}" "$(_msg err_no_local_models)" "${C_RST:-}" >&2
     sleep 2
     return 1
@@ -1049,11 +1159,15 @@ select_model_wizard() {
 # Save active configurations safely to the core config file using atomic writes
 save_all_configs_to_file() {
   local cfg_file="${BASH4LLM_CONFIG_DIR:-}/config"
-  local tmp_cfg
-  safe_mkdir "$(dirname "$cfg_file")" 700
-  tmp_cfg="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" config_save 2>/dev/null)"
+  local tmp_cfg=""
+  if type _check_config_file_safe >/dev/null 2>&1 && ! _check_config_file_safe "$cfg_file"; then
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  safe_mkdir "$(dirname -- "$cfg_file")" 700 || return $?
+  tmp_cfg="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" config_save 2>/dev/null || true)"
   if [ -z "$tmp_cfg" ]; then
-    tmp_cfg="${BASH4LLM_TMPDIR:-/tmp}/.config_save.$$.tmp"
+    log_error "TMP" "save_all_configs_to_file: failed to allocate secure temporary file"
+    return "${BASH4LLM_ERR_TMP:-15}"
   fi
 
   if [ -f "$cfg_file" ]; then
@@ -1062,7 +1176,6 @@ save_all_configs_to_file() {
     : > "$tmp_cfg"
   fi
 
-  # Append normalized global configuration values
   {
     printf 'MODEL=%s\n' "${MODEL:-}"
     printf 'TEMPERATURE=%s\n' "${TEMPERATURE:-1.0}"
@@ -1073,8 +1186,29 @@ save_all_configs_to_file() {
     printf 'BASH4LLM_LANG=%s\n' "${BASH4LLM_LANG:-en}"
   } >> "$tmp_cfg"
 
-  atomic_write "$cfg_file" 10 < "$tmp_cfg"
-  rm -f "$tmp_cfg" 2>/dev/null || true
+  if ! atomic_write "$cfg_file" 10 < "$tmp_cfg"; then
+    rm -f -- "$tmp_cfg" 2>/dev/null || true
+    return 1
+  fi
+  rm -f -- "$tmp_cfg" 2>/dev/null || true
+  return 0
+}
+
+_tui_store_key_non_exported() {
+  local prov="${1:-groq}" key_var="${2:-}" secret="${3:-}"
+  if [[ ! "$key_var" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+    return 17
+  fi
+  if type _is_protected_env_name >/dev/null 2>&1 && _is_protected_env_name "$key_var"; then
+    return 17
+  fi
+  printf -v "$key_var" '%s' "$secret"
+  export -n "$key_var" 2>/dev/null || true
+  if [ "$prov" = "groq" ] && [ "$key_var" != "GROQ_API_KEY" ]; then
+    GROQ_API_KEY="$secret"
+    export -n GROQ_API_KEY 2>/dev/null || true
+  fi
+  return 0
 }
 
 # --- PHASE 9: INTERACTIVE CONFIGURATION MENU ---
@@ -1084,10 +1218,16 @@ show_config_menu() {
   while true; do
     local config_title=" $(_msg config_title) "
     printf '\n%b%b%s%b\n' "${C_BANNER:-}" "$config_title" "${C_RST:-}" >&2
-    
+
+    local key_var_disp=""
+    key_var_disp="$(provider_api_env_var_name "${PROVIDER:-groq}")"
+    if type _resolve_provider_api_env_var >/dev/null 2>&1; then
+      key_var_disp="$(_resolve_provider_api_env_var "${PROVIDER:-groq}" 2>/dev/null || printf '%s' "$key_var_disp")"
+    fi
+
     print_menu_item 1 "$(_msg config_opt_provider)" "${PROVIDER:-groq}"
     print_menu_item 2 "$(_msg config_opt_model)" "${MODEL:-<Default>}"
-    print_menu_item 3 "$(_msg config_opt_key)" "$(provider_api_env_var_name "${PROVIDER:-groq}")" "$(_msg menu_env)"
+    print_menu_item 3 "$(_msg config_opt_key)" "$key_var_disp" "$(_msg menu_env)"
     print_menu_item 4 "$(_msg config_opt_lang)" "${BASH4LLM_LANG:-en}"
     print_menu_item 5 "$(_msg config_opt_temp)" "${TEMPERATURE:-1.0}"
     print_menu_item 6 "$(_msg config_opt_tokens)" "${MAX_TOKENS:-4096}"
@@ -1110,7 +1250,7 @@ show_config_menu() {
     case "$m_sel" in
       1)
         if select_provider_wizard; then
-          save_all_configs_to_file
+          save_all_configs_to_file || true
         fi
         ;;
       2)
@@ -1121,7 +1261,7 @@ show_config_menu() {
           if [ -z "$new_model" ]; then
             select_model_wizard
           else
-            if validate_model_dispatch "$new_model" >/dev/null 2>&1; then
+            if validate_model_core "$new_model" >/dev/null 2>&1 && validate_model_dispatch "$new_model" >/dev/null 2>&1; then
               MODEL="$new_model"
               printf '\n  %s%s%s\n' "${C_GREEN:-}" "$(_msg config_model_success "$MODEL")" "${C_RST:-}" >&2
               sleep 1
@@ -1130,81 +1270,95 @@ show_config_menu() {
               sleep 1
             fi
           fi
-          save_all_configs_to_file
+          save_all_configs_to_file || true
         fi
         ;;
       3)
-        local key_var key_val="" _u_set=0
-        key_var="$(provider_api_env_var_name "${PROVIDER:-groq}")"
-        case "$-" in *u*) _u_set=1; set +u;; esac
-        key_val="${!key_var:-}"
-        [ "$_u_set" -eq 1 ] && set -u
-        
-        printf '\n  %s\n' "$(_msg config_key_title "$key_var" "${key_val:-<not set>}")" >&2
-        printf '  %s ' "$(_msg config_key_prompt)" >&2
-        local new_key
-        if IFS= read -r new_key; then
-          new_key="$(trim_space "$new_key")"
-          if [ -n "$new_key" ]; then
-            local val_rc=0 loop_active=1
-            while [ "$loop_active" -eq 1 ]; do
-              printf '\n  %s\n' "$(_msg config_key_checking)" >&2
-              validate_provider_key_dispatch "$new_key"
-              val_rc=$?
+        local key_var="" key_val="" key_state="" _rpae_rc=0
+        if type _resolve_provider_api_env_var >/dev/null 2>&1; then
+          key_var="$(_resolve_provider_api_env_var "${PROVIDER:-groq}")" || _rpae_rc=$?
+          if [ "$_rpae_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+            printf '\n  %s%s%s\n' "${C_RED:-}" "$(_msg err_invalid_option)" "${C_RST:-}" >&2
+            continue
+          fi
+        fi
+        [ -n "$key_var" ] || key_var="$(provider_api_env_var_name "${PROVIDER:-groq}")"
 
-              if [ "$val_rc" -eq 127 ]; then
-                printf '\n  %s%s%s\n' "${C_YELLOW:-}" "$(_msg config_key_not_supported)" "${C_RST:-}" >&2
-                export "${key_var}=${new_key}"
-                if [ "${PROVIDER:-groq}" = "groq" ]; then export GROQ_API_KEY="$new_key"; fi
-                loop_active=0
-              elif [ "$val_rc" -eq 28 ]; then
-                printf '\n  %s%s%s\n' "${C_BRED:-}" "$(_msg config_key_timeout)" "${C_RST:-}" >&2
-                printf '  %s ' "$(_msg config_key_timeout_prompt)" >&2
-                local timeout_choice
-                if IFS= read -r timeout_choice; then
-                  timeout_choice="$(trim_space "${timeout_choice,,}")"
-                  if [ "$timeout_choice" = "r" ]; then
-                    continue
-                  elif [ "$timeout_choice" = "p" ]; then
-                    export "${key_var}=${new_key}"
-                    if [ "${PROVIDER:-groq}" = "groq" ]; then export GROQ_API_KEY="$new_key"; fi
-                    printf '\n  %s%s%s\n' "${C_GREEN:-}" "$(_msg config_key_success)" "${C_RST:-}" >&2
-                    loop_active=0
-                  else
-                    loop_active=0
-                  fi
+        if [[ "$key_var" =~ ^[a-zA-Z_][a-zA-Z0-9_]*$ ]]; then
+          key_val="${!key_var:-}"
+        fi
+        if [ -n "$key_val" ]; then
+          key_state="[SET]"
+        else
+          key_state="<not set>"
+        fi
+        key_val=""
+
+        # Never print plaintext API key to terminal/scrollback
+        printf '\n  %s\n' "$(_msg config_key_title "$key_var" "$key_state")" >&2
+
+        local new_key="" read_rc=0
+        read_secure_input "new_key" "  $(_msg config_key_prompt)" 0 0 0 || read_rc=$?
+        if [ "$read_rc" -eq 0 ] && [ -n "$new_key" ]; then
+          local val_rc=0 loop_active=1
+          while [ "$loop_active" -eq 1 ]; do
+            printf '\n  %s\n' "$(_msg config_key_checking)" >&2
+            val_rc=0
+            validate_provider_key_dispatch "$new_key" || val_rc=$?
+
+            if [ "$val_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+              printf '\n  %s%s%s\n' "${C_BRED:-}" "$(_msg config_key_invalid)" "${C_RST:-}" >&2
+              loop_active=0
+            elif [ "$val_rc" -eq 127 ]; then
+              printf '\n  %s%s%s\n' "${C_YELLOW:-}" "$(_msg config_key_not_supported)" "${C_RST:-}" >&2
+              _tui_store_key_non_exported "${PROVIDER:-groq}" "$key_var" "$new_key" || true
+              loop_active=0
+            elif [ "$val_rc" -eq 28 ]; then
+              printf '\n  %s%s%s\n' "${C_BRED:-}" "$(_msg config_key_timeout)" "${C_RST:-}" >&2
+              printf '  %s ' "$(_msg config_key_timeout_prompt)" >&2
+              local timeout_choice
+              if IFS= read -r timeout_choice; then
+                timeout_choice="$(trim_space "${timeout_choice,,}")"
+                if [ "$timeout_choice" = "r" ]; then
+                  continue
+                elif [ "$timeout_choice" = "p" ]; then
+                  _tui_store_key_non_exported "${PROVIDER:-groq}" "$key_var" "$new_key" || true
+                  printf '\n  %s%s%s\n' "${C_GREEN:-}" "$(_msg config_key_success)" "${C_RST:-}" >&2
+                  loop_active=0
                 else
                   loop_active=0
                 fi
-              elif [ "$val_rc" -eq 0 ]; then
-                printf '\n  %s%s%s\n' "${C_GREEN:-}" "$(_msg config_key_valid)" "${C_RST:-}" >&2
-                export "${key_var}=${new_key}"
-                if [ "${PROVIDER:-groq}" = "groq" ]; then export GROQ_API_KEY="$new_key"; fi
-                printf '  %s%s%s\n' "${C_GREEN:-}" "$(_msg config_key_success)" "${C_RST:-}" >&2
-                loop_active=0
               else
-                printf '\n  %s%s%s\n' "${C_BRED:-}" "$(_msg config_key_invalid)" "${C_RST:-}" >&2
-                printf '  %s' "$(_msg config_key_save_invalid_prompt)" >&2
-                local confirm_save
-                if IFS= read -r confirm_save; then
-                  confirm_save="$(trim_space "${confirm_save,,}")"
-                  if [[ "$confirm_save" =~ ^[yY](es)?$ ]]; then
-                    export "${key_var}=${new_key}"
-                    if [ "${PROVIDER:-groq}" = "groq" ]; then export GROQ_API_KEY="$new_key"; fi
-                    printf '\n  %s%s%s\n' "${C_GREEN:-}" "$(_msg config_key_success)" "${C_RST:-}" >&2
-                  fi
-                fi
                 loop_active=0
               fi
-            done
-          fi
+            elif [ "$val_rc" -eq 0 ]; then
+              printf '\n  %s%s%s\n' "${C_GREEN:-}" "$(_msg config_key_valid)" "${C_RST:-}" >&2
+              _tui_store_key_non_exported "${PROVIDER:-groq}" "$key_var" "$new_key" || true
+              printf '  %s%s%s\n' "${C_GREEN:-}" "$(_msg config_key_success)" "${C_RST:-}" >&2
+              loop_active=0
+            else
+              printf '\n  %s%s%s\n' "${C_BRED:-}" "$(_msg config_key_invalid)" "${C_RST:-}" >&2
+              printf '  %s' "$(_msg config_key_save_invalid_prompt)" >&2
+              local confirm_save
+              if IFS= read -r confirm_save; then
+                confirm_save="$(trim_space "${confirm_save,,}")"
+                if [[ "$confirm_save" =~ ^[yY](es)?$ ]]; then
+                  _tui_store_key_non_exported "${PROVIDER:-groq}" "$key_var" "$new_key" || true
+                  printf '\n  %s%s%s\n' "${C_GREEN:-}" "$(_msg config_key_success)" "${C_RST:-}" >&2
+                fi
+              fi
+              loop_active=0
+            fi
+          done
         fi
+        new_key=""
         ;;
       4)
-        prompt_lang_selection
-        load_lang_secure "$BASH4LLM_LANG"
-        save_all_configs_to_file
-        printf '\n  %s%s%s\n' "${C_GREEN:-}" "$(_msg config_lang_success "$BASH4LLM_LANG")" "${C_RST:-}" >&2
+        if prompt_lang_selection; then
+          load_lang_secure "$BASH4LLM_LANG" || true
+          save_all_configs_to_file || true
+          printf '\n  %s%s%s\n' "${C_GREEN:-}" "$(_msg config_lang_success "$BASH4LLM_LANG")" "${C_RST:-}" >&2
+        fi
         ;;
       5)
         printf '\n  %s ' "$(_msg config_temp_prompt)" >&2
@@ -1214,7 +1368,7 @@ show_config_menu() {
           if [[ "$new_temp" =~ ^((0|1)(\.[0-9]+)?|2(\.0+)?)$ ]]; then
             TEMPERATURE="$new_temp"
             TURE="$new_temp"
-            save_all_configs_to_file
+            save_all_configs_to_file || true
             printf '\n  %s%s%s\n' "${C_GREEN:-}" "$(_msg config_temp_success)" "${C_RST:-}" >&2
           else
             printf '\n  %s%s%s\n' "${C_RED:-}" "$(_msg err_invalid_temp)" "${C_RST:-}" >&2
@@ -1229,7 +1383,7 @@ show_config_menu() {
           new_tokens="$(trim_space "$new_tokens")"
           if [[ "$new_tokens" =~ ^[0-9]+$ ]] && [ "$new_tokens" -ge 1 ] && [ "$new_tokens" -le 32768 ]; then
             MAX_TOKENS="$new_tokens"
-            save_all_configs_to_file
+            save_all_configs_to_file || true
             printf '\n  %s%s%s\n' "${C_GREEN:-}" "$(_msg config_tokens_success)" "${C_RST:-}" >&2
           else
             printf '\n  %s%s%s\n' "${C_RED:-}" "$(_msg err_invalid_tokens)" "${C_RST:-}" >&2
@@ -1244,7 +1398,7 @@ show_config_menu() {
           new_threshold="$(trim_space "$new_threshold")"
           if [[ "$new_threshold" =~ ^[0-9]+$ ]] && [ "$new_threshold" -ge 0 ] && [ "$new_threshold" -le 10485760 ]; then
             THRESHOLD="$new_threshold"
-            save_all_configs_to_file
+            save_all_configs_to_file || true
             printf '\n  %s%s%s\n' "${C_GREEN:-}" "$(_msg config_threshold_success)" "${C_RST:-}" >&2
           else
             printf '\n  %s%s%s\n' "${C_RED:-}" "$(_msg err_invalid_threshold)" "${C_RST:-}" >&2
@@ -1260,7 +1414,7 @@ show_config_menu() {
           case "$new_format" in
             text|raw|json|pretty)
               OUTPUT_MODE="$new_format"
-              save_all_configs_to_file
+              save_all_configs_to_file || true
               printf '\n  %s%s%s\n' "${C_GREEN:-}" "$(_msg config_format_success)" "${C_RST:-}" >&2
               ;;
             *)
@@ -1270,8 +1424,9 @@ show_config_menu() {
           sleep 1
         fi
         ;;
-       9)
+      9)
         printf '\n  %s\n' "$(_msg config_refresh_start)" >&2
+        resolve_provider_url "$PROVIDER" >/dev/null 2>&1 || true
         if ensure_api_key_for_provider "$PROVIDER"; then
           if refresh_models_dispatch; then
             _tui_load_models_cache
@@ -1298,16 +1453,36 @@ show_config_menu() {
 }
 # --- PHASE 10: INTERACTIVE CONTEXTUAL TOOLS MENU ---
 
+_tui_undo_locked() {
+  local tfile="${1:-}" tmp_u="${2:-}" nlines=0
+  [ -n "$tfile" ] && [ -n "$tmp_u" ] || return 1
+  if [ -L "$tfile" ] || { [ -e "$tfile" ] && [ ! -f "$tfile" ]; }; then
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  [ -f "$tfile" ] && [ -s "$tfile" ] || return 2
+  nlines="$(wc -l < "$tfile" 2>/dev/null | tr -d ' ' || echo 0)"
+  [[ "$nlines" =~ ^[0-9]+$ ]] || nlines=0
+  if [ "$nlines" -ge 2 ]; then
+    head -n "$((nlines - 2))" "$tfile" > "$tmp_u" 2>/dev/null || return 1
+    chmod 600 "$tmp_u" 2>/dev/null || return 1
+    mv -f -- "$tmp_u" "$tfile" 2>/dev/null || return 1
+    return 0
+  elif [ "$nlines" -eq 1 ]; then
+    : > "$tfile" 2>/dev/null || return 1
+    chmod 600 "$tfile" 2>/dev/null || true
+    return 3
+  fi
+  return 2
+}
+
 # Display and handle thread management utility outputs
 show_thread_menu() {
   while true; do
-    # Fetch the friendly title of the active thread from its metadata file
     local current_friendly_title=""
     local meta_file="${BASH4LLM_CONFIG_DIR:-}/ui_state/threads/${THREAD_ID}.json"
-    if [ -f "$meta_file" ]; then
+    if [ ! -L "$meta_file" ] && [ -f "$meta_file" ]; then
       current_friendly_title="$(jq -r '.title // empty' "$meta_file" 2>/dev/null || true)"
     fi
-    # Fallback to THREAD_ID if no friendly title has been configured yet
     [ -n "$current_friendly_title" ] || current_friendly_title="$THREAD_ID"
 
     local thread_title=" $(_msg tools_title) "
@@ -1318,7 +1493,7 @@ show_thread_menu() {
     print_menu_item 4 "$(_msg tools_opt_read_past)"
     print_menu_item 5 "$(_msg tools_opt_load_past)"
     print_menu_item 6 "$(_msg tools_opt_return)"
-    
+
     printf '%b----------------------------------------%b\n' "${C_BBLUE:-}" "${C_RST:-}" >&2
 
     local m_sel
@@ -1336,8 +1511,9 @@ show_thread_menu() {
         if IFS= read -r new_title; then
           new_title="$(trim_space "$new_title")"
           if [ -n "$new_title" ]; then
-            thread_rename_core "$THREAD_ID" "$new_title"
-            printf '\n  %s%s%s\n' "${C_GREEN:-}" "$(_msg tools_rename_success)" "${C_RST:-}" >&2
+            if thread_rename_core "$THREAD_ID" "$new_title"; then
+              printf '\n  %s%s%s\n' "${C_GREEN:-}" "$(_msg tools_rename_success)" "${C_RST:-}" >&2
+            fi
           fi
         fi
         ;;
@@ -1347,10 +1523,11 @@ show_thread_menu() {
         if IFS= read -r confirm; then
           confirm="$(trim_space "$confirm")"
           if [[ "$confirm" =~ ^[yY](es|ES)?$ ]]; then
-            thread_delete_core "$THREAD_ID"
-            printf '\n  %s%s%s\n' "${C_YELLOW:-}" "$(_msg tools_delete_success)" "${C_RST:-}" >&2
-            sleep 1
-            load_threads_wizard
+            if thread_delete_core "$THREAD_ID"; then
+              printf '\n  %s%s%s\n' "${C_YELLOW:-}" "$(_msg tools_delete_success)" "${C_RST:-}" >&2
+              sleep 1
+              load_threads_wizard
+            fi
             return 0
           else
             printf '\n  %s\n' "$(_msg tools_delete_cancel)" >&2
@@ -1358,21 +1535,18 @@ show_thread_menu() {
         fi
         ;;
       3)
-        THREAD_ID="thread-$(date +%Y%m%d-%H%M%S)-${RANDOM}"
-        local new_thread_file="${BASH4LLM_HISTORY_DIR:-}/threads/${THREAD_ID}.ndjson"
-        : > "$new_thread_file"
-        chmod 600 "$new_thread_file"
-        printf '\n  %s%s%s\n' "${C_GREEN:-}" "$(_msg tools_new_session "$THREAD_ID")" "${C_RST:-}" >&2
-        return 0
+        if _tui_create_new_thread "${BASH4LLM_HISTORY_DIR:-}/threads"; then
+          printf '\n  %s%s%s\n' "${C_GREEN:-}" "$(_msg tools_new_session "$THREAD_ID")" "${C_RST:-}" >&2
+          return 0
+        fi
         ;;
       4)
-        # Scan and browse previous conversation files safely
         local hist_dir="${BASH4LLM_HISTORY_DIR:-}"
         local thread_dir="${hist_dir%/}/threads"
         local -a files=()
         local f mtime
         while IFS='|' read -r mtime f; do
-          if [ -f "$f" ] && [ "${f##*.}" = "ndjson" ]; then
+          if [ ! -L "$f" ] && [ -f "$f" ] && [ "${f##*.}" = "ndjson" ]; then
             files+=("$f")
           fi
         done < <(_tui_list_files_sorted_by_mtime "$thread_dir" | tac_fallback)
@@ -1384,29 +1558,32 @@ show_thread_menu() {
         fi
 
         local tmp_preview
-        tmp_preview="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" threads_view 2>/dev/null)"
+        tmp_preview="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" threads_view 2>/dev/null || true)"
         if [ -n "$tmp_preview" ]; then
           for f in "${files[@]}"; do
+            [ ! -L "$f" ] && [ -f "$f" ] || continue
             local filename="${f##*/}"
             local tid="${filename%.ndjson}"
             local last_line last_ts last_date
             last_line="$(tail -n 1 "$f" 2>/dev/null || true)"
             last_ts="$(printf '%s' "$last_line" | jq -r '.ts // empty' 2>/dev/null || true)"
             last_date="$(_format_ts "$last_ts")"
-            
+
             local cfg_dir="${BASH4LLM_CONFIG_DIR:-}"
             local meta_file="${cfg_dir%/}/ui_state/threads/${tid}.json"
             local title=""
-            if [ -f "$meta_file" ]; then
+            if [ ! -L "$meta_file" ] && [ -f "$meta_file" ]; then
               title="$(jq -r '.title // empty' "$meta_file" 2>/dev/null || true)"
             fi
             [ -n "$title" ] || title="$(_msg thread_default_title "${tid:0:8}")"
-            
+            title="$(printf '%s' "$title" | sanitize_llm_output)"
+
             printf "=== [%s] %s (ID: %s) ===\n" "$last_date" "$title" "$tid" >> "$tmp_preview"
             tail -n 20 "$f" | while IFS= read -r line || [ -n "$line" ]; do
               local role content
-              role="$(printf '%s' "$line" | jq -r '.role // empty' 2>/dev/null)"
-              content="$(printf '%s' "$line" | jq -r '.content // empty' 2>/dev/null)"
+              role="$(printf '%s' "$line" | jq -r '.role // empty' 2>/dev/null || true)"
+              content="$(printf '%s' "$line" | jq -r '.content // empty' 2>/dev/null || true)"
+              content="$(printf '%s' "$content" | sanitize_llm_output)"
               if [ "$role" = "user" ]; then
                 printf "  %s > %s\n" "$(_msg role_user_label)" "$content" >> "$tmp_preview"
               elif [ "$role" = "assistant" ]; then
@@ -1417,15 +1594,14 @@ show_thread_menu() {
           done
 
           if command -v less >/dev/null 2>&1; then
-            less -R "$tmp_preview"
+            LESSSECURE=1 less -- "$tmp_preview"
           else
-            cat "$tmp_preview" | head -n 100
+            head -n 100 -- "$tmp_preview"
           fi
-          rm -f "$tmp_preview" 2>/dev/null || true
+          rm -f -- "$tmp_preview" 2>/dev/null || true
         fi
         ;;
       5)
-        # Load a past Thread and clear the memory cache window
         load_threads_wizard
         if type thread_cache_invalidate >/dev/null 2>&1; then
           thread_cache_invalidate "$THREAD_ID" >/dev/null 2>&1 || true
@@ -1444,47 +1620,43 @@ show_thread_menu() {
 
 # --- PHASE 11: INTERACTIVE REPL CHAT LOOP ---
 
-# Handle graceful signal interruptions inside standard interactive prompt blocks
 handle_sigint() {
   printf '\n' >&2
 }
 
-# Start the primary chat session loop
 run_repl() {
   if [ -z "$THREAD_ID" ]; then
     load_threads_wizard
   fi
 
+  # Protect TTY output inside REPL by enabling Core native ECMA-48 sanitizer by default
+  : "${SANITIZE_OUTPUT:=1}"
+  export SANITIZE_OUTPUT
+
   print_banner
 
-  # Pre-load in-memory model cache and register dynamic TUI Readline TAB completion
   _tui_load_models_cache
   bind -x '"\t": _tui_readline_complete' 2>/dev/null || true
-
-  # Bind standard signal handler to manage SIGINT during inactive input states
   trap handle_sigint INT
 
-  # Clear current volatile in-memory shell history to purge script execution/parsing footprint
   history -c 2>/dev/null || true
-  
-  # Reload exclusively the clean historical prompt user records from disk
-  history -r "$HISTFILE" 2>/dev/null || true
+  if [ -n "${HISTFILE:-}" ] && [ ! -L "$HISTFILE" ] && [ -f "$HISTFILE" ]; then
+    history -r "$HISTFILE" 2>/dev/null || true
+  fi
 
-  # Ensure auto-history recording inside Readline remains permanently disabled
   set +o history 2>/dev/null || true
-
-  # Allow loose variable execution safely inside the prompt cycle
   set +e 2>/dev/null || true
   set +u 2>/dev/null || true
 
-  # Enable Bracketed Paste Mode on terminal to safeguard against bulk line paste execution
-  printf '\e[?2004h' >&2
+  if [ -t 0 ] && [ -c /dev/tty ]; then
+    printf '\e[?2004h' >&2
+  fi
 
   while true; do
+    CONTENT=""
     local prompt_sym prompt_str
     prompt_sym="$(_msg prompt_tu)"
-    
-    # Render customized Incognito layout prompt if Private Mode is active
+
     if [ "$PRIVATE_MODE" -eq 1 ]; then
       prompt_str="${RL_START}${C_MAGENTA:-}${RL_END}$(_msg prompt_incognito) ${RL_START}${C_BRED:-}${RL_END}${prompt_sym} ${RL_START}${C_RST:-}${RL_END}"
     else
@@ -1495,7 +1667,6 @@ run_repl() {
     IFS= read -r -e -p "$prompt_str" userline
     local read_rc=$?
 
-    # Handle standard inputs or signals
     if [ "$read_rc" -ne 0 ]; then
       if [ "$read_rc" -eq 130 ]; then
         printf '\n' >&2
@@ -1505,17 +1676,14 @@ run_repl() {
       break
     fi
 
-    # Clean bracketed paste marker sequences if they leak into the variable
     userline="${userline//$'\e'[200~/}"
     userline="${userline//$'\e'[201~/}"
-
     userline="$(trim_space "$userline")"
     [ -z "$userline" ] && continue
 
-    # Prevent command entries from polluting history records if Incognito mode is enabled
-    if [ "$PRIVATE_MODE" -ne 1 ]; then
+    if [ "$PRIVATE_MODE" -ne 1 ] && [ -n "${HISTFILE:-}" ] && [ ! -L "$HISTFILE" ]; then
       history -s "$userline" 2>/dev/null || true
-      history -w "${HISTFILE:-}" 2>/dev/null || true
+      history -w "$HISTFILE" 2>/dev/null || true
     fi
 
     case "$userline" in
@@ -1548,26 +1716,25 @@ run_repl() {
         printf "  ${C_BGREEN:-}%-22s${C_RST:-} %s\n" "/file <path>" "$( _msg help_desc_file )" >&2
         printf "  ${C_BGREEN:-}%-22s${C_RST:-} %s\n" "/block" "$( _msg help_desc_block )" >&2
         printf "  ${C_BGREEN:-}%-22s${C_RST:-} %s\n" "/edit" "$( _msg help_desc_edit )"
-        
+
         printf "\n${C_LOGO:-} %s ${C_RST:-}\n" "$(_msg cmd_help_shortcuts_title)" >&2
         printf "  ${C_BYELLOW:-}%-15s${C_RST:-} %s\n" "Ctrl + D" "$( _msg help_sc_d_desc )" >&2
         printf "  ${C_BYELLOW:-}%-15s${C_RST:-} %s\n" "Ctrl + C" "$( _msg help_sc_c_desc )" >&2
         printf "  ${C_BYELLOW:-}%-15s${C_RST:-} %s\n" "Ctrl + L" "$( _msg help_sc_l_desc )" >&2
         printf "  ${C_BYELLOW:-}%-15s${C_RST:-} %s\n" "Ctrl + A / E" "$( _msg help_sc_ae_desc )" >&2
         printf "  ${C_BYELLOW:-}%-15s${C_RST:-} %s\n" "Ctrl + U / K" "$( _msg help_sc_uk_desc )"
-        
+
         printf '%b----------------------------------------%b\n' "${C_BGREEN:-}" "${C_RST:-}" >&2
         continue
         ;;
       /private)
-          # Toggle private mode and modify environment variables dynamically
-          if [ "$PRIVATE_MODE" -eq 0 ]; then
-            PRIVATE_MODE=1
-            ORIG_HISTFILE="${HISTFILE:-}"
-            HISTFILE=""
-            printf '\n%b########################################%b' "${C_MAGENTA:-}" "${C_RST:-}" >&2
-            printf '\n%s%s%s\n\n' "${C_MAGENTA:-}" "$(_msg cmd_private_on)" "${C_RST:-}" >&2
-          else
+        if [ "$PRIVATE_MODE" -eq 0 ]; then
+          PRIVATE_MODE=1
+          ORIG_HISTFILE="${HISTFILE:-}"
+          HISTFILE=""
+          printf '\n%b########################################%b' "${C_MAGENTA:-}" "${C_RST:-}" >&2
+          printf '\n%s%s%s\n\n' "${C_MAGENTA:-}" "$(_msg cmd_private_on)" "${C_RST:-}" >&2
+        else
           PRIVATE_MODE=0
           HISTFILE="${ORIG_HISTFILE:-${BASH4LLM_HISTORY_DIR:-}/tui_history}"
           printf '\n%s%s%s\n\n' "${C_GREEN:-}" "$(_msg cmd_private_off)" "${C_RST:-}" >&2
@@ -1585,28 +1752,44 @@ run_repl() {
       /undo)
         local hist_dir="${BASH4LLM_HISTORY_DIR:-}"
         local thread_file="${hist_dir%/}/threads/${THREAD_ID}.ndjson"
+        if [ -L "$thread_file" ] || { [ -e "$thread_file" ] && [ ! -f "$thread_file" ]; }; then
+          log_error "SEC" "Symbolic link or non-regular thread file rejected: $thread_file"
+          continue
+        fi
         if [ -f "$thread_file" ] && [ -s "$thread_file" ]; then
-          local total_lines
-          total_lines="$(wc -l < "$thread_file" 2>/dev/null | tr -d ' ' || echo 0)"
-          if [ "$total_lines" -ge 2 ]; then
-            local tmp_undo
-            tmp_undo="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" undo 2>/dev/null)"
-            if [ -n "$tmp_undo" ]; then
-              head -n "$((total_lines - 2))" "$thread_file" > "$tmp_undo" 2>/dev/null \
-                && mv -f "$tmp_undo" "$thread_file" 2>/dev/null || true
-              rm -f "$tmp_undo" 2>/dev/null || true
-              if type thread_cache_invalidate >/dev/null 2>&1; then
-                thread_cache_invalidate "$THREAD_ID" >/dev/null 2>&1 || true
-              fi
-              printf '\n%s%s%s\n\n' "${C_YELLOW:-}" "$(_msg cmd_undo_success)" "${C_RST:-}" >&2
-            else
-              printf '%s\n' "$(_msg cmd_undo_error_tmp)" >&2
+          local tmp_undo="" undo_rc=0
+          tmp_undo="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" undo 2>/dev/null || true)"
+          if [ -z "$tmp_undo" ]; then
+            printf '%s\n' "$(_msg cmd_undo_error_tmp)" >&2
+            continue
+          fi
+          lock_exec "${thread_file}.lock" "${BASH4LLM_LOCK_TIMEOUT_HISTORY:-10}" -- _tui_undo_locked "$thread_file" "$tmp_undo" || undo_rc=$?
+          rm -f -- "$tmp_undo" 2>/dev/null || true
+          if [ "$undo_rc" -eq 0 ]; then
+            if type thread_cache_invalidate >/dev/null 2>&1; then
+              thread_cache_invalidate "$THREAD_ID" >/dev/null 2>&1 || true
             fi
-          elif [ "$total_lines" -eq 1 ]; then
-            : > "$thread_file" 2>/dev/null || true
+            if type _se_invalidate_cache_for_sid >/dev/null 2>&1; then
+              _se_invalidate_cache_for_sid "$THREAD_ID" >/dev/null 2>&1 || true
+            fi
+            if type _thread_meta_and_index_locked >/dev/null 2>&1 && [ -n "${HISTORY_LOCK:-}" ]; then
+              lock_exec "$HISTORY_LOCK" 10 -- _thread_meta_and_index_locked "$THREAD_ID" "$thread_file" "true" "" >/dev/null 2>&1 || true
+            fi
+            printf '\n%s%s%s\n\n' "${C_YELLOW:-}" "$(_msg cmd_undo_success)" "${C_RST:-}" >&2
+          elif [ "$undo_rc" -eq 3 ]; then
+            if type thread_cache_invalidate >/dev/null 2>&1; then
+              thread_cache_invalidate "$THREAD_ID" >/dev/null 2>&1 || true
+            fi
+            if type _se_invalidate_cache_for_sid >/dev/null 2>&1; then
+              _se_invalidate_cache_for_sid "$THREAD_ID" >/dev/null 2>&1 || true
+            fi
             printf '\n%s%s%s\n\n' "${C_YELLOW:-}" "$(_msg cmd_undo_truncated)" "${C_RST:-}" >&2
-          else
+          elif [ "$undo_rc" -eq 2 ]; then
             printf '\n%s\n\n' "$(_msg cmd_undo_empty)" >&2
+          elif [ "$undo_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+            log_error "SEC" "Symbolic link or non-regular thread file rejected during /undo"
+          else
+            printf '%s\n' "$(_msg cmd_undo_error_tmp)" >&2
           fi
         else
           printf '\n%s\n\n' "$(_msg cmd_undo_no_hist)" >&2
@@ -1617,22 +1800,21 @@ run_repl() {
         local hist_dir="${BASH4LLM_HISTORY_DIR:-}"
         local thread_file="${hist_dir%/}/threads/${THREAD_ID}.ndjson"
         local msg_count=0 size_bytes=0
-        if [ -f "$thread_file" ]; then
+        if [ ! -L "$thread_file" ] && [ -f "$thread_file" ]; then
           msg_count="$(wc -l < "$thread_file" 2>/dev/null | tr -d ' ' || echo 0)"
           size_bytes="$(file_size "$thread_file" 2>/dev/null || echo 0)"
         fi
         local stat_title=" $(_msg cmd_status_title) "
         printf '\n%b%b%s%b\n\n' "${BG_WHITE:-}" "${C_BBLUE:-}" "$stat_title" "${C_RST:-}" >&2
-        
+
         printf "  %b%s%b : %s\n" "${C_CYAN:-}" "$(_msg cmd_status_provider)" "${C_RST:-}" "$(color_attributes "${PROVIDER:-}")" >&2
         printf "  %b%s%b : %s\n" "${C_CYAN:-}" "$(_msg cmd_status_model)" "${C_RST:-}" "$(color_attributes "${MODEL:-}")" >&2
         printf "  %b%s%b : %s\n" "${C_CYAN:-}" "$(_msg cmd_status_temp)" "${C_RST:-}" "${TEMPERATURE:-1.0}" >&2
         printf "  %b%s%b : %s\n" "${C_CYAN:-}" "$(_msg label_tokens)" "${C_RST:-}" "${MAX_TOKENS:-4096}" >&2
-        
-        # Fetch the friendly title of the active thread for the status report
+
         local current_friendly_title=""
         local meta_file="${BASH4LLM_CONFIG_DIR:-}/ui_state/threads/${THREAD_ID}.json"
-        if [ -f "$meta_file" ]; then
+        if [ ! -L "$meta_file" ] && [ -f "$meta_file" ]; then
           current_friendly_title="$(jq -r '.title // empty' "$meta_file" 2>/dev/null || true)"
         fi
         [ -n "$current_friendly_title" ] || current_friendly_title="$(_msg attribute_not_configured)"
@@ -1641,11 +1823,11 @@ run_repl() {
         printf "  %b%s%b : %s\n" "${C_CYAN:-}" "$(_msg label_format)" "${C_RST:-}" "${OUTPUT_MODE:-text}" >&2
         printf "  %b%s%b : %s\n" "${C_CYAN:-}" "$(_msg label_thread_title)" "${C_RST:-}" "$(color_attributes "${current_friendly_title}")" >&2
         printf "  %b%s%b : %s\n" "${C_CYAN:-}" "$(_msg cmd_status_session)" "${C_RST:-}" "$(color_attributes "${THREAD_ID:-}")" >&2
-        
+
         local bytes_msgs_fmt
         bytes_msgs_fmt="$(_msg cmd_status_bytes_msgs "$size_bytes" "$msg_count")"
-        printf "  %b%s%b : %s (%s)\n" "${C_CYAN:-}" "$(_msg cmd_status_file)" "${C_RST:-}" "$(basename "$thread_file")" "$bytes_msgs_fmt" >&2
-        
+        printf "  %b%s%b : %s (%s)\n" "${C_CYAN:-}" "$(_msg cmd_status_file)" "${C_RST:-}" "$(basename -- "$thread_file")" "$bytes_msgs_fmt" >&2
+
         if [ -n "${SYSTEM_PROMPT:-}" ]; then
           printf "  %b%s%b : %s\n" "${C_CYAN:-}" "$(_msg cmd_status_sys_prompt)" "${C_RST:-}" "${SYSTEM_PROMPT}" >&2
         else
@@ -1673,14 +1855,14 @@ run_repl() {
           printf '\n  %s: %s\n\n' "$(_msg cmd_status_model)" "${MODEL}" >&2
         else
           local new_model="${userline#/model }"
-          new_model="${new_model//[!A-Za-z0-9._\/:-]/}"
+          new_model="${new_model//[^a-zA-Z0-9._\/:+@=-]/}"
           new_model="$(trim_space "$new_model")"
           if [ -z "$new_model" ]; then
             printf '%s\n' "$(_msg cmd_model_invalid)" >&2
           else
-            if validate_model_dispatch "$new_model" >/dev/null 2>&1; then
+            if validate_model_core "$new_model" >/dev/null 2>&1 && validate_model_dispatch "$new_model" >/dev/null 2>&1; then
               MODEL="$new_model"
-              save_all_configs_to_file
+              save_all_configs_to_file || true
               printf '\n%s%s%s\n\n' "${C_GREEN:-}" "$(_msg cmd_model_success "$MODEL")" "${C_RST:-}" >&2
             else
               printf '%s\n' "$(_msg cmd_model_not_supported "$new_model")" >&2
@@ -1703,7 +1885,7 @@ run_repl() {
           if [[ "$val" =~ ^((0|1)(\.[0-9]+)?|2(\.0+)?)$ ]]; then
             TEMPERATURE="$val"
             TURE="$val"
-            save_all_configs_to_file
+            save_all_configs_to_file || true
             printf '\n%s%s%s\n\n' "${C_GREEN:-}" "$(_msg cmd_temp_success "${TEMPERATURE}")" "${C_RST:-}" >&2
           else
             printf '\n%s%s%s\n\n' "${C_RED:-}" "$(_msg err_invalid_temp)" "${C_RST:-}" >&2
@@ -1719,7 +1901,7 @@ run_repl() {
           val="$(trim_space "$val")"
           if [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -ge 1 ] && [ "$val" -le 32768 ]; then
             MAX_TOKENS="$val"
-            save_all_configs_to_file
+            save_all_configs_to_file || true
             printf '\n%s%s%s\n\n' "${C_GREEN:-}" "$(_msg cmd_tokens_success "${MAX_TOKENS}")" "${C_RST:-}" >&2
           else
             printf '\n%s%s%s\n\n' "${C_RED:-}" "$(_msg err_invalid_tokens)" "${C_RST:-}" >&2
@@ -1735,7 +1917,7 @@ run_repl() {
           val="$(trim_space "$val")"
           if [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -ge 0 ] && [ "$val" -le 10485760 ]; then
             THRESHOLD="$val"
-            save_all_configs_to_file
+            save_all_configs_to_file || true
             printf '\n%s%s%s\n\n' "${C_GREEN:-}" "$(_msg cmd_threshold_success "${THRESHOLD}")" "${C_RST:-}" >&2
           else
             printf '\n%s%s%s\n\n' "${C_RED:-}" "$(_msg err_invalid_threshold)" "${C_RST:-}" >&2
@@ -1752,7 +1934,7 @@ run_repl() {
           case "$val" in
             text|raw|json|pretty)
               OUTPUT_MODE="$val"
-              save_all_configs_to_file
+              save_all_configs_to_file || true
               printf '\n%s%s%s\n\n' "${C_GREEN:-}" "$(_msg cmd_format_success "${OUTPUT_MODE}")" "${C_RST:-}" >&2
               ;;
             *)
@@ -1762,8 +1944,13 @@ run_repl() {
         fi
         continue
         ;;
-      /file\ *)
-        local file_cmd_args="${userline#/file }"
+      /file | /file\ *)
+        local file_cmd_args=""
+        if [ "$userline" = "/file" ]; then
+          printf '%s\n' "$(_msg cmd_file_syntax)" >&2
+          continue
+        fi
+        file_cmd_args="${userline#/file }"
         file_cmd_args="$(trim_space "$file_cmd_args")"
         if [ -z "$file_cmd_args" ]; then
           printf '%s\n' "$(_msg cmd_file_syntax)" >&2
@@ -1787,6 +1974,18 @@ run_repl() {
         fi
         file_prompt="$(trim_space "$file_prompt")"
 
+        local _fv_rc=0
+        if type _verify_path_no_symlinks >/dev/null 2>&1; then
+          _verify_path_no_symlinks "$file_path" 0 || _fv_rc=$?
+          if [ "$_fv_rc" -eq 1 ] || [ -L "$file_path" ]; then
+            log_error "SEC" "Symbolic link or unverifiable file rejected for /file: $file_path"
+            continue
+          fi
+        elif [ -L "$file_path" ]; then
+          log_error "SEC" "Symbolic link rejected for /file: $file_path"
+          continue
+        fi
+
         validate_file_input "$file_path"
         local check_rc=$?
         case "$check_rc" in
@@ -1803,7 +2002,7 @@ run_repl() {
           continue
         fi
 
-        file_content="$(cat "$file_path" 2>/dev/null || true)"
+        file_content="$(cat -- "$file_path" 2>/dev/null || true)"
         if [ -n "$file_prompt" ]; then
           combined_prompt="$(printf 'Prompt: %s\n\n[File Attached: %s]\n---\n%s\n---\n' \
             "$file_prompt" "${file_path##*/}" "$file_content")"
@@ -1842,39 +2041,55 @@ run_repl() {
         fi
         ;;
       /edit)
-        local editor_cmd
+        local editor_cmd editor_bin=""
         editor_cmd="${EDITOR:-nano}"
         editor_cmd="${editor_cmd%% *}"
-        
-        if ! command -v "$editor_cmd" >/dev/null 2>&1; then
-          if command -v nano >/dev/null 2>&1; then
-            editor_cmd="nano"
-          elif command -v vi >/dev/null 2>&1; then
-            editor_cmd="vi"
-          else
-            printf '%s\n' "$(_msg cmd_edit_no_editor)" >&2
-            continue
-          fi
+
+        if [[ "$editor_cmd" =~ ^[a-zA-Z0-9._/+-]+$ ]]; then
+          editor_bin="$(type -P "$editor_cmd" 2>/dev/null || true)"
+        fi
+        if [ -z "$editor_bin" ]; then
+          editor_bin="$(type -P nano 2>/dev/null || type -P vi 2>/dev/null || true)"
+        fi
+        if [ -z "$editor_bin" ]; then
+          printf '%s\n' "$(_msg cmd_edit_no_editor)" >&2
+          continue
         fi
 
         local tmp_edit_file
-        tmp_edit_file="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" edit 2>/dev/null)"
-        if [ -z "$tmp_edit_file" ] || [ ! -f "$tmp_edit_file" ]; then
+        tmp_edit_file="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" edit 2>/dev/null || true)"
+        if [ -z "$tmp_edit_file" ] || [ -L "$tmp_edit_file" ] || [ ! -f "$tmp_edit_file" ]; then
           printf '%s\n' "$(_msg cmd_edit_error_tmp)" >&2
           continue
         fi
 
-        # Invoke the parsed editor safely
-        "$editor_cmd" "$tmp_edit_file"
+        (
+          if type _strip_secret_vars >/dev/null 2>&1; then _strip_secret_vars; fi
+          exec "$editor_bin" "$tmp_edit_file"
+        )
 
-        if [ -s "$tmp_edit_file" ]; then
-          CONTENT="$(cat "$tmp_edit_file")"
+        if [ ! -L "$tmp_edit_file" ] && [ -s "$tmp_edit_file" ]; then
+          if validate_file_input "$tmp_edit_file" >/dev/null 2>&1; then
+            local edit_sz
+            edit_sz="$(file_size "$tmp_edit_file" 2>/dev/null || echo 0)"
+            if [ "$edit_sz" -le 102400 ]; then
+              CONTENT="$(cat -- "$tmp_edit_file")"
+            else
+              printf '%s\n' "$(_msg cmd_file_limit "$tmp_edit_file" "$((edit_sz / 1024))")" >&2
+              rm -f -- "$tmp_edit_file" 2>/dev/null || true
+              continue
+            fi
+          else
+            printf '%s\n' "$(_msg cmd_file_err_binary "$tmp_edit_file")" >&2
+            rm -f -- "$tmp_edit_file" 2>/dev/null || true
+            continue
+          fi
         else
           printf '%s\n' "$(_msg cmd_edit_empty)" >&2
-          rm -f "$tmp_edit_file" 2>/dev/null || true
+          rm -f -- "$tmp_edit_file" 2>/dev/null || true
           continue
         fi
-        rm -f "$tmp_edit_file" 2>/dev/null || true
+        rm -f -- "$tmp_edit_file" 2>/dev/null || true
         ;;
       /*)
         printf '  %s\n' "$(_msg cmd_unknown_slash)" >&2
@@ -1888,23 +2103,32 @@ run_repl() {
 
     local run_tmp="${RUN_TMPDIR:-}"
     BUILD_MESSAGES_FILE="${run_tmp%/}/thread-${THREAD_ID}-messages.json"
+    if [ -L "$BUILD_MESSAGES_FILE" ] || { [ -e "$BUILD_MESSAGES_FILE" ] && [ ! -f "$BUILD_MESSAGES_FILE" ]; } \
+       || { type _verify_path_no_symlinks >/dev/null 2>&1 && ! _verify_path_no_symlinks "$BUILD_MESSAGES_FILE" 1; }; then
+      log_error "SEC" "Symbolic link or unsafe BUILD_MESSAGES_FILE path rejected: $BUILD_MESSAGES_FILE"
+      continue
+    fi
     export BUILD_MESSAGES_FILE
 
     _engine_available=0
     _engine_path="${BASH4LLM_EXTRAS_DIR:-}/session/session-engine.sh"
-    if [ -f "$_engine_path" ] && type session_engine_build_window >/dev/null 2>&1; then
+    if [ ! -L "$_engine_path" ] && [ -f "$_engine_path" ] && type session_engine_build_window >/dev/null 2>&1; then
       _engine_available=1
     fi
 
-    # Read historical chat context
     if [ "${_engine_available:-0}" -eq 1 ]; then
-      session_engine_build_window "$THREAD_ID" "${SESSION_WINDOW:-10}" "${BASH4LLM_SESSION_TARGET_BYTES:-}" "$BUILD_MESSAGES_FILE" >/dev/null 2>&1 \
-        || thread_read_window "$THREAD_ID" "${SESSION_WINDOW:-10}" "$BUILD_MESSAGES_FILE" >/dev/null 2>&1 || true
+      local _se_rc=0
+      session_engine_build_window "$THREAD_ID" "${SESSION_WINDOW:-10}" "${BASH4LLM_SESSION_TARGET_BYTES:-}" "$BUILD_MESSAGES_FILE" >/dev/null 2>&1 || _se_rc=$?
+      if [ "$_se_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+        log_error "SEC" "session_engine_build_window rejected thread context"
+        continue
+      elif [ "$_se_rc" -ne 0 ]; then
+        thread_read_window "$THREAD_ID" "${SESSION_WINDOW:-10}" "$BUILD_MESSAGES_FILE" >/dev/null 2>&1 || true
+      fi
     else
       thread_read_window "$THREAD_ID" "${SESSION_WINDOW:-10}" "$BUILD_MESSAGES_FILE" >/dev/null 2>&1 || true
     fi
 
-    # Ensure active model resolution before building payload
     if [ -z "${MODEL:-}" ]; then
       if resolve_model >/dev/null 2>&1 && [ -n "${FINAL_MODEL:-}" ]; then
         MODEL="$FINAL_MODEL"
@@ -1924,7 +2148,6 @@ run_repl() {
       continue
     fi
 
-    # Determine header color based on private mode status
     local model_header_color="${C_BGREEN:-}"
     if [ "$PRIVATE_MODE" -eq 1 ]; then
       model_header_color="${C_BMAGENTA:-}"
@@ -1934,10 +2157,9 @@ run_repl() {
 
     IS_STREAMING=1
     local call_rc=0
-    
-    # Establish local signal trap handler around generation cycles safely
+
     trap 'printf "\n%s\n" "$(_msg err_interrupted_user)" >&2; call_rc=130' INT
-    if [ "${STREAM_MODE:-0}" -eq 1 ]; then
+    if [ "${STREAM_MODE:-0}" -eq 1 ] && [ "${OUTPUT_MODE:-text}" != "json" ] && [ "${OUTPUT_MODE:-text}" != "pretty" ]; then
       call_api_streaming
       call_rc=$?
     else
@@ -1947,35 +2169,42 @@ run_repl() {
     trap handle_sigint INT
     IS_STREAMING=0
 
-    # Persist turns on disk unless Incognito/Private mode is active
     if [ "$call_rc" -eq 0 ] && [ "${DRY_RUN:-0}" -ne 1 ] && [ "$PRIVATE_MODE" -ne 1 ]; then
       local meta_source="cli"
-      local meta_cmd="$(thread_sanitize_cmd "$0")"
+      local meta_cmd
+      meta_cmd="$(thread_sanitize_cmd "$0")"
       local meta_json
       meta_json="$(jq -c -n --arg source "$meta_source" --arg cmd "$meta_cmd" --arg id "" '{source:$source, cmd:$cmd, id:$id}')"
 
       if [ "${_engine_available:-0}" -eq 1 ]; then
-        session_engine_append "$THREAD_ID" "user" "$CONTENT" "$meta_json" >/dev/null 2>&1 \
-          || thread_append "$THREAD_ID" "user" "$CONTENT" "$meta_json" >/dev/null 2>&1 || true
+        local _sea_u_rc=0
+        session_engine_append "$THREAD_ID" "user" "$CONTENT" "$meta_json" >/dev/null 2>&1 || _sea_u_rc=$?
+        if [ "$_sea_u_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+          log_error "SEC" "session_engine_append rejected user turn"
+        elif [ "$_sea_u_rc" -ne 0 ]; then
+          thread_append "$THREAD_ID" "user" "$CONTENT" "$meta_json" >/dev/null 2>&1 || true
+        fi
       else
         thread_append "$THREAD_ID" "user" "$CONTENT" "$meta_json" >/dev/null 2>&1 || true
       fi
 
-      if [ -s "${RESP:-}" ]; then
+      if [ ! -L "${RESP:-}" ] && [ -s "${RESP:-}" ]; then
         local assistant_text
         assistant_text="$(extract_text_from_resp 2>/dev/null || true)"
-        
-        # Security sanitization before writing to the thread database
-        assistant_text="$(printf '%s' "$assistant_text" | sanitize_llm_output)"
-        assistant_text="$(printf '%s' "$assistant_text" | sed -e 's/\r$//' -e '/^[[:space:]]*$/d' || true)"
-        
+        assistant_text="$(printf '%s' "$assistant_text" | sanitize_llm_output | tr -d '\015' || true)"
+
         if [ -n "$assistant_text" ]; then
           meta_source="provider"
           meta_json="$(jq -c -n --arg source "$meta_source" --arg model "$MODEL" --arg id "" '{source:$source, model:$model, id:$id}')"
 
           if [ "${_engine_available:-0}" -eq 1 ]; then
-            session_engine_append "$THREAD_ID" "assistant" "$assistant_text" "$meta_json" >/dev/null 2>&1 \
-              || thread_append "$THREAD_ID" "assistant" "$assistant_text" "$meta_json" >/dev/null 2>&1 || true
+            local _sea_a_rc=0
+            session_engine_append "$THREAD_ID" "assistant" "$assistant_text" "$meta_json" >/dev/null 2>&1 || _sea_a_rc=$?
+            if [ "$_sea_a_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
+              log_error "SEC" "session_engine_append rejected assistant turn"
+            elif [ "$_sea_a_rc" -ne 0 ]; then
+              thread_append "$THREAD_ID" "assistant" "$assistant_text" "$meta_json" >/dev/null 2>&1 || true
+            fi
           else
             thread_append "$THREAD_ID" "assistant" "$assistant_text" "$meta_json" >/dev/null 2>&1 || true
           fi
@@ -1987,22 +2216,15 @@ run_repl() {
     printf '\n' >&2
   done
 
-  # Restore standard Bracketed Paste state and return TTY parameters safely
-  printf '\e[?2004l' >&2
-  stty echo 2>/dev/null || true
+  if [ -t 0 ] && [ -c /dev/tty ]; then
+    printf '\e[?2004l' >&2
+    stty echo < /dev/tty 2>/dev/null || true
+  fi
   return 0
 }
 
 # --- OPERATIONAL ENTRY POINT ---
-run_repl
-
-if ! type cleanup_run_tmp_on_exit >/dev/null 2>&1; then
-  if [ -n "${RUN_TMPDIR:-}" ] && [ -d "$RUN_TMPDIR" ]; then
-    case "$RUN_TMPDIR" in
-      "$BASH4LLM_TMPDIR"/*)
-        rm -rf -- "$RUN_TMPDIR" 2>/dev/null || true
-        ;;
-    esac
-  fi
+if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${B4L_TUI_SOURCE_ONLY:-0}" -ne 1 ]; then
+  run_repl
+  exit 0
 fi
-exit 0

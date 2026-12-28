@@ -3,15 +3,15 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Bash4LLM⁺ | Zero-Dependency POSIX Bash Framework for LLM Inference</title>
-  <meta name="description" content="Production-grade, zero-dependency POSIX Bash framework for secure, low-latency LLM inference, SSE streaming, persistent thread contexts, TUI chat, Web GUI, and OpenSSL AES-256 encrypted key management.">
+  <title>Bash4LLM⁺ | Hardened Bash 4.0+ Framework for Secure LLM Inference</title>
+  <meta name="description" content="Hardened Bash 4.0+ framework for secure LLM multi-provider inference, SSE streaming, persistent SHA-256 thread contexts, native TUI chat, Python Web GUI, and OpenSSL B4LV2 Encrypt-then-MAC key management.">
   <link rel="canonical" href="https://kamaludu.github.io/bash4llm/">
 
   <!-- Google -->
   <meta name="google-site-verification" content="2fh_cUVY1ZjJH-R6AoNCplKx__wrO8_lI77siMkT6CI" />
   <!-- Open Graph Metadata -->
-  <meta property="og:title" content="Bash4LLM⁺ — POSIX Bash Client Framework for LLMs">
-  <meta property="og:description" content="Production-grade, zero-dependency POSIX Bash framework for LLM multi-provider inference, real-time SSE streaming, session persistence, and encrypted secret vault.">
+  <meta property="og:title" content="Bash4LLM⁺ — Hardened Bash 4.0+ Client Framework for LLMs">
+  <meta property="og:description" content="Hardened Bash 4.0+ framework for LLM multi-provider inference, real-time SSE streaming, session persistence, Ed25519 module verification, and B4LV2 encrypted secret vault.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://kamaludu.github.io/bash4llm/">
   <meta property="og:site_name" content="Bash4LLM⁺">
@@ -250,10 +250,10 @@
 <body>
   <div class="container">
     <header>
-      <div class="version-badge">v2.8.5.3 · GPL-3.0-or-later</div>
+      <div class="version-badge">v2.9.0.0 · 2026-12-20 · GPL-3.0-or-later</div>
       <h1>Bash4LLM⁺</h1>
       <p class="subtitle">
-        Zero-dependency POSIX Bash client framework for secure, low-latency Large Language Model (LLM) inference, SSE streaming, persistent thread contexts, and OpenSSL AES-256 encrypted secret management.
+        Hardened Bash 4.0+ client framework for secure Large Language Model (LLM) inference, SSE streaming, persistent thread contexts, and OpenSSL B4LV2 Encrypt-then-MAC secret management.
       </p>
 
       <nav class="nav-bar" aria-label="Main Navigation">
@@ -268,14 +268,14 @@
       <section id="overview">
         <h2>Overview &amp; Architecture Principles</h2>
         <p>
-          🇮🇹 <strong>Bash4LLM⁺</strong> è un framework client POSIX Bash progettato per eseguire operazioni con Modelli Linguistici di Grandi Dimensioni (LLM) in ambienti shell ristretti, pipeline CI/CD, container e dispositivi embedded (incluso Android Termux).
+          🇮🇹 <strong>Bash4LLM⁺</strong> è un framework client in Bash 4.0+ progettato per eseguire operazioni con Modelli Linguistici di Grandi Dimensioni (LLM) in ambienti shell controllati, pipeline CI/CD, container e dispositivi mobili/embedded (testato empiricamente su Android Termux <code>aarch64</code> / Bash 5.3.20 / <code>lockdir</code>; altri OS target <code>[UNKNOWN]</code>).
         </p>
         <p>
-          🇬🇧 <strong>Bash4LLM⁺</strong> is a production-grade POSIX Bash client framework designed to execute Large Language Model operations in restricted shell environments, CI/CD pipelines, container instances, and embedded platforms (including Android Termux).
+          🇬🇧 <strong>Bash4LLM⁺</strong> is a Bash 4.0+ client framework designed to execute Large Language Model operations in controlled shell environments, CI/CD pipelines, container instances, and embedded platforms (empirically tested on Android Termux <code>aarch64</code> / Bash 5.3.20 / <code>lockdir</code>; other target OSes <code>[UNKNOWN]</code>).
         </p>
         <hr>
         <p>
-          It achieves sub-10ms cold-start execution with <strong>zero third-party package dependencies</strong> for core CLI and TUI execution (no Python, Node.js, Docker, or pip/npm modules required), relying strictly on base system POSIX utilities, <code>curl</code>, and <code>jq</code>.
+          Core CLI and TUI execution run with <strong>zero Python, Node.js, or Docker dependencies</strong>, relying strictly on Bash &ge; 4.0, standard OS core utilities, <code>stat</code>/<code>gstat</code>, <code>curl</code>, and <code>jq</code>.
         </p>
       </section>
 
@@ -285,23 +285,23 @@
         <div class="grid-2">
           <div class="card-item">
             <h3>Multi-Provider Engine</h3>
-            <p>Groq core provider by default, extensible to Gemini, Mistral, and Hugging Face via dynamic checksum-verified modules with Provider API contract versioning.</p>
+            <p>Built-in <code>groq</code> provider by default, extensible to <code>gemini</code>, <code>huggingface</code>, <code>mistral</code>, and <code>openrouter</code> (plus <code>local:&lt;name&gt;</code>) via 11 shared <code>P-NEUTRAL</code> helpers and Provider API v1 contracts.</p>
           </div>
           <div class="card-item">
             <h3>SSE Streaming &amp; TUI Chat</h3>
-            <p>Supports real-time Server-Sent Events (SSE) responses and features an interactive terminal UI chat REPL (<code>extras/chat/tui-repl.sh</code>) with multi-language i18n support.</p>
+            <p>Supports real-time SSE streaming (Mode A 20 MiB raw buffer; Mode B 10 MiB bounded validation with <code>head</code>/<code>ghead -c</code>), offline manuals (<code>--man</code>/<code>--man-it</code>), and native Bash TUI REPL (<code>extras/chat/tui-repl.sh</code>).</p>
           </div>
           <div class="card-item">
             <h3>Web GUI Interface</h3>
-            <p>Optional WebApp interface (<code>extras/gui-py/</code>) powered by FastAPI and Vanilla ES6. Features Server-Sent Events (SSE) streaming and WCAG AAA compliant visual interface.</p>
+            <p>Optional local WebApp (<code>extras/gui-py/</code>) powered by FastAPI, Uvicorn, and zero-framework HTML5/CSS/JS with strict CSP (<code>default-src 'none'</code>), <code>10 MiB</code> confined uploads, NUL-delimited <code>B4LV2</code> IPC, and 30-min (1800 s) idle shutdown.</p>
           </div>
           <div class="card-item">
-            <h3>Encrypted Secret Vault</h3>
-            <p>OpenSSL AES-256-CBC PBKDF2 encrypted vault for API keys. Memory-volatile RAM unlock context with mandatory policy enforcement (<code>BASH4LLM_REQUIRE_VAULT=1</code>).</p>
+            <h3>Encrypted Secret Vault (<code>B4LV2</code>)</h3>
+            <p>OpenSSL Encrypt-then-MAC vault (<code>pbkdf2-sha512</code> 220,000 iterations in <code>keys.enc</code>/<code>keys.rec</code> + RFC 2104 HMAC-SHA256 in <code>keys.dat</code>, <code>-pass fd:3</code>), RAM session unlock (<code>_B4L_RT_CTX</code>), and mandatory enforcement (<code>BASH4LLM_REQUIRE_VAULT=1</code>).</p>
           </div>
           <div class="card-item">
             <h3>Persistent Thread Sessions</h3>
-            <p>Multi-turn conversation histories stored in line-delimited JSON (NDJSON) with automated SHA-256 thread ID anonymization (<code>SAFE_THREAD_ID</code>) and gzip rotation.</p>
+            <p>Multi-turn conversation histories stored in <code>history/threads/</code> (NDJSON) with mandatory SHA-256 thread ID anonymization (<code>SAFE_THREAD_ID</code>) and verified <code>session-engine.sh</code> segmentation/TTL cache.</p>
           </div>
         </div>
       </section>
@@ -310,24 +310,24 @@
       <section id="security">
         <h2>Security Invariants &amp; Protections</h2>
         <ul>
-          <li><strong>Zero Dynamic Code Evaluation:</strong> Guarantees zero usage of shell <code>eval</code>, eliminating dynamic script injection vectors.</li>
-          <li><strong>Zero Process Table Secret Leaking:</strong> API credentials are passed via <code>_exec_curl_secure</code>, which allocates an isolated temporary header file with <code>0600</code> permissions passed to cURL via <code>-H @"$hdr_file"</code> and unlinked immediately post-execution, preventing credential exposure in <code>ps aux</code> process listings.</li>
-          <li><strong>Zero Shared Temp Directory Usage:</strong> Enforces private runtime execution directories created under <code>umask 077</code>.</li>
-          <li><strong>Memory-Locked Function Guards:</strong> Critical security and network routing functions are sealed using <code>readonly -f</code>.</li>
-          <li><strong>Ed25519 Manifest Signature Verification:</strong> Extension modules are validated against <code>manifest.sha256</code> and <code>manifest.sha256.sig</code> using anti-TOCTOU staging copy isolation.</li>
+          <li><strong>Full Zero-Eval Design:</strong> Zero usage of shell <code>eval</code> across Core (including trap restoration via <code>_restore_trap_no_eval</code>), hooks, and config/note parsers.</li>
+          <li><strong>Zero Process Table Secret Leaking:</strong> HTTP calls route through <code>_exec_curl_secure</code> inside <code>_run_clean_env</code>, writing auth headers to a temporary <code>0600</code> file (<code>-H @"$hdr_file"</code>) unlinked immediately afterward, enforcing HTTPS, and unsetting <code>BASH4LLM_AUTH_TOKEN</code> on startup.</li>
+          <li><strong>Isolated Runtime Workspace:</strong> Runtime temporary files, staging snapshots, and payloads stay confined inside <code>bash4llm.d/tmp/</code> under <code>umask 077</code> (runtime <code>/tmp</code> forbidden; WSL 2 managed dirs restricted to Tier-1 <code>ext4</code>/<code>tmpfs</code>; Cygwin UNC <code>//</code> paths rejected).</li>
+          <li><strong>Memory-Locked Function Guards:</strong> 54 critical security, filesystem, mount, provider, and network helpers are sealed via <code>readonly -f</code>.</li>
+          <li><strong>Mandatory Ed25519 Signature &amp; Path Security:</strong> <code>vendor</code> modules and <code>--install-extras</code> require valid Ed25519 signatures (<code>manifest.sha256.sig</code> + <code>official-ed25519.pub</code>), closed-allowlist SHA-256 verification, <code>_safe_copy_regular_file</code> staging, and <code>validate_path_security</code> (<code>nlink == 1</code>, zero symlinks).</li>
         </ul>
       </section>
 
       <!-- System Footprint -->
       <section id="requirements">
         <h2>Runtime Requirements &amp; System Footprint</h2>
-        <p>Execution requires standard base OS utilities available in <code>$PATH</code>:</p>
+        <p>Execution requires standard base OS utilities available in <code>$PATH</code> (Bash &lt; 4.0, non-Bash shells, and MSYS2/MinGW/Git Bash are explicitly excluded with <code>rc=15</code>):</p>
         <ul>
-          <li><strong>Shell Runtime:</strong> <code>bash</code> (version 4.0 or newer).</li>
-          <li><strong>HTTP Transport &amp; Data Processing:</strong> <code>curl</code> and <code>jq</code>.</li>
-          <li><strong>POSIX Core Utilities (20):</strong> <code>mktemp</code>, <code>stat</code>, <code>base64</code>, <code>find</code>, <code>awk</code>, <code>sed</code>, <code>grep</code>, <code>xargs</code>, <code>tr</code>, <code>sort</code>, <code>head</code>, <code>wc</code>, <code>tee</code>, <code>date</code>, <code>mv</code>, <code>chmod</code>, <code>cp</code>, <code>rm</code>, <code>printf</code>, <code>comm</code>.</li>
-          <li><strong>Optional Web GUI Runtime:</strong> <code>Python &ge; 3.10</code> with <code>fastapi</code>, <code>uvicorn</code>, and <code>pydantic</code> (required strictly for <code>--gui</code> / <code>--webapp</code> execution; core CLI and TUI operate with zero external runtimes).</li>
-          <li><strong>Optional Binaries (Auto-Fallback):</strong> <code>flock</code> (reverts to atomic <code>mkdir</code> locking), <code>openssl</code>, <code>ssh-keygen</code>, <code>gzip</code>, <code>shred</code>/<code>dd</code>.</li>
+          <li><strong>Shell &amp; Builtin:</strong> <code>bash</code> (&ge; 4.0) and shell builtin <code>printf</code>.</li>
+          <li><strong>Unified <code>stat</code>:</strong> <code>stat</code> (with <code>gnustat</code>/<code>gstat</code> fallback, GNU or BSD dialect with <code>nlink</code> <code>%h</code>/<code>%l</code>).</li>
+          <li><strong>Core <code>$PATH</code> Executables (30):</strong> <code>bash</code>, <code>jq</code> (&ge; 1.6 with <code>--rawfile</code>; &ge; 1.8.2 recommended for <code>CVE-2026-49839</code>), <code>curl</code>, <code>mktemp</code> (<code>-d</code>), <code>base64</code>, <code>find</code>, <code>awk</code>, <code>sed</code> (<code>-E</code>), <code>grep</code>, <code>tr</code>, <code>sort</code>, <code>head</code>, <code>wc</code>, <code>tee</code>, <code>date</code>, <code>mv</code>, <code>chmod</code>, <code>cp</code>, <code>rm</code>, <code>cat</code>, <code>basename</code>, <code>dirname</code>, <code>id</code>, <code>mkdir</code>, <code>touch</code>, <code>sleep</code>, <code>uname</code>, <code>cut</code>, <code>tail</code>, <code>fold</code> (<code>-w 64</code>).</li>
+          <li><strong>On-Demand Utilities:</strong> <code>head</code>/<code>ghead -c</code> (Mode B streaming only; requires <code>coreutils</code> on OpenBSD), <code>stty</code> (TTY), <code>comm</code> (external providers), <code>readlink</code> (macOS <code>/var</code>), <code>sha256sum</code>/<code>openssl</code>/<code>shasum</code>, <code>ssh-keygen</code> (SSHSIG), <code>flock</code> (Linux/WSL2/Cygwin; Termux/macOS/BSD use atomic <code>.lockdir</code>), OpenSSL with <code>pkeyutl -rawin</code> / <code>enc -aes-256-cbc -pbkdf2</code>.</li>
+          <li><strong>Optional Web GUI Runtime:</strong> <code>Python &ge; 3.10</code> with <code>fastapi</code>, <code>uvicorn</code>, <code>pydantic</code>, and <code>python-multipart</code> installed manually in an isolated virtualenv (Zero-Automatisms policy; core CLI and TUI require no Python runtime).</li>
         </ul>
       </section>
 
@@ -338,19 +338,22 @@
 ./bash4llm "Explain quantum computing in two sentences."
 
 # Real-time Server-Sent Events (SSE) streaming
-./bash4llm --stream "Generate a POSIX shell script for sorting files."
+./bash4llm --stream "Generate a Bash script for sorting files."
 
 # Launch interactive TUI REPL chat
 ./bash4llm --chat
 
-# Launch Web GUI interface
-./bash4llm --gui
+# Launch Web GUI interface (via isolated Python virtualenv)
+PATH="$HOME/.venv/bin:$PATH" ./bash4llm --gui
+
+# Read signed offline user manual (en / it)
+./bash4llm --man
 
 # Execute within persistent conversation thread
 ./bash4llm --thread project_refactor "Analyze the auth architecture."
 
 # Enforce Vault key retrieval policy
-BASH4LLM_REQUIRE_VAULT=1 ./bash4llm "Query using encrypted vault credentials"</code></pre>
+BASH4LLM_REQUIRE_VAULT=1 ./bash4llm "Query using encrypted B4LV2 vault credentials"</code></pre>
       </section>
 
       <!-- Exit Codes -->
@@ -393,7 +396,7 @@ BASH4LLM_REQUIRE_VAULT=1 ./bash4llm "Query using encrypted vault credentials"</c
             <tr>
               <td><code>15</code></td>
               <td><code>BASH4LLM_ERR_TMP</code></td>
-              <td>File I/O error, permission error, missing core utility, or lock timeout.</td>
+              <td>Argument/filesystem error, readonly <code>TMPDIR</code>, missing core/on-demand utility, or excluded OS/shell.</td>
             </tr>
             <tr>
               <td><code>16</code></td>
@@ -403,10 +406,11 @@ BASH4LLM_REQUIRE_VAULT=1 ./bash4llm "Query using encrypted vault credentials"</c
             <tr>
               <td><code>17</code></td>
               <td><code>BASH4LLM_ERR_SEC</code></td>
-              <td>Security policy violation, rate limit exceeded, or signature check failure.</td>
+              <td>Security policy violation, rate limit exceeded, hardlink/symlink violation, or Ed25519/SHA-256 verification failure.</td>
             </tr>
           </tbody>
         </table>
+        <p style="margin-top: 10px; font-size: 0.85rem;">Auxiliary exit codes: <code>2</code> (early CLI usage error or empty raw catalog), <code>124</code> (lock timeout), <code>130</code> (user <code>SIGINT</code> interrupt).</p>
       </section>
 
       <!-- Documentation Links -->
@@ -415,10 +419,11 @@ BASH4LLM_REQUIRE_VAULT=1 ./bash4llm "Query using encrypted vault credentials"</c
         <p>Explore full technical documentation and specifications:</p>
         <ul>
           <li><a href="llms.txt">llms.txt Specification Index</a> — Standard structured markdown index for AI crawlers and LLM agents.</li>
+          <li><a href="https://raw.githubusercontent.com/kamaludu/bash4llm/main/README-en.md">README (English)</a> &amp; <a href="https://raw.githubusercontent.com/kamaludu/bash4llm/main/INSTALL-en.md">Installation Guide (English)</a> — Features, per-OS packages, CLI reference, and directory layout.</li>
           <li><a href="https://raw.githubusercontent.com/kamaludu/bash4llm/main/docs/bash4llm-arch-spec-en.md">Architecture Specification (English)</a> — Comprehensive system internals and bootstrap pipeline.</li>
           <li><a href="https://raw.githubusercontent.com/kamaludu/bash4llm/main/docs/timeless/timeless-arc-spec.md">Timeless Architecture Spec</a> — Security invariants and immutable negative constraints.</li>
-          <li><a href="https://raw.githubusercontent.com/kamaludu/bash4llm/main/SECURITY-en.md">Security Specification</a> — Threat model, token redaction, and vault operations.</li>
-          <li><a href="https://raw.githubusercontent.com/kamaludu/bash4llm/main/PROVIDERS.md">Providers Specification</a> — Provider contracts, models, and module verification.</li>
+          <li><a href="https://raw.githubusercontent.com/kamaludu/bash4llm/main/SECURITY-en.md">Security Specification</a> — Threat model, token redaction, and <code>B4LV2</code> vault operations.</li>
+          <li><a href="https://raw.githubusercontent.com/kamaludu/bash4llm/main/PROVIDERS.md">Providers Specification</a> — Provider contracts, <code>P-NEUTRAL</code> helpers, and module verification.</li>
         </ul>
       </section>
     </main>

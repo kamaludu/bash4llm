@@ -1,285 +1,399 @@
-## Bozza preliminare di Data Flow Diagram (DFD) in formato tabellare.
+## Bash4LLM⁺ (Core) — Data Flow Diagram (DFD) e Analisi dei Flussi (`v2.9.0.0`)
 
-### 1. Inventario Entità Esterne (External Entities)
+- **Componente:** Core `bash4llm` `v2.9.0.0` (`2026-12-20`, API provider `v1`)
+- **Licenza:** `GPL-3.0-or-later` — Copyright (C) 2026 Cristian Evangelisti
+- **Aggiornamento documento:** `2026-12-27`
+- **Lingue:** 🇮🇹 Italiano · [🇬🇧 English](graph-DFD-en.md)
+- **Documenti collegati:** [bash4llm-arch-spec.md](bash4llm-arch-spec.md) (architettura, marker e contratti) · [COMPATIBILITY.md](../COMPATIBILITY.md) (compatibilità OS, pacchetti, verifica piattaforme)
+- **Perimetro:** il documento modella esclusivamente i flussi di dati effettivi del **Core `bash4llm` `v2.9.0.0`**. I moduli in `extras/` e `local-extras/` sono rappresentati al confine esterno `E5`; i relativi dettagli interni restano fuori perimetro (`[NOT_VERIFIABLE]`).
 
-| ID | Entità Esterna | Ruolo / Interazione con `bash4llm` |
-| :--- | :--- | :--- |
-| **E1** | **Utente / Terminale (`CLI`, `stdin`, `/dev/tty`, `stdout`, `stderr`)** | Fornisce argomenti CLI, prompt via `stdin` (testo o JSON), password Vault e API key via `/dev/tty`, selezioni interattive. Riceve output LLM, JSON, streaming SSE, help, diagnostica e log/avvisi. |
-| **E2** | **Ambiente OS & Variabili d'Ambiente** | Fornisce `uname`, `date`, `stat`, `id`, variabili d'ambiente (`*_API_KEY`, `BASH4LLM_*`, `CONTENT`, `MODEL`, `SYSTEM_PROMPT`, `THREAD_ID`, `NO_COLOR`, `TERM`, ecc.). |
-| **E3** | **API Provider LLM Remoti (`BASH4LLM_PROVIDER_URL`)** | Riceve richieste HTTPS (`POST` payload JSON per chat/streaming, `GET` per elenco modelli/validazione chiave) e restituisce JSON o stream SSE (`data: ...`), più verifica handshake TLS. |
-| **E4** | **File Utente Esterni (Input / Output / Extras Src)** | File passati con `-f` o `ARGS`, file batch (`--batch`), percorso salvataggio (`--out`), directory sorgente extras (`--install-extras`). |
-| **E5** | **Moduli Esterni & Plugin (`extras`, `local-extras`, `providers`)** | Moduli caricati/eseguiti esternamente: `openssl-helper.sh`, `output-sanitizer.sh`, `session-engine.sh`, `hooks/hook.sh`, provider `vendor`/`local`, `tui-repl.sh`, `gui-py.sh`, `run-all-tests.sh`, `bash4llm-completion.sh`. |
+### Legenda epistemica e classificazione dei dati
+
+- **`[FACT]`** — Flusso, percorso o controllo verificato direttamente nel sorgente `bash4llm` `v2.9.0.0`.
+- **`[VERIFIED]`** — Eseguito dal vivo su Termux (`aarch64`, `2026-12-27`): boot, firma Ed25519/SHA-256 *fail-closed*, `--dry-run` `--version`/`--diagnostics`/`--check-config`.
+- **`[EXTRA-ONLY]`** — Dato o file gestito solo da moduli opzionali esterni quando attivi (non creato né letto direttamente dal Core).
+- **`[NOT_VERIFIABLE]`** — Comportamento interno di moduli esterni o esecuzione runtime non verificata in questa sede.
+
+**Classi di dati trattati (usate nelle viste tematiche):**
+1. **Credenziali** *(API key, token sessione Vault, file header HTTP)*
+2. **Contenuti utente** *(prompt CLI, `-f`, `stdin`, `--template`, `--batch`, `JSON_INPUT`, `SYSTEM_PROMPT`, `PAYLOAD`)*
+3. **Risposte** *(`RESP`, chunk SSE, testo estratto/sanitizzato/validato, output `stdout` / `--out`)*
+4. **Storico** *(thread NDJSON, output salvati in `history/`, cache finestre thread)*
+5. **Metadati** *(configurazione, provider, URL, modelli, `ui_state`, `SAFE_THREAD_ID`, sommari redatti, manifest/firme)*
+6. **Diagnostica** *(`err.log`, `curl_stream.*`, `batch-errors.log`, `$BASH4LLM_LOG`, JSON diagnostics, `stderr`)*
+
+### Indice
+
+1. **Catalogo di entità, store, memoria, processi e confini di fiducia**
+2. **DFD di Livello 0** (Diagramma di contesto e flussi principali)
+3. **Viste tematiche (Livello 1)**
+4. **Matrice Lettori / Scrittori** (`Data Store × Processo` e `Stato volatile × Processo`)
+5. **Come usare questo documento**
 
 ---
 
-### 2. Inventario Archivi di Dati (Data Stores)
+### 1. Catalogo di entità, store, memoria, processi e confini di fiducia
 
-| ID | Data Store | Percorso / Identificativo | Dati Contenuti |
+#### 1.1 Entità esterne (`E1`–`E5`) `[FACT]`
+
+| ID | Entità esterna | Ruolo effettivo verso il Core |
+| :--- | :--- | :--- |
+| **E1** | **Utente / Terminale** (`CLI`, `stdin`, `/dev/tty`, `stdout`, `stderr`) | Invia argomenti CLI, prompt via `stdin` (testo o `--json-input -`), API key via `/dev/tty` (`stty -echo`) e selezioni interattive. Riceve risposte, streaming SSE, manuali (`less LESSSECURE=1` / `cat`), diagnostica e log su `stderr`. |
+| **E2** | **Sistema Operativo & Ambiente** (`PATH`, env, `/proc/mounts`, utility) | Fornisce utility di sistema, `id -u`, `uname`, `date`, `stat`/`gnustat`/`gstat`, `/proc/mounts` (WSL 2/Cygwin) e variabili d'ambiente (`*_API_KEY`, `BASH4LLM_*`, `CONTENT`, `MODEL`, `PROVIDER`, `THREAD_ID`, `NO_COLOR`, `TMPDIR`, ecc.). |
+| **E3** | **API Provider LLM Remoti** (`BASH4LLM_PROVIDER_URL`) | Riceve richieste HTTPS (`POST` chat/streaming, `GET` modelli/validazione chiave; `--max-redirs 0`, `--proto '=https'` salvo loopback con `BASH4LLM_ALLOW_INSECURE_LOOPBACK=1`) e restituisce JSON, stream SSE o errori HTTP. |
+| **E4** | **File Utente Esterni** | File letti tramite `-f`, `--batch`, sorgente extras per `--install-extras` e destinazione scritta da `--out` (gli argomenti posizionali `ARGS` sono trattati sempre come testo). |
+| **E5** | **Moduli Opzionali & Estensioni** (`extras/`, `local-extras/`) | Provider esterni `vendor:`/`local:`, `openssl-helper.sh` (Vault + `diagnose_tls_connection`), `session-engine.sh`, hook opt-in `hooks/<m>.sh`, script delegati via `exec` (`tui-repl.sh`, `gui-py.sh`, `run-all-tests.sh`). *(Interni `[NOT_VERIFIABLE]`; file `[EXTRA-ONLY]` come `keys.{enc,rec,dat}`, `history/sessions/`, `tmp/gui_uploads/` restano dietro `E5`.)* |
+
+#### 1.2 Archivi su disco: separazione per persistenza e fiducia `[FACT]`
+
+Gli archivi su disco sono distinti per ciclo di vita, persistenza e garanzie di fiducia in **8 archivi persistenti (`DS1`–`DS8`)** e **2 archivi temporanei su disco (`TS1`–`TS2`)**:
+
+| ID | Tipo | Percorso | Fiducia / integrità | Dati contenuti |
+| :--- | :--- | :--- | :--- | :--- |
+| **DS1** | Persistente | `$BASH4LLM_CONFIG_DIR/` (`config`, `provider`, `provider-url.<prov>`, `model.<prov>`, `providers/`) | `[CORE]` `validate_path_security` | Metadati di configurazione, provider attivo, URL per provider, modello predefinito per provider. |
+| **DS2** | Persistente | `$BASH4LLM_MODELS_DIR/` (`<prov>.txt`, `models.txt` fallback lettura, `<prov>.txt.b64` transitorio) | `[CORE]` blocco symlink/non-regolare | Metadati catalogo modelli per provider. |
+| **DS3** | Persistente | `$BASH4LLM_CONFIG_DIR/ui_state/` (`last_api.json`, `last_history.json`, `provider_capabilities.json`, `threads/index.json`, `threads/<safe_tid>.json`) | `[CORE]` atomic write, blocco symlink | Metadati telemetria API/history/provider e indice/titoli thread *(primi 35 caratteri del 1° messaggio utente se senza titolo)*. |
+| **DS4** | Persistente | `$BASH4LLM_HISTORY_DIR/` (`*-b4l-output-*.txt`, `batch-errors.log`, `threads/<safe_tid>.ndjson`) | `[CORE]` `lock_exec`, blocco symlink | Storico risposte salvate, contenuti utente/risposte dei thread NDJSON, diagnostica errori batch JSONL. |
+| **DS5** | Persistente | `$BASH4LLM_CONFIG_DIR/thread_cache/<safe_tid>@<hash>.cache` | `[CORE]` atomic `mv`, TTL (`300 s` default) | Storico/finestre thread precalcolate in cache con scadenza epoch. |
+| **DS6** | Persistente | `$BASH4LLM_TEMPLATES_DIR/<TEMPLATE>` | `[CORE]` fiducia locale (`validate_path_security`, **no** firma Ed25519) | Contenuti template utente con segnaposto `{{CONTENT}}`. |
+| **DS7** | Persistente (Sola lettura runtime) | `$BASH4LLM_EXTRAS_DIR/` (`manifest.sha256`, `.sig`, `official-ed25519.pub`, `docs/{help.txt, manual-en/it.txt, core-notes.sh, bash4llm-completion.sh}`) | `[EXTRAS-BOUNDARY]` Ed25519 + SHA-256 obbligatori su `manual-*` e `completion`; `validate_path_security` su `help.txt`; AWK read-only su `core-notes.sh` | Metadati crittografici (`manifest` + firma + chiave pubblica) e documentazione di supporto. Modificato solo da `--install-extras`. |
+| **DS8** | Persistente (Opzionale) | `$BASH4LLM_LOG` | `[CORE]` controllo symlink/non-regolare, strip caratteri di controllo | Diagnostica persistente (`INFO`, `INFO_USER`, `WARN`, `ERROR`, `SECURITY`). |
+| **TS1** | Temporaneo cross-run (`30 s`) | `$BASH4LLM_RATES_DIR/<safe_tid>/` (`<epoch>.XXXXXX`) | `[CORE]` sotto `rate-<tid>.lock`, `0600` | Metadati di rate-limiting (sopravvive tra esecuzioni; rimosso dopo `30 s`). |
+| **TS2** | Temporaneo intra-run / staging | `$RUN_TMPDIR/` (`payload*`, `resp.*`, `err.log`, `curl_hdr.*`, `thread-*-messages.json`, `thread-msg-*.lockdir/`, `dr_bp.XXXXXX/`) + staging in `$BASH4LLM_TMPDIR/` (`.mf-snap.*`, `.staged.*`, `staged.*`, `provdump.*`) + `.extras-{stage,bak}.*` | `[CORE]` `umask 077`, `0700`/`0600` | Credenziali effimere (`curl_hdr.*`), contenuti utente (`payload*`), risposte (`resp.*`), metadati staging e diagnostica (`err.log`, `curl_stream.*`). Rimosso da `cleanup_run_tmp_on_exit()` (salvo `DEBUG_PRESERVE=1`, tranne `curl_hdr.*`). |
+
+*Risorse di coordinamento (non data store applicativi):* i file/directory di lock (`var/run/locks/{models,tmp,rate-<tid>}.lock`, `history/history.lock`, `history/threads/<tid>.ndjson.{lock,concurrency.lock}` o rispettivi `.lockdir/`) gestiscono la mutua esclusione (`flock` / `mkdir` + `owner.pid`/`owner.ts`) e non trasportano payload applicativi.
+
+#### 1.3 Stato volatile in RAM (`MS1`–`MS3`) `[FACT]`
+
+| ID | Classe stato RAM | Variabili principali | Ciclo di vita |
 | :--- | :--- | :--- | :--- |
-| **DS1** | **Configurazione Core** | `$BASH4LLM_CONFIG_DIR/` (`config`, `provider`, `provider-url`, `model.<prov>`) | Parametri runtime (`MODEL`, `TEMPERATURE`, `MAX_TOKENS`, `FORMAT`, `THRESHOLD`), provider attivo, endpoint URL, modello default per provider. |
-| **DS2** | **Catalogo Modelli** | `$BASH4LLM_MODELS_DIR/` (`<prov>.txt`, `models.txt`, `*.b64`) | Elenco testuale dei modelli supportati dal provider (e copia codificata Base64). |
-| **DS3** | **UI State & Metadati** | `$BASH4LLM_CONFIG_DIR/ui_state/` (`provider_capabilities.json`, `last_api.json`, `last_history.json`, `threads/index.json`, `threads/<tid>.json`) | Stato capacità provider, telemetria ultima chiamata API, ultimo salvataggio history, indice e metadati/titoli dei thread. |
-| **DS4** | **Storico & Thread DB** | `$BASH4LLM_HISTORY_DIR/` (`threads/<SAFE_THREAD_ID>.ndjson`, `*-groq-output-*.txt`) + `thread_cache/<key>.cache` | Conversazioni persistenti in formato NDJSON (`ts`, `role`, `content`, `meta`), cache finestre thread con TTL, file output salvati. |
-| **DS5** | **Vault Crittografico & Cache RAM** | `$_VAULT_FILE` (`keys.enc` via `openssl-helper.sh`), `_B4L_RT_CTX`, `BASH4LLM_DECRYPTED_VAULT_JSON`, `BASH4LLM_MODEL_CACHE` | Chiavi API cifrate su disco, chiave/contesto sblocco sessione, JSON chiavi decifrate in RAM, cache normalizzazione modelli. |
-| **DS6** | **Template, Docs & Manifest Sicurezza** | `$BASH4LLM_TEMPLATES_DIR/<TEMPLATE>`, `$BASH4LLM_EXTRAS_DIR/docs/` (`core-notes.sh`, `help.txt`), `manifest.sha256`, `.sig`, `official-ed25519.pub` | Testo template con placeholder `{{CONTENT}}`, documentazione codici/help, digest SHA-256 attesi e firma Ed25519 dei moduli. |
-| **DS7** | **Area Temporanea & Staging Runtime** | `$RUN_TMPDIR/` (`payload*`, `resp.*`, `err.log`, `curl_hdr`, `thread-*-messages.json`, `staged.*`, `provdump.*`) & `$BASH4LLM_RATES_DIR/<tid>/` | Payload JSON/Base64, header HTTP con Bearer token, risposte grezze/chunk SSE, log errori temporanei, copie staging anti-TOCTOU, file timestamp per rate-limit. |
-| **DS8** | **File di Log Applicativo** | `$BASH4LLM_LOG` | Righe di log timestampate (`INFO`, `INFO_USER`, `WARN`, `ERROR`, `SECURITY`). |
+| **MS1** | **Credenziali e contesto Vault** | `<PROV>_API_KEY`, `GROQ_API_KEY` *(non esportate globalmente, `export -n`; esportate solo intorno al driver)*, `BASH4LLM_DECRYPTED_VAULT_JSON`, `_B4L_RT_CTX` | Solo in RAM del processo Core; azzerate nelle subshell da `_strip_secret_vars` e filtrate da `_run_clean_env`. |
+| **MS2** | **Configurazione, richiesta & cache modelli** | `PROVIDER`, `FINAL_MODEL`/`MODEL`, `TEMPERATURE`/`TURE`, `MAX_TOKENS`, `OUTPUT_MODE`, `THRESHOLD`, `STREAM_MODE`, `CONTENT`, `STDIN_CONTENT`, `JSON_INPUT`, `BUILD_MESSAGES_FILE`, `SAFE_THREAD_ID`, `ALLOWED_MODELS`, `BASH4LLM_MODEL_CACHE`, `SUPPORTED_PROVIDERS`, `BASH4LLM_PROVIDER_URL`, `BASH4LLM_STAT_*`, `BASH4LLM_HEAD_C_BIN`, `BASH4LLM_PLAT_*` | Inizializzate all'avvio / risolte per singola esecuzione (o item in `--batch`). |
+| **MS3** | **Stato transazione, hook & diagnostica** | `_B4L_LAST_HTTP_CODE`, `BASH4LLM_EDGE_*`, `BASH4LLM_KEY_MANUAL_PROMPT`, `BASH4LLM_OPENSSL_ACTIVE`, `_engine_available`, `BASH4LLM_RATE_LIMIT`, `FALLBACK_PAYLOAD`, `TRANSFORMED_PAYLOAD`, `_B4L_PATH_ERR_REASON` | Aggiornate per richiesta / verifica; `FALLBACK_PAYLOAD` e `TRANSFORMED_PAYLOAD` resettate a ogni item batch. |
 
----
+#### 1.4 Processi logici di Livello 0 (`P1`–`P9`) `[FACT]`
 
-### 3. Inventario Processi (Livello 0 / Moduli Logici)
-
-| ID | Processo | Funzioni / Sezioni Principali |
+| ID | Processo | Responsabilità effettive nel Core |
 | :--- | :--- | :--- |
-| **P1** | **Bootstrap, Rilevamento Ambiente & Diagnostica CLI** | `PRECORE_BOOT_SETUP_*`, `resolve_script_dir`, `run_static_config_check`, `explain_error_code`, `--show-config`, `--diagnostics`, `--help`, `--version`, `--print-*`. |
-| **P2** | **Sottosistema Logging & Diagnostica** | `log_info`, `log_warn`, `log_error`, `log_info_user`, `dbg`, `emit_json_diagnostics`. |
-| **P3** | **Sicurezza, Integrità, Vault & Anonimizzazione** | `read_secure_input`, `validate_file_input`, `validate_path_security`, `_verify_manifest_signature`, `verify_module_integrity`, `ensure_api_key_for_provider`, `anonymize_thread_id`, `check_local_rate_limit`, session unlock. |
-| **P4** | **Gestione Provider, Configurazione & Modelli** | `_resolve_provider_module_path`, `load_provider_module`, `load_local_config`, `load_whitelist`, `resolve_provider_url`, `resolve_model`, `refresh_models_groq`, `validate_key_groq`, `list_models_cli`. |
-| **P5** | **Motore Thread, Storico & UI State** | `thread_read_window`, `thread_append`, `thread_delete_core`, `thread_rename_core`, `_update_thread_index`, `thread_cache_get/set`, `save_to_history`, `rotate_history`, `ui_state_write`, `manifest_*` (helper). |
-| **P6** | **Raccolta Input & Costruzione Payload** | Parsing `stdin` JSON/raw, `collect_input_from_files`, `expand_args_to_content`, `assemble_content`, `buildpayload_groq`, `stage_b64`. |
-| **P7** | **Esecuzione Rete API & Hook Isolati** | `perform_request_once`, `execute_isolated_hook` (`pre`/`post`), `call_api_groq`, `call_api_streaming_groq`, `_exec_curl_secure`. |
-| **P8** | **Estrazione, Validazione, Sanitizzazione & Output** | `extract_text_from_resp`, `extract_api_error`, `detect_empty_edge_case`, `validate_response_syntax`, `finalize_and_output`, `print_persistence_reminder`. |
-| **P9** | **Modalità Speciali & Delega Esterna** | Ciclo `--batch`, delega `exec` (`--chat`, `--gui`, `--test`), `--install-extras`, `--vault`, shell completion. |
+| **P1** | **Bootstrap, Probe OS & Uscite Precoci** | Gate Bash `>= 4.0`, unset env rischiose, `ulimit -c 0`, probe boot (`stat` `nlink`, `jq --rawfile`, `head -c`, `sed -E`, `fold`, `mktemp -d`), lock guardie `readonly`, modo `source`, uscite anticipate (`--check-config`, `--explain-error`, `--print-*`, `--version`, `--help`, `--man`/`--man-it`). |
+| **P2** | **Logging, Telemetria & Diagnostica** | `log_*`, `dbg`, `emit_json_diagnostics`, `_log_append`, `--show-config`, `--diagnostics`. |
+| **P3** | **Sicurezza Path, Mount, Integrità & Credenziali** | `_verify_path_no_symlinks`, `validate_path_security`, `_get_mount_info`/WSL 2/Cygwin, `_safe_copy_regular_file`, `_verify_manifest_signature` (Ed25519/SSHSIG), `verify_module_integrity`, `validate_file_input`, `read_secure_input`, `ensure_api_key_for_provider`, `anonymize_thread_id` (SHA-256), `check_local_rate_limit`, `_run_clean_env`, `_strip_secret_vars`. |
+| **P4** | **Provider, Configurazione & Modelli** | `_resolve_provider_module_path`, `load_provider_module` (`comm` whitelist), `load_local_config`, `load_whitelist`, `resolve_provider_url`, `resolve_model`, `refresh_models_dispatch`/`groq`, `validate_key_dispatch`/`groq`, `list_models_cli`. |
+| **P5** | **Motore Thread, Cache & Storico** | `thread_read_window`, `thread_append`, `thread_delete_core`, `thread_rename_core`, `acquire_thread_lock`/`release_thread_lock`, `thread_cache_*`, `save_to_history`, `rotate_history`, `ui_state_write`, `_save_thread_turn`, `_batch_log_error`. |
+| **P6** | **Raccolta Input, Template & Payload** | Lettura `stdin`/`--json-input` (blocco `api_key`), `collect_input_from_files`, `expand_args_to_content`, `assemble_content`, `build_payload_from_vars` (`live` e `dr_bp` sandbox), `_b4l_provider_collect_messages`, `_b4l_provider_build_payload_openai`, `stage_b64`. |
+| **P7** | **Trasporto HTTP, Streaming & Hook Isolati** | `enforce_network_policy`, `perform_request_once`, `execute_isolated_hook` (`pre`/`post`), `call_api_once` / `_b4l_provider_call_sync`, `call_api_streaming` / `_b4l_provider_call_streaming*`, `_exec_curl_secure`, `b64encode`/`b64decode`. |
+| **P8** | **Estrazione, Validazione, Sanitizzazione & Output** | `extract_text_from_resp`, `extract_api_error`, `detect_empty_edge_case`, `_sanitize_ecma48_utf8`, `_validate_sml_file`, `_validate_response_syntax_file`, `finalize_and_output`, `print_persistence_reminder`. |
+| **P9** | **Pipeline Batch, Installer & Deleghe `exec`** | Ciclo `--batch` (`_batch_exit_rank`), `--install-extras` (Policy 5A + rollback), `--init-thread`, `--set-default`, dispatch `--vault`, deleghe `exec` (`--chat`/`--tui`, `--gui`/`--webapp`, `--test`). |
+
+#### 1.5 Confini di fiducia (`Trust Boundaries`) `[FACT]`
+
+- **`TB-1` (Utente / OS / Env ↔ Core):** ingressi non fidati (`CLI`, `stdin`, env); validazione parametri, blocchi anti-conflitto, blocco `api_key` in JSON/stdin, sanitizzazione env e input testuali.
+- **`TB-2` (File Utente & `local:` ↔ Core):** file `-f`, `--batch`, `--out`, `DS6` template, `local-extras/` e sorgente `--install-extras`; controllo symlink FSM, ownership `id -u`, `00022`, `nlink == 1`, UTF-8/C0/C1/Bidi.
+- **`TB-3` (Moduli `vendor` & Radice `DS7` ↔ Core):** controllo obbligatorio Ed25519 + SHA-256 su snapshot `.mf-snap` + staging copy (eccetto verifiche *in-place* delle deleghe `exec`, § 9 `bash4llm-arch-spec.md`), subshell `_strip_secret_vars` e whitelist.
+- **`TB-4` (Core ↔ Rete HTTPS `E3`):** validazione URL (`https://`), file header `0600` (`-H @file`), `_run_clean_env` (FD 3/8 chiusi), cap buffer Mode A (`20 MiB`) / Mode B (`10 MiB`), sanitizzazione ECMA-48/UTF-8 e validazione SML/regex.
+- **`TB-5` (Core ↔ Deleghe `exec` `E5`):** passaggio processo `exec bash` verso `tui-repl.sh`, `gui-py.sh` o `run-all-tests.sh` previa verifica integrità.
 
 ---
 
-### 4. Tabella DFD di Livello 0 (Flussi Dati Principali)
+### 2. DFD di Livello 0 (Diagramma di contesto e flussi principali) `[FACT]`
 
-| ID | Sorgente (Da) | Flusso di Dati | Processo | Destinazione (A) | Note / Meccanismo |
+```text
++--------------------+  CLI, stdin, /dev/tty   +----------------------------------+
+| E1: Utente / TTY   | ----------------------> |                                  |
+| (CLI, stdin,       | <---------------------- |  P1 Boot/CLI    P2 Log/Diag      |
+|  stdout, stderr)   |  stdout, stderr, man    |  P3 Sicurezza   P4 Provider/Cfg  |
++--------------------+                         |                                  |
+                                               |      BASH4LLM+ CORE (v2.9.0.0)   |
++--------------------+  env, OS, /proc/mounts  |                                  |
+| E2: OS & Ambiente  | ----------------------> |  P5 Thread/Hist P6 Input/Payload |
++--------------------+                         |  P7 HTTP/Hook   P8 San/Valid/Out |
+                                               |  P9 Batch / Installer / exec     |
++--------------------+  -f, --batch, --install +----------------------------------+
+| E4: File Utente    | ---------------------->  |   ^        ^      ^          |
+| (no ARGS as file)  | <----------------------  |   |        |      |          |
++--------------------+  --out (via dest_dir)    |   |        |      |          |
+                                                |   v        v      v          |
++--------------------+  HTTPS POST/GET (TB-4)   | [DS1..8] [TS1..2] [MS1..3]   |
+| E3: API Provider   | <======================> |                                  |
+| LLM Remoti         |  JSON / SSE / /models    |                                  |
++--------------------+                          +----------------------------------+
+                                                  ^     |
+                  staging / verify (TB-3) /       |     | exec bash (TB-5) /
+                  [EXTRA-ONLY] keys/sessions/gui  |     v
+                                               +--------------------+
+                                               | E5: Moduli Esterni |
+                                               | extras/ & local/   |
+                                               +--------------------+
+```
+
+#### Tabella riepilogativa di Livello 0 (`DF-01`–`DF-14`) `[FACT]`
+
+| ID | Da | Flusso principale | Processi | A | Classe dati |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **DF-01** | **E1** (CLI/stdin/tty), **E2** (Env) | Argomenti CLI, variabili env, prompt testuale o JSON `{api_key, prompt, json_input}` | **P1, P3, P6** | **P6** (Memoria runtime), **DS7** (`payload`) | `ARGS`, `stdin_buffer`, `read_secure_input` |
-| **DF-02** | **E4** (File `-f`, `ARGS`), **DS6** (`TEMPLATE`) | Contenuto testuale file utente e template con `{{CONTENT}}` | **P3** (validazione), **P6** | **P6** (`CONTENT`) | `validate_file_input` -> `cat` + `awk gsub` |
-| **DF-03** | **DS1** (`config`, `provider`, `model.*`), **DS2** (`models/*.txt`) | Parametri configurazione, nome provider, lista modelli ammessi | **P4** | **P4, P6** (`MODEL`, `PROVIDER`, `TEMPERATURE`, `MAX_TOKENS`, `BASH4LLM_PROVIDER_URL`) | Lettura diretta + `_normalize_model_name` + cache **DS5** |
-| **DF-04** | **E5** (`providers/*.sh`), **DS6** (`manifest.sha256`, `.sig`, `.pub`) | Codice sorgente modulo provider, hash attesi e firma Ed25519 | **P3, P4** | **DS7** (`staged.*`, `provdump.*`) -> **P4** (funzioni caricate) | Copia anti-TOCTOU, verifica firma/SHA-256, whitelist funzioni |
-| **DF-05** | **DS5** (`keys.enc`), **E2** (Env), **E1** (`/dev/tty`) | API Key (da Vault cifrato, env o prompt nascosto) | **P3** | **E2/P7** (variabile env `*_API_KEY` in RAM) | `vault_load_keys`, `jq`, `read_secure_input` |
-| **DF-06** | **E1/E2** (`THREAD_ID`), **DS4** (`<tid>.ndjson`, cache), **E5** (`session-engine.sh`) | ID thread raw -> hash SHA-256 (`SAFE_THREAD_ID`), finestra ultimi N messaggi | **P3, P5** | **DS7** (`thread-<tid>-messages.json` / `BUILD_MESSAGES_FILE`) | `anonymize_thread_id`, `thread_read_window` / `session_engine_build_window` |
-| **DF-07** | **P6** (`CONTENT`, `SYSTEM_PROMPT`, `JSON_INPUT`, `MODEL`, ecc.), **DS7** (`BUILD_MESSAGES_FILE`) | Struttura JSON richiesta chat completata | **P6** (`buildpayload_groq`) | **DS7** (`payload.json` -> `payload.json.b64`) | `jq -n` + `stage_b64` |
-| **DF-08** | **DS7** (`payload*`), **P3/E2** (`api_key`), **E5** (`hook.sh`) | Payload JSON decodificato, header `Authorization: Bearer`, parametri hook (`pre`/`post`) | **P7** (`_exec_curl_secure`, `execute_isolated_hook`) | **E3** (API LLM Remota), **DS7** (`curl_hdr` temporaneo) | `curl` POST (sync o streaming SSE), pipe `tee`/`jq` |
-| **DF-09** | **E3** (API LLM Remota) | Risposta JSON completa, chunk SSE (`data: ...`), elenco modelli (`GET /models`), errori HTTP/curl | **P7, P4** | **DS7** (`resp.raw`, `resp.json`, `err.log`), **E1** (`stdout` in streaming), **DS2** (`MODELS_FILE`) | `tee`, `jq`, `atomic_write` / `b64_atomic_write` |
-| **DF-10** | **DS7** (`resp.json`), **E5** (`hook.sh`, `output-sanitizer.sh`) | Testo estratto / trasformato / fallback, sanitizzato | **P8** | **E1** (`stdout`), **DS4** (`history/*.txt`), **E4** (`--out`) | `extract_text_from_resp`, `validate_response_syntax`, `finalize_and_output` |
-| **DF-11** | **P6/P8** (`CONTENT`, `assistant_text`, `MODEL`), **E5** (`session-engine.sh`) | Messaggi `user` e `assistant` con metadati (`ts`, `cmd` sanificato, `model`) | **P5** (`thread_append`) | **DS4** (`threads/<tid>.ndjson`), **DS3** (`threads/<tid>.json`, `index.json`) | Scrittura sotto lock (`flock`/`lockdir`) + `ui_state_write` |
-| **DF-12** | **P4, P5, P7, P8** (telemetria ed eventi interni) | JSON di stato (`last_api.json`, `last_history.json`, `provider_capabilities.json`), dati config/diagnostica | **P1, P5, P7** | **DS3** (`ui_state/*.json`), **E1** (`stdout`) | `ui_state_write`, `printf` (`--show-config`, `--diagnostics`, `--check-config`, `--explain-error`) |
-| **DF-13** | **P1–P9** (tutti i processi) | Messaggi di log (`INFO`, `INFO_USER`, `WARN`, `ERROR`, `SECURITY`), diagnostica JSON, reminder API key | **P2, P8** | **E1** (`stderr`), **DS8** (`$BASH4LLM_LOG`) | `log_*`, `emit_json_diagnostics`, `dbg`, `print_persistence_reminder` |
-| **DF-14** | **E4** (`BATCH_FILE`, `LEGACY_EXTRAS_DIR`), **E1** (CLI args) | Righe prompt batch, file extras da copiare, argomenti passati a TUI/GUI/Test | **P9** | **P6–P8**, **DS6** (`extras/`), **E5** (`tui-repl.sh`, `gui-py.sh`, `run-all-tests.sh`) | `while read` (`--batch`), `cp -R` (`--install-extras`), `exec bash` |
-
-(riassunto del DFD dettagliato)
+| **DF-01** | **E1**, **E2** | Flag CLI, `stdin` (testo / `--json-input -`), variabili env, `/proc/mounts` | **P1, P3, P6** | **MS2**, **TS2** (`stdin_raw`, `json_*`) | Contenuti utente, Metadati |
+| **DF-02** | **E4**, **DS6** | File `-f`, `--batch`, template `{{CONTENT}}` (argomenti posizionali solo testuali) | **P3, P6** | **MS2** (`CONTENT`), **TS2** | Contenuti utente |
+| **DF-03** | **DS1**, **DS2** | Config, provider attivo, `provider-url.<prov>`, `model.<prov>`, whitelist modelli | **P4** | **MS2**, **DS1**, **DS2** | Metadati |
+| **DF-04** | **E5**, **DS7** | Moduli esterni `vendor:`/`local:`/`vault`/`session`, manifest `.sha256`+`.sig`+`.pub` | **P1, P3, P4** | **TS2** (`.mf-snap`, `.staged`, `provdump`), **MS1..3** | Metadati *(codice fidato)* |
+| **DF-05** | **E5** (`Vault`), **E2**, **E1** (`/dev/tty`) | API key (Vault `vault_load_keys`, env o prompt `stty -echo`) | **P3** | **MS1** (non esportata globalmente) | Credenziali |
+| **DF-06** | **MS2** (`THREAD_ID`), **DS4**, **DS5**, **E5** (`session-engine`) | ID thread → SHA-256 (`SAFE_THREAD_ID`); lettura finestra (`tail`/cache/`session-engine`) | **P3, P5** | **TS2** (`BUILD_MESSAGES_FILE`), **DS5** (`thread_cache`) | Metadati, Storico |
+| **DF-07** | **MS2**, **DS1**, **DS2**, **DS6**, **TS2** | Costruzione JSON richiesta (live o sandbox `dry-run` `dr_bp.XXXXXX`) | **P6** | **TS2** (`payload[.json|.b64]`) | Contenuti utente, Metadati |
+| **DF-08** | **TS2**, **MS1**, **TS1**, **E5** (`hooks`) | Controllo rate-limit `TS1`, pre-hook, header `0600` (`curl_hdr.*`), POST/GET via `_run_clean_env` | **P3, P7** | **E3**, **TS1**, **TS2** | Credenziali, Contenuti utente, Metadati |
+| **DF-09** | **E3** | Risposta JSON, chunk SSE (`data:`), lista `/models`, HTTP status ed errori `curl` | **P4, P7** | **TS2** (`resp.*`, `err.log`, `curl_stream.*`), **E1** (`stdout` in Mode A), **DS2** | Risposte, Metadati, Diagnostica |
+| **DF-10** | **TS2** (`resp.*`), **E5** (`hooks` post) | Estrazione testo, `_sanitize_ecma48_utf8`, `_validate_sml_file`/regex, post-hook | **P8, P7** | **E1** (`stdout`), **DS4** (`*-b4l-output-*.txt`), **E4** (`--out` via `tmp_save`) | Risposte, Storico |
+| **DF-11** | **MS2** (`CONTENT`), **P8** (`atxt`), **E5** (`session-engine`) | Turni `user` + `assistant` (solo a richiesta riuscita, mai in `DRY_RUN`) + metadati thread | **P5** | **DS4** (`threads/*.ndjson`), **DS3** (`ui_state/threads/*`), **TS2** (`.lockdir`) | Contenuti utente, Risposte, Storico, Metadati |
+| **DF-12** | **P4, P5, P7, P8** | Telemetria `last_api`, `last_history`, `provider_capabilities`; output `--show-config`, `--diagnostics`, `--man*` | **P1, P2, P4, P5** | **DS3**, **E1** (`stdout`) | Metadati, Diagnostica |
+| **DF-13** | **P1–P9** | Log applicativi, diagnostica JSON, errori batch (`batch-errors.log`), reminder persistenza chiave | **P2, P5, P8** | **E1** (`stderr`), **DS8** (`$BASH4LLM_LOG`), **DS4** (`batch-errors.log`) | Diagnostica |
+| **DF-14** | **E4**, **E1** | Sorgente `--install-extras` → staging/verifica → `DS7`/`E5`; delega `exec bash` (`--chat`, `--gui`, `--test`) | **P9** | **DS7**, **E5** | Metadati *(install/exec)* |
 
 ---
 
-### Tabella DFD Dettagliata
+### 3. Viste tematiche (Livello 1)
 
-| ID | Blocco / Funzione | Sorgente (Da) | Tipo Sorgente | Dato / Payload | Processo / Trasformazione | Destinazione (A) | Tipo Destinazione | Meccanismo Bash |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **DF-001** | `PRECORE_BOOT_SETUP_SHELL` | **E2** (OS / `uname`) | Entità Esterna | Stringhe kernel/OS (`-s`, `-o`, `-r`, `-a`) | Rilevamento piattaforma (`uname`) | `_uname_s`, `_uname_o`, `_uname_r` | Variabile RAM | Command Sub `$(uname ...)` |
-| **DF-002** | `PRECORE_BOOT_SETUP_ENV_CMDS` | **E2** (`BASH_VERSINFO`, `PATH`) | Entità Esterna | Versione Bash, nome utility mancante (`$cmd`) | Controllo requisiti minimi; formattazione errore fatale | **E1** (`stderr`) | Entità Esterna | `printf ... >&2` |
-| **DF-003** | `resolve_script_dir` | **E2** (`BASH_SOURCE[0]`, symlink FS) | Entità Esterna | Percorso script / target symlink | Risoluzione symlink (`readlink`) e directory fisica (`cd && pwd`) | `SCRIPTDIR` | Variabile RAM | `readlink`, `cd`, `pwd`, `printf` |
-| **DF-004** | `safe_mkdir` | Parametri (`$dir`, `$perm`) | Memoria / Chiamante | Percorso directory e permessi ottali (es. `700`) | Creazione directory e impostazione permessi | Filesystem locale (`$dir`) | Data Store (FS) | `mkdir -p`, `chmod` |
-| **DF-005** | `safe_mkdir` (errore) | `safe_mkdir` (`$dir`) | Processo (**P1**) | Messaggio errore symlink o creazione fallita | Segnalazione errore storage | **P2** (`log_error "TMP"`) | Processo (Logging) | Chiamata funzione |
-| **DF-006** | `check_required_arg` | Argomento CLI (`$option`) | Memoria / Chiamante | Nome opzione priva di valore | Segnalazione errore argomento mancante | **P2** (`log_error "ARGS"`) | Processo (Logging) | Chiamata funzione |
-| **DF-007** | `canonical_config_dir` / `_provider_file` / `_model_file` / `_provider_url_file` | **E2** (`BASH4LLM_CONFIG_DIR`, `BASH4LLM_DIR`), `$prov` | Entità Esterna / RAM | Percorso base config e nome provider | Normalizzazione slash finale e costruzione path canonico | Chiamante (`stdout`) | Memoria / Pipe | Parameter expansion + `printf` |
-| **DF-008** | `trim_space` | Parametro (`$1`) | Memoria / Chiamante | Stringa grezza con spazi | Rimozione spazi iniziali/finali | Chiamante (`stdout`) | Memoria / Pipe | Native parameter expansion + `printf` |
-| **DF-009** | `sync_models_file_path` | `$1` o `PROVIDER`, `BASH4LLM_MODELS_DIR` | RAM / **E2** | Nome provider e directory modelli | Sanificazione whitelist (`[a-zA-Z0-9_-]`) e fallback a `models.txt` | `MODELS_FILE` (exported) | Variabile RAM | Parameter expansion + `export` |
-| **DF-010** | `_normalize_model_name` | `$1` (`name`), `PROVIDER`, **DS5** (`BASH4LLM_MODEL_CACHE`) | RAM / Data Store | Nome modello grezzo | Lookup cache in-memory (`$prov\|\|$name`) | Chiamante (`stdout`) | Memoria / Pipe | Associative array `BASH4LLM_MODEL_CACHE` |
-| **DF-011** | `_normalize_model_name` (miss) | `$name`, **E5** (`normalize_model_${prov}` se caricato) | RAM / Modulo Esterno | Nome modello grezzo | Trim whitespace/`\r`, hook provider o rimozione prefissi (`models/`, `$prov`), whitelist caratteri | **DS5** (`BASH4LLM_MODEL_CACHE`) e `stdout` | Data Store / Memoria | Subshell hook + parameter expansion |
-| **DF-012** | `_extract_notes_section` | `$target_header`, **DS6** (`$BASH4LLM_EXTRAS_DIR/docs/core-notes.sh`) | RAM / Data Store | Intestazione target e contenuto `core-notes.sh` | Estrazione sezione testuale fino alla prima riga vuota (`Zero-Eval`) | Chiamante (`stdout`) | Memoria / Pipe | `awk -v header=...` |
-| **DF-013** | `emit_json_diagnostics` | `$status_type`, `$err_code`, `$reason_code`, `$msg`, **E2** (`date -u`) | Memoria / Entità Esterna | Campi diagnostici + timestamp UTC | Serializzazione oggetto JSON compatto (o fallback `printf`) | **E1** (`stderr`) | Entità Esterna | `jq -c -n ... >&2` / `printf >&2` |
-| **DF-014** | `log_info` / `log_warn` / `log_info_user` | `$code`, `$msg`, `SCRIPT_NAME`, `C_*`, **E2** (`date -u`) | Memoria / Entità Esterna | Codice evento, messaggio, colori ANSI, timestamp UTC | Formattazione riga di log leggibile per console (filtrata da `DEBUG`/`QUIET`) | **E1** (`stderr`) | Entità Esterna | `log_prefix`, `printf ... >&2` |
-| **DF-015** | `log_info` / `log_warn` / `log_info_user` / `log_error` | `$code`, `$msg`, **E2** (`date -u`) | Memoria / Entità Esterna | Timestamp UTC, livello (`INFO`, `WARN`, `INFO_USER`, `ERROR`), codice, messaggio | Accodamento persistente su file di log (se `$BASH4LLM_LOG` valorizzato) | **DS8** (`$BASH4LLM_LOG`) | Data Store | `printf ... >> "$BASH4LLM_LOG"` |
-| **DF-016** | `dbg` | `$*` | Memoria / Chiamante | Stringa di debug arbitraria | Stampa diretta in modalità `DEBUG != 0` | **E1** (`stderr`) | Entità Esterna | `printf '%s\n' "$*" >&2` |
-| **DF-017** | `log_error` | `$code`, `$msg`, `SCRIPT_NAME`, `C_RED` | Memoria / Processo | Codice errore testuale + messaggio | Mappatura codice numerico (`10..17`); invio JSON (se `JSON_DIAGNOSTICS`) o testo | **P2** (`emit_json_diagnostics`) o **E1** (`stderr`) | Processo / Entità Esterna | `case`, `printf ... >&2` |
-| **DF-018** | Color Theme Init | **E1** (`$@`: `--no-color`), **E2** (`NO_COLOR`, `TERM`, TTY) | Entità Esterna | Flag colore e tipo terminale | Assegnazione sequenze ANSI escape (o stringhe vuote) | `C_*`, `BG_*`, `NO_COLOR` | Variabili RAM | Ciclo `for`, `[ -t 1 \|\| -t 2 ]` |
-| **DF-019** | `read_secure_input` (TTY state) | **E1** (`/dev/tty`) | Entità Esterna | Stato corrente terminale (`stty -g`) e prompt `$_prompt_msg` | Salvataggio stato TTY, disabilitazione echo, stampa prompt nascosto | `_stty_orig` (RAM), **E1** (`stderr`) | Variabile RAM / Entità Esterna | `stty -g < /dev/tty`, `stty -echo`, `printf >&2` |
-| **DF-020** | `read_secure_input` (input) | **E1** (`/dev/tty` o `stdin`) | Entità Esterna | Valore sensibile digitato dall'utente (API key / passphrase) | Lettura singola riga senza echo, ripristino TTY, trim `\r` e spazi | `_clean_input` -> `$_target_var` | Variabile RAM (dinamica) | `IFS= read -r`, `printf -v "$_target_var"` |
-| **DF-021** | `read_secure_input` (errore) | `_input_len`, `$_min_len` | Memoria / Processo | Lunghezza input inferiore alla soglia | Formattazione errore lunghezza minima e azzeramento variabile target | **E1** (`stderr`), `$_target_var` (`""`) | Entità Esterna / RAM | `printf ... >&2`, `printf -v` |
-| **DF-022** | `read_secure_input` / `check_required_arg` (args) | `$_target_var` | Memoria / Chiamante | Identificatore variabile non valido | Segnalazione errore identificatore | **P2** (`log_error "ARGS"`) | Processo (Logging) | Chiamata funzione |
-| **DF-023** | `validate_file_input` | **E4** / File `$f` | Entità Esterna / FS | Contenuto grezzo del file | Calcolo dimensione e conteggio byte binari/non-testuali | `size`, `count` (RAM) | Variabili RAM | `file_size`, `LC_ALL=C tr -d ... < "$f" \| wc -c` |
-| **DF-024** | `_get_perm_string` / `_get_owner` | Filesystem (`$path`) | Data Store (FS) | Metadati inode file/directory | Estrazione stringa permessi POSIX e nome proprietario | Chiamante (`stdout`) | Memoria / Pipe | `stat -f` (macOS/BSD) o `stat -c` (Linux) |
-| **DF-025** | `validate_path_security` | `$target_file`, `dirname`, **E2** (`id -un`), `_get_owner`, `_get_perm_string` | FS / Entità Esterna / Processo | Utente corrente, owner e permessi file e directory padre | Verifica assenza symlink, ownership e permessi `w` gruppo/altri | **P2** (`log_error` / `log_warn "SEC"`) | Processo (Logging) | `id -un`, `awk '{print substr(...)}'` |
-| **DF-026** | `_core_sha256` | File `$target_file` | Data Store (FS) | Contenuto binario del modulo/file | Calcolo digest crittografico SHA-256 | Chiamante (`stdout`) | Memoria / Pipe | `sha256sum` / `openssl dgst -sha256` / `shasum -a 256` |
-| **DF-027** | `verify_module_integrity` | `$target_file`, **DS6** (`manifest.sha256`), `_core_sha256` | Memoria / Data Store / Processo | Percorso relativo modulo, digest atteso da manifest, digest reale calcolato | Confronto crittografico digest SHA-256 (Fail-Closed su dominio `vendor`) | Esito verifica + **P2** (`log_info "SEC"`) | Processo (Logging) | `awk` su `manifest.sha256`, `_core_sha256` |
-| **DF-028** | `verify_module_integrity` (violazioni) | `$target_file`, `$rel_path`, `$expected_hash`, `$actual_hash` | Memoria / Processo | Dettagli mismatch hash, modulo non registrato o manifest mancante | Segnalazione violazione policy / manomissione | **P2** (`log_error "SEC"`) | Processo (Logging) | Chiamata funzione |
-| **DF-029** | `_provider_env_snapshot` / `_provider_env_restore` | **E2** (`PATH`, `IFS`, `PWD`, `CDPATH`, `LANG`, `LC_ALL`) | Entità Esterna (Env) | Variabili d'ambiente critiche della shell | Backup prima del caricamento provider e ripristino successivo | `_B4L_SAVED_*` <-> **E2** (Env) | RAM <-> Entità Esterna | Assegnazioni, `export`, `cd`, `unset` |
-| **DF-030** | `_verify_manifest_signature` | **DS6** (`manifest.sha256`, `.sig`, `official-ed25519.pub`) | Data Store | Manifest, firma Ed25519 e chiave pubblica | Verifica firma crittografica e scrittura eventuale output errore | **DS7** (`$errf` temp), poi rimosso | Data Store (Temp) | `openssl pkeyutl -verify` o `ssh-keygen -Y verify` |
-| **DF-031** | `_verify_manifest_signature` (errori) | `$sig_file`, `$pubkey_file` | Data Store / Processo | Messaggio errore firma mancante/invalida o verifier assente | Segnalazione violazione crittografica | **P2** (`log_error "SEC"`) | Processo (Logging) | Chiamata funzione |
-| **DF-032** | `enforce_network_policy` | `DRY_RUN`, `BASH4LLM_SKIP_NETWORK`, `QUIET` | RAM | Stato policy di rete | Log informativo di bypass chiamate HTTP (in `DEBUG=1`) | **P2** (`log_info "NETWORK"`) | Processo (Logging) | Chiamata funzione |
-| **DF-033** | `PRECORE_BOOT_DIR_PATH` (Paths) | `SCRIPTDIR`, **E2** (`BASH4LLM_DIR`, `BASH4LLM_ROOT`) | RAM / Entità Esterna | Percorsi base configurazione, modelli, template, history, tmp, run, locks, extras, rates | Derivazione gerarchia directory, export `TMPDIR` isolato; errore fatale se vuoto o `/tmp` | Variabili `BASH4LLM_*`, `PROVIDERS_DIR`, `THREAD_DIR`, `TMPDIR`; **E1** (`stderr` su errore) | Variabili RAM / Entità Esterna | Parameter expansion, `export`, `printf >&2` |
-| **DF-034** | `PRECORE_BOOT_DIR_PATH` (OpenSSL load) | **E5** (`$BASH4LLM_EXTRAS_DIR/security/openssl-helper.sh`) | Entità Esterna | Codice sorgente modulo Vault/OpenSSL | Verifica integrità e sourcing nel contesto corrente | Funzioni Vault/TLS + `BASH4LLM_OPENSSL_ACTIVE` in RAM | Memoria / Processo | `verify_module_integrity`, `. "$_BASH4LLM_OPENSSL_HELPER"` |
-| **DF-035** | `PRECORE_BOOT_DIR_PATH` (OpenSSL fail) | `$_BASH4LLM_OPENSSL_HELPER` | Memoria / Processo | Percorso helper non fidato | Rifiuto caricamento modulo | **P2** (`log_error "SEC"`) | Processo (Logging) | Chiamata funzione |
-| **DF-036** | `ensure_config_dir` | `BASH4LLM_CONFIG_DIR` | RAM | File sonda `.bash4llm_tmp_check` | Test scrittura su directory config e rimozione; errore se non scrivibile | **DS1** (`.bash4llm_tmp_check`) + **P2** (`log_error "CONFIG"`) | Data Store / Processo | `: > ...`, `rm -f` |
-| **DF-037** | `write_provider_url_if_missing` | `$url` (parametro) | Memoria / Chiamante | URL endpoint API provider | Scrittura su file temp in `RUN_TMPDIR`/`BASH4LLM_TMPDIR` e spostamento atomico | **DS7** (`$tmp`) -> **DS1** (`provider-url`) + **P2** (`log_error "TMP"`) | Data Store / Processo | `_tmpf`, `printf > "$tmp"`, `mv -f`, `chmod 600` |
-| **DF-038** | `resolve_provider_url` | **E2** (`BASH4LLM_API_URL`), **DS1** (`provider-url`), `$prov` (`groq`) | Entità Esterna / Data Store / RAM | URL endpoint API (da env, riga 1 file o default Groq) | Risoluzione prioritaria URL provider e pulizia spazi | `BASH4LLM_PROVIDER_URL` (exported) | Variabile RAM | `sed -n '1p'`, `awk`, `export` |
-| **DF-039** | `b64encode` / `b64decode` | `stdin` (flusso binario/testo o Base64) | Memoria / Pipe | Dati grezzi <-> stringa Base64 | Codifica (senza newline) o decodifica (folding a 64 char per LibreSSL/BSD) | `stdout` | Memoria / Pipe | `openssl enc -base64` / `base64`, `tr -d '\n'`, `awk` |
-| **DF-040** | `file_size` / `_file_mtime` | File `$f` | Data Store (FS) | Metadati dimensione in byte o mtime epoch | Lettura attributo da filesystem | Chiamante (`stdout`) | Memoria / Pipe | `stat -f` / `stat -c`, `printf` |
-| **DF-041** | `stage_b64` | `$src` (file) o `stdin` | Data Store / Pipe | Payload grezzo (max `MAX_STAGE_BYTES`) | Copia temp (se `stdin`), controllo taglia, encoding Base64 e spostamento sotto lock | **DS7** (`payload.tmp`, `.groq-b64`) -> `$dst` (**DS7**) | Data Store (Temp) | `_tmpf`, `cat`, `base64 \| tr -d '\n'`, `lock_exec`, `mv -f` |
-| **DF-042** | `stage_b64` (logging) | `$dst`, dimensione byte / errori | Processo (**P6**) | Esito staging (`size B`) o errori allocazione/taglia | Tracciamento operazione staging | **P2** (`log_info` / `log_error "STAGE"`) | Processo (Logging) | `wc -c`, chiamata funzione |
-| **DF-043** | `lock_exec` | `$lockfile`, `$@` (comando), `BASHPID`/`$$`, `date +%s` | RAM / **E2** | Percorso lock, PID e timestamp acquisizione lock | Acquisizione lock (`flock` su FD 200 o `mkdir lockdir` + `owner.pid`/`owner.ts`), esecuzione comando | **DS7** (`$lockfile` / `lockdir/owner.*`) + **P2** (`log_error` su timeout/symlink/usage) | Data Store / Processo | `flock -x -w`, `mkdir`, `printf`, subshell |
-| **DF-044** | `_mktemp_in_dir` | `$base`, `$prefix` | Memoria / Chiamante | Directory base e prefisso nome file | Allocazione file temporaneo sicuro | Chiamante (`stdout`) + **P2** (`log_error "TMP"`) | Memoria / Processo | `_tmpf file`, `printf` |
-| **DF-045** | `show_payload_head` | **DS7** (`$PAYLOAD` / `$path`), `$lines` | Data Store (Temp) | Contenuto payload (eventualmente `.b64`) | Decodifica (se `.b64`) ed estrazione prime N righe in `DEBUG=1` | **E1** (`stderr`) + **P2** (`log_info "PAYLOAD"/"TMP"` o `log_error "TMP"`) | Entità Esterna / Processo | `b64decode`, `head -n "$lines" >&2` |
-| **DF-046** | `atomic_write` | `stdin`, `$dest` | Memoria / Pipe | Stream dati da scrivere atomicamente | Scrittura su file temp locale e sostituzione sotto lock | **DS7** (`.groq-atomic.XXXXXX`) -> `$dest` (**DS1**/**DS2**/**DS3**/FS) + **P2** (`log_error "ATOMICFAIL"`) | Data Store / Processo | `mktemp`, `cat - > "$tmp"`, `lock_exec`, `mv -f` |
-| **DF-047** | `cleanup_run_tmp_on_exit` | **DS7** (`RUN_TMPDIR`, `*.lockdir`) | Data Store (Temp) | Directory temporanea di esecuzione | Ripristino `stty echo`, rilascio lock thread, rimozione `RUN_TMPDIR` (salvo `DEBUG_PRESERVE=1`) | **E1** (`stty echo`), **P2** (`log_info "TMP"`) | Entità Esterna / Processo | `rm -rf -- "$RUN_TMPDIR"`, `stty echo` |
-| **DF-048** | `ensure_run_tmpdir` | `BASH4LLM_TMPDIR` | RAM | Percorso directory runtime isolata | Validazione o creazione `RUN_TMPDIR`, inizializzazione file vuoti e registrazione `trap` | `RUN_TMPDIR`, `PAYLOAD`, `RESP`, `ERRF` (**DS7**: `resp.json`, `err.log`) + **P2** (`log_* "TMP"`) | Data Store / RAM / Processo | `_tmpf dir`, `: >`, `chmod 600`, `trap`, `export` |
-| **DF-049** | `b64_atomic_write` / `b64_atomic_read` | `stdin` o `$src` | Pipe / Data Store | Dati grezzi <-> file codificato Base64 | Encoding in file temp + scrittura atomica; oppure lettura e decoding su `stdout` | **DS7** (`.groq-b64`) -> `$dest` (**DS2**/**DS7**); oppure `stdout` + **P2** (`log_error "B64FAIL"`) | Data Store / Pipe / Processo | `b64encode`, `atomic_write`, `b64decode` |
-| **DF-050** | `ui_state_write` | `$name`, `$content` | Memoria / Chiamante | Nome file stato e stringa JSON | Scrittura atomica stato UI in `config/ui_state` o `RUN_TMPDIR/ui_state` | **DS3** (`ui_state/$name`) + **P2** (`log_info`/`log_warn`/`log_error "UI_STATE"`) | Data Store / Processo | `atomic_write`, `chmod 600`, `wc -c` |
-| **DF-051** | `run_static_config_check` | **DS1** (`$BASH4LLM_CONFIG_DIR/config`), **DS6** (`core-notes.sh`) | Data Store | Permessi file config, coppie `key=val`, lista variabili canoniche | Controllo permessi (`stat`) e linting chiavi (`TEMP`, chiavi ignote) | **E1** (`stdout` e `stderr`) | Entità Esterna | `stat`, `_extract_notes_section`, `sed`, `tr`, `grep`, `printf` |
-| **DF-052** | `explain_error_code` | **E1** (`$1`: codice/alias), **DS6** (`core-notes.sh`) | Entità Esterna / Data Store | Codice numerico o alias errore e testo documentazione | Estrazione definizioni errori e consigli operativi da `core-notes.sh` | **E1** (`stdout` e `stderr`) + **P2** (`log_error`/`log_warn`) | Entità Esterna / Processo | `_extract_notes_section`, `grep -E`, `printf` |
-| **DF-053** | `PRECORE_BOOT_CLI_HELPERS` (early CLI) | **E1** (`$@`: `--check-config`, `--explain-error`, `--print-*`) | Entità Esterna | Flag precoci e relativo argomento | Esecuzione immediata check/explain o stampa path canonici | **E1** (`stdout`), **P2** (`log_error "ARGS"`) | Entità Esterna / Processo | Ciclo `while`, `case`, `printf` |
-| **DF-054** | `_detect_base64_opts` | Binary `base64` (**E2**) | Entità Esterna | Esito test flag `-w0`, `-d`, `-D` su stringa `"dGVzdA=="` | Rilevamento opzioni portabili `base64` | `B64_WRAP_OPT`, `B64_DECODE_OPT` (exported) | Variabili RAM | `base64`, `grep -q`, `export` |
-| **DF-055** | `jq_safe` | `$filter`, `$file` | Memoria / Data Store | Filtro `jq` e file JSON | Validazione JSON; in caso di errore accoda diagnostica `jq` su `ERRF` | **DS7** (`$ERRF`) | Data Store (Temp) | `jq -e`, `jq ... 2>> "$ERRF"` |
-| **DF-056** | `provider_api_env_var_name` | Parametro (`$prov`) | Memoria / Chiamante | Nome provider (es. `groq`) | Conversione maiuscolo e normalizzazione in `<PROV>_API_KEY` | Chiamante (`stdout`) | Memoria / Pipe | Parameter expansion (`${prov^^}`), `printf` |
-| **DF-057** | `ensure_api_key_for_provider` (Vault) | **DS5** (`keys.enc` via `vault_load_keys`), `$prov` | Data Store / RAM | JSON chiavi decifrate dal Vault | Decifratura Vault (se non in RAM) ed estrazione chiave provider | `BASH4LLM_DECRYPTED_VAULT_JSON`, `$envvar` (`GROQ_API_KEY`) | Variabili RAM (exported) | `vault_load_keys`, `jq -r --arg p`, `export` |
-| **DF-058** | `ensure_api_key_for_provider` (Env/TTY) | **E2** (Env `custom_env`/`$envvar`) o **E1** (`/dev/tty` via `read_secure_input`) | Entità Esterna | API Key da variabile d'ambiente o digitazione nascosta | Risoluzione fallback env o prompt interattivo sicuro e export in RAM | `$envvar` (`GROQ_API_KEY`), `BASH4LLM_KEY_MANUAL_PROMPT` | Variabili RAM (exported) | Indirezione `${!envvar}`, `read_secure_input`, `export` |
-| **DF-059** | `ensure_api_key_for_provider` (logging) | Stato Vault / policy / TTY | Processo (**P3**) | Avvisi sblocco Vault, chiave assente, violazione policy o non-TTY | Tracciamento evento sicurezza/autenticazione | **P2** (`log_info_user "SECURITY"`, `log_warn "SECURITY"`, `log_error "SEC"/"APIKEY"`) | Processo (Logging) | Chiamate funzione |
-| **DF-060** | `print_persistence_reminder` | `$envvar` (`!envvar` in RAM) | Variabile RAM | Valore API key inserita manualmente | Export forzato e stampa promemoria con chiave mascherata (`6...4`) | **E1** (`stderr`) | Entità Esterna | `export`, `printf ... >&2` |
-| **DF-061** | `_resolve_provider_module_path` | `$raw_prov`, `PROVIDERS_DIR`, `LOCAL_PROVIDERS_DIR` | RAM / FS (**E5**) | Identificativo provider (`builtin:`, `vendor:`, `local:` o implicito) | Risoluzione dominio di fiducia e percorso file `.sh` | Chiamante (`stdout`: `path\|domain\|name`) + **P2** (`log_error`/`log_warn "PROVIDER"`) | Memoria / Pipe / Processo | Parameter expansion, `[ -f ]`, `printf` |
-| **DF-062** | `load_provider_module` (verifica) | **E5** (`$PROVIDER_MODULE_PATH`), **DS6** (`manifest.sha256`, `.sig`, `.pub`) | Entità Esterna / Data Store | File sorgente modulo provider e manifest firmato | Verifica firma manifest (se `vendor`), copia anti-TOCTOU, check integrità e sintassi | **DS7** (`staged.${provider}`) + **P2** (`log_error "PROVIDER"/"SEC"/"TMP"`) | Data Store (Temp) / Processo | `_verify_manifest_signature`, `cp -f`, `verify_module_integrity`, `bash -n` |
-| **DF-063** | `load_provider_module` (import isolato) | **DS7** (`staged.${provider}`) | Data Store (Temp) | Funzioni definite dal modulo provider | Sourcing in subshell isolata, diff `declare -F`, filtro whitelist funzioni autorizzate | **DS7** (`provdump.${provider}.*`) -> **P4** (funzioni caricate in RAM) | Data Store / Processo | `declare -F`, `comm -13`, `declare -f`, `. "$dump_file"` |
-| **DF-064** | `load_provider_module` (UI & log) | `$provider`, `$resolved_domain`, `$loaded_from`, funzioni bloccate | Processo (**P4**) | JSON capacità (`provider`, `domain`, `supports_streaming`, `supports_refresh_models`, `loaded_from`) | Serializzazione JSON capacità provider e segnalazione funzioni non autorizzate | **DS3** (`provider_capabilities.json`) + **P2** (`log_warn "SECURITY"/"UI_STATE"`, `log_error`) | Data Store / Processo | `jq -c -n`, `ui_state_write`, `sync_models_file_path` |
-| **DF-065** | `validate_provider_interface` | Funzioni in RAM (`buildpayload_${p}`, `call_api_${p}`, opzionali) | Memoria / Processo | Presenza funzioni richieste e opzionali del provider | Verifica contratto interfaccia provider | **P2** (`log_error`/`log_info "PROVIDER"`) | Processo (Logging) | `type "$f"`, chiamate logging |
-| **DF-066** | `call_provider` / `*_dispatch` | `$PROVIDER`, argomenti chiamata (`$key`, `$model`, `$destfile`) | Memoria / Chiamante | Nome funzione target (`*_${PROVIDER}`) e relativi argomenti | Instradamento dinamico verso l'implementazione del provider attivo | Funzioni provider (`E5`/`P4`) + **P2** (`log_* "MODELREFRESH"/"MODEL"`) | Processo / Logging | Invocazione dinamica `"$fn"` |
-| **DF-067** | `refresh_models_groq` (fetch) | `GROQ_API_KEY` (o `PROVIDER_API_ENV_groq`), `BASH4LLM_PROVIDER_URL`, **E3** (API `/openai/v1/models`) | RAM / Entità Esterna | Richiesta HTTP GET modelli + risposta JSON modelli ed errori curl | Costruzione URL modelli ed esecuzione richiesta HTTP sicura | **DS7** (`$tmpd/models.json`, `$tmpd/curl.err`) + **E1** (`stderr` `head` in `DEBUG`) | Data Store (Temp) / Entità Esterna | `_exec_curl_secure "GET"`, `sed -E` |
-| **DF-068** | `refresh_models_groq` (save) | **DS7** (`$tmpd/models.json`) | Data Store (Temp) | JSON elenco modelli (`data[].id` / `.name`) | Estrazione, sort univoco, rimozione prefissi (`models/`, `groq`), limite `MAX_MODELS`, encoding Base64 e scrittura sotto lock | **DS7** (`parsed_*`, `$tmpout`) -> **DS2** (`${MODELS_FILE}.b64` -> `$MODELS_FILE`) | Data Store | `jq -r`, `awk`, `sort -u`, `b64_atomic_write`, `lock_exec` |
-| **DF-069** | `refresh_models_groq` (logging) | Esito fetch / parsing / scrittura, `$MODELS_FILE` | Processo (**P4**) | Messaggi errore API/chiave/tmp o conferma aggiornamento modelli | Notifica stato aggiornamento catalogo modelli | **P2** (`log_error "APIKEY"/"MODELREFRESH"`, `log_info_user "MODELREFRESH"`) | Processo (Logging) | Chiamate funzione |
-| **DF-070** | `validate_key_groq` | `$key`, `BASH4LLM_PROVIDER_URL`, **E3** (API `/v1/models`) | RAM / Entità Esterna | API Key da validare, risposta HTTP e codice stato | Invio GET diagnostico via `_exec_curl_secure` e cattura HTTP status code | **DS7** (`$tmpout`, `$errf`, poi rimossi), `http_code` (RAM) | Data Store (Temp) / RAM | `_exec_curl_secure "GET" ... -w "%{http_code}"` |
-| **DF-071** | `auto_select_model_groq` | **DS1** (`model.groq`), **DS2** (`$MODELS_FILE`) | Data Store | Nomi modelli candidati (riga 1 default o lista modelli) | Normalizzazione e selezione del primo modello supportato | Chiamante (`stdout`) | Memoria / Pipe | `head -n1`, `_normalize_model_name`, `printf` |
-| **DF-072** | `resolve_model` | `MODEL`, **DS1** (`model.<prov>`, `config`), `auto_select_model_dispatch`, **DS2** (`$MODELS_FILE`), `ALLOWED_MODELS` | RAM / Data Store | Nomi modelli candidati dalle varie sorgenti di priorità | Normalizzazione e validazione fino al primo modello valido | `FINAL_MODEL` (RAM) + **P2** (`log_warn "MODEL"`, `log_error "SEC"`) | Variabile RAM / Processo | `sed`, `awk`, `_normalize_model_name`, `validate_model_*` |
-| **DF-073** | `list_models_cli` | **DS2** (`$MODELS_FILE`) | Data Store | Righe modelli locali (fino a `MAX_MODELS`) | Normalizzazione e annotazione modelli non testuali (`[NOT SUPPORTED]`) | **E1** (`stdout`, oppure messaggio assenza su `stderr`) | Entità Esterna | `while read`, `_normalize_model_name`, `printf` |
-| **DF-074** | `validate_model_core` | `$model`, **DS2** (`$MODELS_FILE`) | RAM / Data Store | Identificativo modello | Verifica esistenza in `MODELS_FILE` (esatta o normalizzata) e supporto testuale | **P2** (`log_error "BAD_MODEL"`) | Processo (Logging) | `grep -x -F -q`, `_normalize_model_name` |
-| **DF-075** | `load_local_config` | **DS1** (`$BASH4LLM_CONFIG_DIR/config`) | Data Store | Coppie `chiave=valore` configurazione locale | Parsing e trim nativo di `MODEL`, `TEMPERATURE`/`TURE`, `MAX_TOKENS`, `FORMAT`, `THRESHOLD` | `MODEL`, `TEMPERATURE`, `TURE`, `MAX_TOKENS`, `OUTPUT_MODE`, `THRESHOLD` | Variabili RAM | `while read`, parameter expansion |
-| **DF-076** | `load_whitelist` | **DS2** (`$MODELS_FILE`) | Data Store | Elenco modelli disponibili | Normalizzazione riga per riga e concatenazione separata da newline | `ALLOWED_MODELS` | Variabile RAM | `while read`, `_normalize_model_name` |
-| **DF-077** | Sourcing Guard (Vault Unlock) | **E1** (`/dev/tty` via `read_secure_input`), **DS5** (`$_VAULT_FILE`) | Entità Esterna / Data Store | Passphrase utente -> Master Key Vault decifrata (`_test_key`) | Sblocco interattivo sessione se script caricato con `source` e verifica formato hex 64-char | `_B4L_RT_CTX` (RAM exported), **E1** (`stderr`: esito sblocco) | Variabile RAM / Entità Esterna | `read_secure_input`, `_vault_decrypt_file`, `printf >&2` |
-| **DF-078** | Sourcing Guard (Completion) | **E5** (`$BASH4LLM_EXTRAS_DIR/docs/bash4llm-completion.sh`) | Entità Esterna | Funzioni di autocompletamento shell | Caricamento script completion nella shell chiamante e pulizia funzioni core | Shell chiamante + **P2** (`log_info_user "COMPLETION"`) | Memoria / Processo | `. "$_comp_file"`, `_cleanup_sourced_env` |
-| **DF-079** | `CORE_SETUP_CLI_PARSE` (Opzioni) | **E1** (`$@` argomenti CLI) | Entità Esterna | Flag e valori (`-m`, `-f`, `--json-input`, `--template`, `--batch`, `--thread`, `--system`, `--ture`, `--max`, `--out`, `--provider`, `--set-default`, `--validate-regex`, ecc.) | Parsing sequenziale opzioni e popolamento variabili/array globali; errore su opzione sconosciuta | `MODEL`, `FILE_INPUTS[]`, `ARGS[]`, `CONTENT`/`JSON_INPUT`/ecc. + **P2** (`log_error "ARGS"`) | Variabili RAM / Processo | `while [ $# -gt 0 ]`, `case`, `check_required_arg` |
-| **DF-080** | `CORE_SETUP_CLI_PARSE` (`--test` / `--gui`) | **E5** (`test/run-all-tests.sh` o `gui-py/gui-py.sh`), **E1** (`$@` residui) | Entità Esterna | Percorso script modulo ed eventuali argomenti residui | Verifica path security & SHA-256 e trasferimento processo | **E5** (`exec bash "$suite_script"` / `"$gui_script"` `"$@"`) + **P2** (`log_* "TEST"/"GUI"/"SEC"`) | Processo Esterno / Logging | `validate_path_security`, `verify_module_integrity`, `exec bash` |
-| **DF-081** | `CORE_SETUP_CLI_PARSE` (`--vault` / `--version` / `--help`) | **DS6** (`docs/help.txt`), `SCRIPT_*`, `vault_console` (**E5**) | Data Store / RAM / Entità Esterna | Testo help (colorato con `sed`), stringa versione o interazione console Vault | Stampa metadata/help o avvio console Vault | **E1** (`stdout` / `stderr` su file mancante), **E5** (`vault_console`) + **P2** (`log_error "SECURITY"`) | Entità Esterna / Processo | `printf`, `sed`/`cat`, `vault_console` |
-| **DF-082** | `CORE_SETUP_CLI_PARSE` (Provider Persist) | `PROVIDER_CLI` o **DS1** (`provider`) | RAM / Data Store | Nome provider attivo | Risoluzione provider attivo, scrittura atomica su file `provider`, rimozione vecchio `provider-url`, caricamento modulo | **DS1** (`provider`), `PROVIDER` -> `load_provider_module` -> `MODELS_FILE` + **P2** (`log_error "PROVIDER"`) | Data Store / Processo | `atomic_write`, `rm -f provider-url`, `load_provider_module`, `sync_models_file_path` |
-| **DF-083** | `CORE_SETUP_NORM_FLAGS` (Policy & Scan) | `GROQ_API_KEY`, **E5** (`$PROVIDERS_DIR/*.sh`, `$LOCAL_PROVIDERS_DIR/*.sh`) | RAM / Entità Esterna | Chiave Groq (se API disabilitate), nomi file provider `vendor` e `local` | Scansione directory provider, deduplica e creazione lista separata da spazi | `SUPPORTED_PROVIDERS` (exported) + **P2** (`log_error "APIKEY"`) | Variabile RAM / Processo | Loop `for`, `basename`, `printf` |
-| **DF-084** | `CORE_SETUP_NORM_FLAGS` (`--*-raw`) | `_supported_providers_arr[]` o **DS2** (`$MODELS_FILE`) | RAM / Data Store | Elenco provider o modelli normalizzati | Stampa grezza riga per riga per integrazione script/UI | **E1** (`stdout`) | Entità Esterna | `_normalize_model_name`, `printf '%s\n'` |
-| **DF-085** | `CORE_SETUP_ACTIONS` (`--list-providers`, `--list-models`) | `$PROVIDERS_DIR/*.sh`, `$LOCAL_PROVIDERS_DIR/*.sh` o `list_models_cli` | Entità Esterna / Processo | Nomi provider (`builtin`/`vendor`/`local`) o elenco modelli | Formattazione elenco leggibile per utente | **E1** (`stderr` per provider, `stdout` via `list_models_cli`) | Entità Esterna | `basename`, `printf >&2` |
-| **DF-086** | `CORE_SETUP_ACTIONS` (`--set-default`) | `$SET_DEFAULT_MODEL`, `$PROVIDER` | RAM | Nome modello di default | Scrittura atomica del modello di default per il provider attivo | **DS1** (`model.<provider>`) + **P2** (`log_info_user`/`log_error "MODEL"`) | Data Store / Processo | `atomic_write`, `chmod 600` |
-| **DF-087** | `CORE_SETUP_ACTIONS` (`RUN_SUITE`) | **E5** (`run-all-tests.sh`), `NO_COLOR`, `DRY_RUN`, `ARGS[]` | Entità Esterna / RAM | Flag contesto e argomenti | Verifica integrità e lancio test suite | **E5** (`exec bash "$suite_script"`) + **P2** (`log_info`/`log_error "TEST"/"SEC"`) | Processo Esterno / Logging | `verify_module_integrity`, `exec bash` |
-| **DF-088** | `CORE_SETUP_ACTIONS` (`--install-extras`) | **E4** (`$INSTALL_EXTRAS_SRC` o `$LEGACY_EXTRAS_DIR`) | Entità Esterna | Albero file moduli extras e `manifest.sha256` | Copia ricorsiva, applicazione permessi minimi (`700`/`600`) e verifica hash di tutti i moduli | **DS6** (`$CANONICAL_EXTRAS_DIR`) + **P2** (`log_info_user`/`log_warn`/`log_error "EXTRAS"`) | Data Store / Processo | `cp -R`, `find ... chmod`, `verify_module_integrity` |
-| **DF-089** | `CORE_PROVIDER_PRO_LOAD` (Interattivo) | `SUPPORTED_PROVIDERS`, **DS1** (`provider`), **E1** (`stdin`: `$sel`) | RAM / Data Store / Entità Esterna | Lista provider e scelta numerica/testuale utente | Stampa menu su `stderr`, lettura scelta, persistenza atomica su `provider`, resolve URL e load modulo | **E1** (`stderr`), **DS1** (`provider`), `PROVIDER` + **P2** (`log_info_user`/`log_error "PROVIDER"`) | Entità Esterna / Data Store / Processo | `read -r sel`, `trim_space`, `atomic_write`, `load_provider_module` |
-| **DF-090** | `CORE_PROVIDER_PRO_LOAD` (Groq URL) | Stringa URL Groq embedded | Memoria | `"https://api.groq.com/openai/v1/chat/completions"` | Persistenza URL Groq se assente | **DS1** (`provider-url`) | Data Store | `write_provider_url_if_missing` |
-| **DF-091** | `CORE_PROVIDER_SHOW` (`--show-config`) | `SCRIPT_*`, `PROVIDER`, `FINAL_MODEL`, `TEMPERATURE`, `MAX_TOKENS`, `OUTPUT_MODE`, `THRESHOLD` | RAM | Parametri attivi post-`load_local_config` e `resolve_model` | Formattazione riepilogo configurazione corrente | **E1** (`stdout`) | Entità Esterna | `load_local_config`, `resolve_model`, `printf` |
-| **DF-092** | `CORE_PROVIDER_SHOW` (`--diagnostics`) | Percorsi `BASH4LLM_*`, `ALLOWED_MODELS`, **DS6** (`manifest.sha256`), **DS5** (Vault), **E3** (TLS endpoint via `diagnose_tls_connection`) | RAM / Data Store / Entità Esterna | Conteggio modelli, righe manifest, stato OpenSSL/PBKDF2/Vault, esito handshake TLS | Raccolta e stampa report diagnostico di sistema | **E1** (`stdout`) | Entità Esterna | `wc -l`, `grep -c`, `vault_exists`, `diagnose_tls_connection`, `printf` |
-| **DF-093** | `CORE_PROVIDER_PROMPT_ASSEMBLY` (Refresh) | `PROVIDER`, `MODELS_FILE`, **E3** (API `/models`) | RAM / Entità Esterna | Chiave API + lista modelli remota | Risoluzione URL, acquisizione chiave API e aggiornamento catalogo modelli (`--refresh-models` o file vuoto) | **DS2** (`$MODELS_FILE`) + **P2** (`log_error "APIKEY"`) | Data Store / Processo | `resolve_provider_url`, `ensure_api_key_for_provider`, `refresh_models_dispatch` |
-| **DF-094** | `rotate_history` | **DS4** (`$BASH4LLM_HISTORY_DIR/*`), **E2** (`date +%s`) | Data Store / Entità Esterna | Elenco file history con `mtime` e dimensione byte | Calcolo età file vs `BASH4LLM_HISTORY_KEEP_DAYS`, ordinamento per `mtime` ed eliminazione eccedenze (`keep_days`, `max_bytes`, `max_files`) | **DS4** (rimozione file obsoleti sotto `HISTORY_LOCK`) | Data Store | `find -print0`, `_file_mtime`, `file_size`, `sort -t'\|'`, `lock_exec ... rm -f` |
-| **DF-095** | `save_to_history` | `$content` (parametro), **E2** (`date`) | Memoria / Entità Esterna | Testo output da archiviare e timestamp | Allocazione temp in history dir, scrittura testo e spostamento atomico sotto `HISTORY_LOCK` | **DS4** (`<ts>-groq-output-<pid>.txt`) | Data Store | `_tmpf`, `printf > "$tmpf"`, `lock_exec ... mv -f`, `chmod 600` |
-| **DF-096** | `save_to_history` (UI & log) | **DS4** (`$dest`), `file_size`, **E2** (`date -u`) | Data Store / Entità Esterna | JSON stato salvataggio (`saved`, `path`, `basename`, `ts`, `size_bytes`) | Costruzione JSON metadati salvataggio, eventuale rotazione history e logging | **DS3** (`last_history.json`) + **P2** (`log_info "HISTORY_SAVE"`, `log_warn "UI_STATE"`, `log_error "HISTORYFAIL"`) | Data Store / Processo | `jq -c -n`, `ui_state_write`, `rotate_history` |
-| **DF-097** | `manifest_create` / `_locked_manifest_create` | `$manifest` (path destinazione) | Memoria / Chiamante | JSON iniziale vuoto `{"parts":[]}` | Scrittura atomica JSON manifest e relativa copia codificata Base64 sotto `${manifest}.lock` | `$manifest` e `${manifest}.b64` (FS / **DS7**) | Data Store (FS) | `lock_exec`, `mktemp`, `printf`, `base64`, `mv -f` |
-| **DF-098** | `manifest_add_part` / `_locked_manifest_add_part` | `$file_path` (FS), `$name`, `$mime`, `$manifest` | Data Store (FS) / RAM | Contenuto file allegato + metadati parte (`name`, `type`) | Encoding Base64 del file parte, decodifica manifest esistente, aggiunta oggetto in `.parts[]` via `jq`, aggiornamento manifest + `.b64` | `parts-<file>.<ts>.b64`, `$manifest`, `${manifest}.b64` + **P2** (`log_info "MANIFEST_ADD"`, `log_error`) | Data Store / Processo | `b64encode`, `base64 ${B64_DECODE_OPT}`, `jq '.parts += ...'`, `lock_exec` |
-| **DF-099** | `manifest_read` | `$manifest` o `${manifest}.b64` | Data Store (FS) | Contenuto manifest JSON (grezzo o Base64) | Lettura diretta o decodifica Base64 | Chiamante (`stdout`) | Memoria / Pipe | `cat`, `b64decode` |
-| **DF-100** | `anonymize_thread_id` | `$raw_id` (da CLI/env `THREAD_ID`, `DELETE_THREAD_ID`, `RENAME_THREAD_ID`) | Memoria / Chiamante | Identificativo thread in chiaro (PII potenziale) | Hashing crittografico (SHA-256 o MD5 fallback, idempotente su 64 hex) e filtro whitelist hex | `SAFE_THREAD_ID` (exported) + **P2** (`log_error "SEC"` se hash assente/vuoto) | Variabile RAM / Processo | `openssl dgst` / `sha256sum` / `shasum` / `md5`, parameter expansion |
-| **DF-101** | `execute_isolated_hook` (run) | **E5** (`$BASH4LLM_EXTRAS_DIR/hooks/${module_name}.sh`), `$@` | Entità Esterna / RAM | Codice sorgente hook e parametri invocazione (`pre`/`post`, status, HTTP code) | Verifica path & SHA-256; esecuzione in subshell con chiusura FD 3 e rimozione env API keys | `$hook_out` (RAM) + **P2** (`log_error "SEC"`) | Variabile RAM / Processo | `validate_path_security`, `verify_module_integrity`, `exec 3>&-`, `unset`, `. "$hook_file"` |
-| **DF-102** | `execute_isolated_hook` (import) | `$hook_out` (stdout della subshell hook) | Variabile RAM | Righe `KEY=VAL` emesse dall'hook | Parsing whitelist `Zero-Eval` tramite regex rigide (Base64 / numeri / token) | `BASH4LLM_RATE_LIMIT`, `FALLBACK_PAYLOAD`, `TRANSFORMED_PAYLOAD`, `BASH4LLM_AUTH_TOKEN` (exported) | Variabili RAM | `while read`, `[[ =~ ]]`, `export` |
-| **DF-103** | `_get_file_signature` / `getfile_signature` | File `$path` | Data Store (FS) | Contenuto file e metadati inode (`dev`, `inode`, `size`, `ctime`, `mtime`, `uid`, `gid`, `mode`) | Calcolo digest SHA-256 (`_secure_hash_sha256` o `sha256sum`) ed estrazione attributi `stat` | Chiamante (`stdout`: stringa delimitata da `\|`) | Memoria / Pipe | `_secure_hash_sha256`/`sha256sum`, `stat`, `read`, `printf` |
-| **DF-104** | `_locked_history_save` | `$src`, `$dst` | Data Store (Temp) | File temporaneo output history | Spostamento atomico su destinazione e permessi `600` | **DS4** (`$dst`) | Data Store | `mv -f`, `chmod 600` |
-| **DF-105** | `check_local_rate_limit` | `BASH4LLM_RATE_LIMIT`, `BASH4LLM_AUTH_TOKEN`, `SAFE_THREAD_ID`, **DS7** (`$BASH4LLM_RATES_DIR/$tid/*`) | RAM / Data Store (Temp) | Token bypass, limite, file timestamp richieste ultimi 30s | Rimozione file scaduti (`mtime < now-30`), conteggio transazioni attive e creazione marcatore transazione | **DS7** (`${rate_dir}/${now}_${RANDOM}`) + **P2** (`log_info`/`log_error "RATE"`) | Data Store (Temp) / Processo | `_file_mtime`, `find \| wc -l`, `: > "$tx_file"`, `chmod 600` |
-| **DF-106** | `make_tmpdir` / `_tmpf` | `$mode`, `$base`, `$prefix`, `BASH4LLM_TMPDIR` | Memoria / RAM | Richiesta allocazione file o directory temporanea sicura | Verifica `BASH4LLM_TMPDIR` (no symlink) e creazione sotto `TMP_LOCK` / `umask 077` | **DS7** (nuovo file/dir temp), path su `stdout` + **P2** (`log_error "TMP"`) | Data Store (Temp) / Pipe / Processo | `lock_exec "$TMP_LOCK"`, `mktemp` / `mktemp -d`, `chmod 600/700` |
-| **DF-107** | `thread_now_ts` / `thread_messages_tmp_path` | **E2** (`date -u`), `$tid`, `RUN_TMPDIR` | Entità Esterna / RAM | Timestamp UTC ISO-8601 o percorso JSON messaggi thread | Formattazione timestamp o derivazione path temporaneo | Chiamante (`stdout`) | Memoria / Pipe | `date -u`, `ensure_run_tmpdir`, `printf` |
-| **DF-108** | `thread_sanitize_cmd` | `$cmd` (comando CLI eseguito) | Memoria / Chiamante | Stringa comando originale | Rimozione assegnazioni `VAR=val`, oscuramento `token\|key\|secret` -> `[REDACTED]` e troncamento a 256 char | Chiamante (`stdout`) | Memoria / Pipe | `sed -E`, `cut -c1-256` |
-| **DF-109** | `_update_thread_index` | `$tid`, **DS3** (`ui_state/threads/index.json`) | RAM / Data Store | ID thread e array JSON `.threads[]` esistente | Controllo presenza `$tid` e accodamento in `.threads` tramite `jq` | **DS7** (`uiidx.*`) -> **DS3** (`ui_state/threads/index.json`) | Data Store | `jq`, `ui_state_write` |
-| **DF-110** | `thread_delete_core` / `_thread_delete_locked` | `$tid`, **DS4** (`${tid}.ndjson`), **DS3** (`threads/${tid}.json`, `threads/index.json`) | RAM / Data Store | ID thread da eliminare e indice JSON | Rimozione file NDJSON, lock concorrenza, metadati, invalidazione cache e rimozione `$tid` da `index.json` sotto `HISTORY_LOCK` | **DS3** (`threads/index.json` aggiornato), **DS4** (file rimossi) + **P2** (`log_info`/`log_error "THREAD"`) | Data Store / Processo | `lock_exec "$HISTORY_LOCK"`, `rm -f`, `jq ".threads - [$tid]"`, `thread_cache_invalidate` |
-| **DF-111** | `thread_rename_core` / `_thread_rename_locked` | `$tid`, `$title`, **DS4** (`${tid}.ndjson`), **DS3** (`threads/${tid}.json`) | RAM / Data Store | Nuovo titolo, conteggio righe e ultimo `.ts` del thread | Pulizia titolo, estrazione statistiche da `.ndjson` e aggiornamento/creazione JSON metadati sotto `HISTORY_LOCK` | **DS7** (`meta_ren.*`) -> **DS3** (`ui_state/threads/${tid}.json`) + **P2** (`log_info`/`log_error "THREAD"`) | Data Store / Processo | `tr`, `awk`, `wc -l`, `tail -n 1`, `jq`, `lock_exec`, `mv -f` |
-| **DF-112** | `acquire_thread_lock` / `release_thread_lock` | `THREAD_ID`, **DS7** (`${tid}.ndjson.concurrency.lock`) | RAM / Data Store | Lock esclusivo su FD 8 | Acquisizione non-bloccante (`flock -x -n 8`) e rilascio a fine transazione | **DS7** (`*.concurrency.lock`), FD 8 + **P2** (`log_error "THREAD"/"SEC"`) | Data Store / Processo | `exec 8>"$lockfile"`, `flock -x -n 8`, `exec 8>&-` |
-| **DF-113** | `thread_read_window` / `_thread_read_window_locked` (estrazione) | **DS4** (`threads/${tid}.ndjson`), `$n` (dimensione finestra) | Data Store / RAM | Ultime `$n` righe NDJSON della conversazione | Lettura `tail -n "$n"` sotto lock file e trasformazione resiliente in singolo passaggio `jq` (`try fromjson`) in `{messages:[{role,content}]}` | **DS7** (`thread.read.*` -> `$out` / `BUILD_MESSAGES_FILE`) | Data Store (Temp) | `lock_exec`, `tail -n`, `jq -s -R -c`, `mv -f` |
-| **DF-114** | `thread_read_window` (UI & log) | **DS4** (`threads/${tid}.ndjson`), `$out` | Data Store | Conteggio righe, ultimo `.ts`, stato/dimensione finestra letta | Aggiornamento metadati thread e stampa diagnostica in `DEBUG=1` | **DS3** (`ui_state/threads/${tid}.json`), **E1** (`stderr` `printf 'DEBUG:'`), **P2** (`log_error "THREAD"`, `log_warn "UI_STATE"`) | Data Store / Entità Esterna / Processo | `wc -l`, `tail -n 1`, `jq -c -n`, `ui_state_write` |
-| **DF-115** | `thread_append` (dedup & scrittura) | `$tid`, `$role`, `$content`, `$meta_json`, **E2** (`date`) | RAM / Entità Esterna | Ruolo, testo messaggio, metadati JSON, timestamp e `message_id` (hash SHA-256 se assente) | Creazione lockdir di deduplicazione (`owner.pid`/`owner.ts`), serializzazione riga NDJSON via `jq -c -n`, controllo duplicati e append sotto lock (`flock` FD 200 o `fallback.lockdir`) | **DS7** (`thread-msg-*.lockdir/owner.*`), **DS4** (`threads/${tid}.ndjson`) | Data Store | `sha256sum`/`openssl`, `mkdir`, `jq -c -n`, `grep -F -q`, `printf >> "$thread_file"` |
-| **DF-116** | `thread_append` (UI & log) | **DS4** (`threads/${tid}.ndjson`), **DS3** (`ui_state/threads/${tid}.json`) | Data Store | Conteggio messaggi, ultimo `.ts` e titolo esistente (o primi 35 char del 1° messaggio utente) | Aggiornamento metadati thread e indice globale thread | **DS3** (`ui_state/threads/${tid}.json`, `index.json`) + **P2** (`log_* "THREAD"`, `log_warn "UI_STATE"`) | Data Store / Processo | `wc -l`, `tail`, `jq`, `cut -c 1-35`, `ui_state_write`, `lock_exec ... _update_thread_index` |
-| **DF-117** | `_thread_hash` / `thread_cache_key` | `$tid`, `$params` | Memoria / Chiamante | ID thread e parametri finestra | Hashing parametri (SHA-256 o Base64) e composizione chiave `<tid>\|<hash>` | Chiamante (`stdout`) | Memoria / Pipe | `sha256sum`/`openssl`/`base64`, `printf` |
-| **DF-118** | `thread_cache_get` | **DS4** (`thread_cache/${key}.cache`), **E2** (`date +%s`) | Data Store / Entità Esterna | Timestamp scadenza (riga 1) e payload finestra cached (righe 2+) | Verifica TTL (`now < ts`); se valido estrae payload, se scaduto elimina file | `$out` (**DS7**) o `stdout` | Data Store / Pipe | `read -r ts`, `tail -n +2`, `rm -f` |
-| **DF-119** | `thread_cache_set` / `_invalidate` | `$tid`, `$params`, `$ttl`, `$infile` o `stdin` | RAM / Data Store / Pipe | Payload finestra conversazione + scadenza `now + ttl` | Scrittura scadenza + payload in temp e spostamento atomico su cache; o cancellazione file cache | **DS4** (`thread_cache/${key}.cache`) | Data Store | `_tmpf`, `cat`, `mv -f` / `rm -f` |
-| **DF-120** | `CORE_SETUP_SESSION_ENGINE` | **E5** (`$BASH4LLM_EXTRAS_DIR/session/session-engine.sh`) | Entità Esterna | Codice sorgente modulo Session Engine avanzato | Verifica integrità SHA-256 e sintassi; sourcing in RAM (`session_engine_build_window`, `_append`, `_enabled`) | Funzioni Session Engine in RAM + **P2** (`log_info`/`log_warn "SESSION"`) | Memoria / Processo | `verify_module_integrity`, `bash -n`, `. "$_engine_path"` |
-| **DF-121** | `CORE_SETUP_CLI_PARSE` & `INPUT_HELPERS` (Anonimizzazione) | `THREAD_ID`, `DELETE_THREAD_ID`, `RENAME_THREAD_ID` (da CLI/env) | Variabili RAM | ID thread raw forniti dall'utente | Invocazione `anonymize_thread_id` prima di qualsiasi accesso su disco | `THREAD_ID`, `DELETE_THREAD_ID`, `RENAME_THREAD_ID` (sovrascritti con `SAFE_THREAD_ID`) | Variabili RAM | `anonymize_thread_id` |
-| **DF-122** | `CORE_SETUP_ACTIONS` (`--delete-thread` / `--rename-thread`) | `DELETE_THREAD_ID`, `RENAME_THREAD_ID`, `RENAME_TITLE` | Variabili RAM | ID anonimizzato ed eventuale nuovo titolo | Delega alle funzioni core di cancellazione/rinomina | **P5** (`thread_delete_core`, `thread_rename_core`) + **P2** (`log_error "THREAD"`) | Processo / Logging | Chiamate funzione |
-| **DF-123** | `CORE_SETUP_ACTIONS` (`--init-thread`) | `THREAD_ID` | Variabile RAM | ID thread anonimizzato | Creazione file NDJSON vuoto, creazione metadati iniziali (`Thread <id:0:8>`) e registrazione indice | **DS4** (`threads/${THREAD_ID}.ndjson`), **DS3** (`threads/${THREAD_ID}.json`, `index.json`) + **P2** (`log_info_user`/`log_error "THREAD"`) | Data Store / Processo | `: >`, `jq -c -n`, `ui_state_write`, `lock_exec ... _update_thread_index` |
-| **DF-124** | `PRECORE_RUN_RUNTIME_GLOBALS` | **E2** (Env `ALLOW_API_CALLS`, `DRY_RUN`, `DEBUG`, variabili runtime) | Entità Esterna | Default parametri runtime e stringhe booleane env | Inizializzazione default, normalizzazione env in `0`/`1`, creazione `RUN_TMPDIR` | Variabili globali (`CONTENT`, `TEMPERATURE`, `MAX_TOKENS`, `CURL_BASE_OPTS`, ecc.) + **P2** (`log_error "TMP"`) | Variabili RAM / Processo | Parameter expansion, `_normalize_bool_env`, `ensure_run_tmpdir` |
-| **DF-125** | `_exec_curl_secure` (setup) | `$api_key`, `$payload_file`, `$url`, `$method` | Memoria / Data Store (**DS7**) | Chiave API (Bearer/header custom), percorso payload e URL endpoint | Scrittura header sensibili su file temp `0600` (zero segreti in `argv`) e costruzione vettore comando `curl` | **DS7** (`$hdr_file` `curl_hdr`), array `cmd[]` (RAM) | Data Store (Temp) / RAM | `_tmpf`, `printf > "$hdr_file"`, `chmod 600` |
-| **DF-126** | `_exec_curl_secure` (exec) | `cmd[]`, **DS7** (`$hdr_file`, `$payload_file`), **E3** (API remota) | RAM / Data Store / Entità Esterna | Richiesta HTTP e corpo risposta / errori `curl` / HTTP code | Esecuzione `curl` e redirezione output/errori; cancellazione immediata `$hdr_file` | `$out_file` (**DS7**) o `stdout` (streaming); `$err_file` (**DS7**); `stdout` (`-w "%{http_code}"`) | Data Store / Pipe / Entità Esterna | `"${cmd[@]}" < /dev/null`, `rm -f "$hdr_file"` |
-| **DF-127** | `CORE_PROVIDER_PROMPT_ASSEMBLY` (`stdin`) | **E1** (`stdin` non-TTY) | Entità Esterna | Testo prompt grezzo oppure JSON `{"api_key", "prompt", "json_input"}` | Lettura `stdin_buffer`; se JSON con `api_key`, estrazione via `jq`, export chiavi e sovrascrittura buffer RAM | `<PROV>_API_KEY`, `BASH4LLM_API_KEY`, `GROQ_API_KEY`, `JSON_INPUT`, `CONTENT`, `STDIN_CONTENT` | Variabili RAM (exported) | `cat -`, `jq -e/-r/-c`, `export` |
-| **DF-128** | `collect_input_from_files` | `FILE_INPUTS[]` (**E4** file `-f`) | Entità Esterna / FS | Contenuto testuale dei file in input | Validazione anti-binario (`validate_file_input`) e concatenazione con separatore `--- FILE: ... ---` | Chiamante (`stdout`) + **P2** (`log_error "SECURITY"/"FILE"`) | Memoria / Pipe / Processo | `validate_file_input`, `cat "$f"`, `printf` |
-| **DF-129** | `expand_args_to_content` | `ARGS[]` (stringhe o percorsi file **E4**) | RAM / Entità Esterna | Testo argomenti CLI o contenuto file referenziati | Se file leggibile: validazione e lettura; altrimenti unione testuale con `\n\n` | Chiamante (`stdout`) + **P2** (`log_error "SECURITY"`) | Memoria / Pipe / Processo | `file_readable`, `validate_file_input`, `cat "$a"` |
-| **DF-130** | `assemble_content` | `CONTENT`, `JSON_INPUT`, `FILE_INPUTS[]`, `TEMPLATE` (**DS6**), `STDIN_CONTENT`, `ARGS[]` | RAM / Data Store / Entità Esterna | Testo template (`{{CONTENT}}`) e contenuti raccolti da file/`stdin`/`ARGS` | Risoluzione per priorità e sostituzione placeholder `{{CONTENT}}` via `awk` (su temp in `RUN_TMPDIR`) | `CONTENT` (RAM), **DS7** (`$tmp_tmpl` -> `.final`, poi rimosso) | Variabile RAM / Data Store | `collect_input_from_files`, `expand_args_to_content`, `cat`, `awk gsub` |
-| **DF-131** | `CORE_PROVIDER_PROMPT_ASSEMBLY` (check) | `PROVIDER`, `CONTENT`, `JSON_INPUT`, `BATCH_FILE` | Variabili RAM | Stato prompt vuoto o conferma impostazione provider interattiva | Segnalazione fine impostazione provider o errore prompt mancante | **P2** (`log_info_user "PROVIDER"`, `log_error "PROMPT"`) | Processo (Logging) | Chiamate funzione |
-| **DF-132** | `build_payload_from_vars` / `buildpayload_groq` (messaggi) | `JSON_INPUT`, `MESSAGES_JSON`, **DS7** (`BUILD_MESSAGES_FILE`), `CONTENT`, `SYSTEM_PROMPT`, `MODEL` | RAM / Data Store | Messaggi storici, prompt utente, system prompt, modello | Validazione `TEMPERATURE`/`MAX_TOKENS`, costruzione array JSON `messages[]` per priorità, eventuale prepending `system` e fallback `MODEL` | `VALID_MESSAGES_JSON`, `MODEL` + **P2** (`log_warn "ARGS"/"PAYLOAD"`, `log_info "PAYLOAD"`, `log_error "PROVIDER"`) | Variabili RAM / Processo | `jq -c/-r/-n`, `is_valid_json_*` |
-| **DF-133** | `buildpayload_groq` (staging) | `VALID_MESSAGES_JSON`, `MODEL`, `STREAM_MODE`, `TEMPERATURE`, `MAX_TOKENS` | Variabili RAM | Oggetto JSON completo richiesta LLM | Serializzazione JSON su temp e codifica Base64 tramite `stage_b64` | **DS7** (`$tmp_payload` -> `${tmp_payload}.b64` -> `PAYLOAD` exported) | Data Store (Temp) / RAM | `jq -n > "$tmp_payload"`, `stage_b64`, `export PAYLOAD` |
-| **DF-134** | `buildpayload_groq` (debug/error) | **DS7** (`$tmp_payload`) | Data Store (Temp) | Dimensione byte e primi 2000 caratteri del payload JSON | Stampa anteprima payload in `DEBUG=1` o logging errori di costruzione | **E1** (`stderr`: `head -c 2000`) + **P2** (`log_info`/`log_warn`/`log_error "PAYLOAD"`) | Entità Esterna / Processo | `wc -c`, `head -c 2000 >&2`, chiamate `log_*` |
-| **DF-135** | `call_api_once` / `call_api_groq` (pre-call) | `DRY_RUN`, `BASH4LLM_PROVIDER_URL`, `GROQ_API_KEY`, **DS7** (`$PAYLOAD`) | RAM / Data Store | Payload codificato `.b64` o JSON grezzo, URL e API key | Verifica policy rete; in `DRY_RUN` mostra head payload; altrimenti decodifica `.b64` su file temp | **DS7** (`$payload_dec`) + **P2** (`log_info "DRYRUN"/"CURL"`, `log_error "NETWORK"/"CALL"/"B64DECODE"/"PROVIDER"`) | Data Store (Temp) / Processo | `enforce_network_policy`, `show_payload_head`, `b64decode` |
-| **DF-136** | `call_api_groq` (HTTP POST) | **DS7** (`$payload_dec`), `BASH4LLM_PROVIDER_URL`, `GROQ_API_KEY`, **E3** (API remota) | Data Store / RAM / Entità Esterna | Payload JSON, risposta HTTP e status code | Invio POST sincrono via `_exec_curl_secure`, salvataggio risposta su `RESP` o errori su `ERRF` | `http_code` (RAM), **DS7** (`$tmp_resp` -> `$RESP`, `$tmp_err` -> `$ERRF`) + **P2** (`log_error "CURL"/"API"`) | RAM / Data Store / Processo | `_exec_curl_secure "POST"`, `cat >> "$ERRF"`, `mv -f` |
-| **DF-137** | `call_api_streaming` | `THREAD_ID`, `DRY_RUN`, **DS7** (`$PAYLOAD`) | RAM / Data Store | Contesto thread e payload richiesta | Acquisizione lock thread, check rate limit, trap `INT` e dispatch verso streaming provider | **E1** (`stderr` su `INT`), **P5/P3** (`acquire_thread_lock`, `check_local_rate_limit`), **P2** (`log_info "DRYRUN"`) | Entità Esterna / Processo | `acquire_thread_lock`, `check_local_rate_limit`, `trap`, `call_provider` |
-| **DF-138** | `call_api_streaming_groq` (check & decode) | `GROQ_API_KEY`, `BASH4LLM_PROVIDER_URL`, **DS7** (`$PAYLOAD`) | RAM / Data Store | API Key, URL endpoint e payload `.b64`/JSON | Verifica policy rete e chiave; su payload vuoto scrive JSON diagnostico su `RESP`; decodifica `.b64` | **DS7** (`$RESP` diagnostico, `$decoded_payload`) + **P2** (`log_info "DRYRUN"`, `log_error "NETWORK"/"APIKEY"/"CALL_STREAM"/"B64DECODE"`) | Data Store / Processo | `enforce_network_policy`, `jq -c -n > "$RESP"`, `b64decode` |
-| **DF-139** | `call_api_streaming_groq` (pipeline SSE) | **DS7** (`$send_payload`), `api_key`, `provider_url`, **E3** (API SSE remota) | Data Store / RAM / Entità Esterna | Stream Event-Source (`data: {...}`) o JSON errore API | Pipeline unbuffered: `_exec_curl_secure` -> copia grezza su `$resp_raw` -> estrazione token `.delta.content` via `jq -j` in tempo reale | **E1** (`stdout` token in streaming; `stderr` newline iniziale), **DS7** (`$resp_raw`, `$curl_err_log`) | Entità Esterna / Data Store | `_exec_curl_secure ... 1 \| tee "$resp_raw" \| jq --unbuffered -j -R` |
-| **DF-140** | `call_api_streaming_groq` (ricostruzione & UI) | **DS7** (`$resp_raw`) | Data Store (Temp) | Righe SSE grezze (`data: ...`) | Filtraggio righe JSON valide, aggregazione chunk in JSON `chat.completion` sintetico su `RESP` e scrittura telemetria API | **DS7** (`$resp_lines` -> `$resp_valid` -> `$resp_chunks` -> `$RESP`), **DS3** (`last_api.json`) + **P2** (`log_error "CURL"`, `log_warn "UI_STATE"`) | Data Store / Processo | `grep`, `sed`, `jq -e`, `jq -s`, `jq -c`, `ui_state_write` |
-| **DF-141** | `perform_request_once` (hook & pre-check) | `THREAD_ID`, `$@`, **E5** (`hook.sh` via `execute_isolated_hook`) | RAM / Entità Esterna | Argomenti CLI e contesto esecuzione | Lock thread, esecuzione hook `pre`, verifica rate limit locale | **P5/P3**, **P2** (`log_warn "HOOK"`) | Processo / Logging | `acquire_thread_lock`, `execute_isolated_hook "pre"`, `check_local_rate_limit` |
-| **DF-142** | `perform_request_once` (retry & validazione) | `call_api_once`, **DS7** (`$RESP`), `CONTENT` (se `DRY_RUN`), `VALIDATE_SML`, `VALIDATE_REGEX` | Processo / Data Store / RAM | Testo estratto da risposta (o `$CONTENT` in dry-run) | Ciclo retry (`MAX_RETRIES`), estrazione testo, validazione sintassi SML/ERE, aggiornamento fallback `last_api.json` | `$text` (RAM), **DS3** (`last_api.json`), **E1** (`stderr` su `INT`) + **P2** (`log_* "SYNTAX_VAL"/"DRYRUN"/"UI_STATE"`) | RAM / Data Store / Entità Esterna / Processo | `extract_text_from_resp`, `validate_response_syntax`, `jq`, `ui_state_write` |
-| **DF-143** | `perform_request_once` (errori & post-hook) | **DS7** (`$RESP`), **E5** (`hook.sh`: `TRANSFORMED_PAYLOAD` / `FALLBACK_PAYLOAD`) | Data Store / Entità Esterna | Messaggi errore API, campi `BASH4LLM_EDGE_*`, payload Base64 trasformati/fallback | Gestione errori/edge case, esecuzione hook `post` (`SUCCESS`/`ERROR`), decodifica Base64 `TRANSFORMED_PAYLOAD` o `FALLBACK_PAYLOAD` | `$text` (RAM), **E1** (`stderr` diagnostica edge/head), **P2** (`log_* "API"/"CURL"/"REQUEST"`) | RAM / Entità Esterna / Processo | `extract_api_error`, `detect_empty_edge_case`, `execute_isolated_hook "post"`, `b64decode`, `head -n 50` |
-| **DF-144** | `perform_request_once` (uscita) | `$OUTPUT_MODE`, `$text` | Variabili RAM | Testo finale della risposta (o fallback) | Invio a formattazione/salvataggio e stampa promemoria chiave API | **P8** (`finalize_and_output`, `print_persistence_reminder`) | Processo | Chiamate funzione |
-| **DF-145** | `extract_text_from_resp` | **DS7** (`$RESP`) | Data Store (Temp) | JSON risposta provider (chat, completion, output_text o scalari) | Copia sicura su `$tmp_copy`, validazione JSON (skip `diagnostic:true`) ed estrazione testo | Chiamante (`stdout`), **DS7** (`$tmp_copy`) + **P2** (`log_error`/`log_warn "EXTRACT"`) | Memoria / Pipe / Data Store / Processo | `cp -f`, `is_valid_json_file`, `jq -e/-r` |
-| **DF-146** | `extract_api_error` | **DS7** (`$RESP`) | Data Store (Temp) | JSON errore (`.error.message` / `.choices[]`) o testo grezzo | Estrazione prima riga di errore disponibile | Chiamante (`stdout`) | Memoria / Pipe | `jq -r`, `head -n1`, `awk` |
-| **DF-147** | `detect_empty_edge_case` | **DS7** (`$RESP`) | Data Store (Temp) | Campi `.choices[0].message.content`, `finish_reason`, `completion_tokens`, `req_id` | Copia su `$tmp_copy` ed estrazione metriche edge case in variabili globali | `BASH4LLM_EDGE_EMPTY`, `_REQ_ID`, `_FINISH_REASON`, `_COMPLETION_TOKENS` | Variabili RAM | `cp -f`, `jq -r` |
-| **DF-148** | `validate_response_syntax` | `$text`, `VALIDATE_SML`, `VALIDATE_REGEX` | Variabili RAM | Testo risposta LLM e pattern attesi | Controllo marcatori SML v2.0 ed espressione regolare POSIX ERE | Esito validazione (verso `perform_request_once`) | Processo | `printf \| grep -q` / `grep -qE` |
-| **DF-149** | `finalize_and_output` (sanitizzazione & stdout) | `$text`, **DS7** (`$RESP`), **E5** (`output-sanitizer.sh`) | RAM / Data Store / Entità Esterna | Testo risposta o JSON risposta | Sanitizzazione ANSI/controllo (via modulo verificato o `tr -dc` POSIX), copia `$RESP`, formattazione secondo `$mode` | **E1** (`stdout`: testo/raw/json/pretty; `stderr`: `\n` separatore) + **P2** (`log_error "RESP"`) | Entità Esterna / Processo | `verify_module_integrity`, `output-sanitizer.sh`, `tr -dc`, `jq .`, `cat`, `printf` |
-| **DF-150** | `finalize_and_output` (salvataggio file) | `$text`, `OUT_PATH`, `BASH4LLM_HISTORY_DIR`, `THRESHOLD`, `FORCE_SAVE_MODE` | Variabili RAM | Testo risposta (`len > THRESHOLD` o `FORCE_SAVE_MODE=save`) | Scrittura su file temp in `RUN_TMPDIR` e spostamento atomico sotto `HISTORY_LOCK` | **DS7** (`save.tmp`) -> **E4** (`$OUT_PATH`) o **DS4** (`<ts>-groq-output-<pid>.txt`) + **P2** (`log_error "TMP"`) | Data Store / Entità Esterna / Processo | `wc -c`, `_tmpf`, `printf > "$tmp_save"`, `lock_exec ... mv -f`, `chmod 600` |
-| **DF-151** | `CORE_PROVIDER_PIPELINE_EXEC` (`--batch` input) | **E4** (`$BATCH_FILE`), `THREAD_ID`, `THREAD_WINDOW`, **E5** (`session-engine.sh`) | Entità Esterna / RAM | Righe prompt dal file batch e finestra conversazione thread | Lettura riga per riga (skip commenti/vuote), caricamento finestra thread in `BUILD_MESSAGES_FILE` (fallback JSON con prompt se vuoto) | `$CONTENT`, **DS7** (`$BUILD_MESSAGES_FILE`) + **P2** (`log_error`/`log_warn "THREAD"`) | RAM / Data Store / Processo | `while read`, `session_engine_build_window` / `thread_read_window`, `jq -n` |
-| **DF-152** | `CORE_PROVIDER_PIPELINE_EXEC` (`--batch` exec) | `$CONTENT`, `BUILD_MESSAGES_FILE`, `PROVIDER`, `STREAM_MODE` | Variabili RAM / Data Store | Payload batch per singolo item | Costruzione payload, recupero API key, chiamata API (streaming/sync), stampa reminder e separatore batch | **E1** (`stdout` output + `\n----\n`), **P2** (`log_error "APIKEY"/"CALL"`) | Entità Esterna / Processo | `build_payload_from_vars`, `ensure_api_key_for_provider`, `call_api_streaming`/`perform_request_once` |
-| **DF-153** | `CORE_PROVIDER_PIPELINE_EXEC` (`--chat`) | `SCRIPTDIR`, `THREAD_ID`, `MODEL`, `TEMPERATURE`, **E5** (`chat/tui-repl.sh`) | RAM / Entità Esterna | Contesto sessione attivo e argomenti CLI | Verifica integrità `tui-repl.sh`, export contesto e sostituzione processo | **E5** (`exec bash "$tui_script" "$@"`) + **P2** (`log_info`/`log_error "CHAT"/"SEC"`) | Processo Esterno / Logging | `export BASH4LLM_*`, `verify_module_integrity`, `exec bash` |
-| **DF-154** | `CORE_PROVIDER_PIPELINE_EXEC` (Stream: finestra) | `THREAD_ID`, `THREAD_WINDOW`, **DS4** (`threads/${THREAD_ID}.ndjson`), **E5** (`session-engine.sh`) | RAM / Data Store / Entità Esterna | Storico messaggi thread fino a `THREAD_WINDOW` | Caricamento finestra conversazione via Session Engine o `thread_read_window` | **DS7** (`$BUILD_MESSAGES_FILE`) + **P2** (`log_warn`/`log_error "THREAD"`) | Data Store / Processo | `session_engine_build_window` / `thread_read_window` |
-| **DF-155** | `CORE_PROVIDER_PIPELINE_EXEC` (Stream: call) | `CONTENT`, `BUILD_MESSAGES_FILE`, `PROVIDER` | RAM / Data Store | Payload JSON richiesta streaming e API Key | Costruzione payload, check chiave API e avvio streaming SSE | **P7** (`call_api_streaming`) + **P2** (`log_info "DRY"/"STREAM"`, `log_error "APIKEY"/"STREAM"`) | Processo / Logging | `build_payload_from_vars`, `ensure_api_key_for_provider`, `call_api_streaming` |
-| **DF-156** | `CORE_PROVIDER_PIPELINE_EXEC` (Stream: append) | `THREAD_ID`, `CONTENT`, **DS7** (`$RESP`), `MODEL`, `$0 ${ARGS[*]}` | RAM / Data Store | Messaggio utente + `meta_cmd` sanificato; risposta assistente estratta e pulita + `MODEL` | Accodamento turni `user` e `assistant` su thread (se non `DRY_RUN`), stampa reminder e newline finale | **DS4** (`threads/${THREAD_ID}.ndjson`), **DS3** (via `session_engine_append`/`thread_append`), **E1** (`stdout`: `\n`) + **P2** (`log_warn "THREAD"`) | Data Store / Entità Esterna / Processo | `thread_sanitize_cmd`, `extract_text_from_resp`, `sed`, `jq -c -n`, `session_engine_append`/`thread_append` |
-| **DF-157** | `CORE_PROVIDER_PIPELINE_EXEC` (Classic: banner TTY) | `ARGS[]`, `CONTENT`, `MODEL`, `C_*` | Variabili RAM | Intestazione `You:`, prompt utente (o `"(using file contents)"`) e intestazione modello | Stampa intestazione conversazionale su terminale interattivo (se `text`/`raw` e non `QUIET`) | **E1** (`stderr`) | Entità Esterna | `is_tty_out`, `printf ... >&2` |
-| **DF-158** | `CORE_PROVIDER_PIPELINE_EXEC` (Classic: finestra) | `THREAD_ID`, `THREAD_WINDOW`, **DS4** (`threads/${THREAD_ID}.ndjson`), **E5** (`session-engine.sh`) | RAM / Data Store / Entità Esterna | Storico messaggi thread fino a `THREAD_WINDOW` | Caricamento finestra conversazione via Session Engine o `thread_read_window` | **DS7** (`$BUILD_MESSAGES_FILE`) + **P2** (`log_warn`/`log_error "THREAD"`) | Data Store / Processo | `session_engine_build_window` / `thread_read_window` |
-| **DF-159** | `CORE_PROVIDER_PIPELINE_EXEC` (Classic: call) | `CONTENT`, `BUILD_MESSAGES_FILE`, `PROVIDER`, `$@` | RAM / Data Store | Payload JSON richiesta classica e API Key | Costruzione payload, verifica API Key ed esecuzione richiesta con retry/output | **P7/P8** (`perform_request_once`) + **P2** (`log_info "DRY"`, `log_error "APIKEY"`) | Processo / Logging | `build_payload_from_vars`, `ensure_api_key_for_provider`, `perform_request_once` |
-| **DF-160** | `CORE_PROVIDER_PIPELINE_EXEC` (Classic: append OK) | `THREAD_ID`, `CONTENT`, **DS7** (`$RESP`), `MODEL`, `$0 ${ARGS[*]}` | RAM / Data Store | Messaggio utente + `meta_cmd` sanificato; risposta assistente estratta e pulita + `MODEL` | Accodamento turni `user` e `assistant` su thread (se `DRY_RUN=0`) | **DS4** (`threads/${THREAD_ID}.ndjson`), **DS3** (via `session_engine_append`/`thread_append`) + **P2** (`log_warn "THREAD"`) | Data Store / Processo | `thread_sanitize_cmd`, `extract_text_from_resp`, `sed`, `jq -c -n`, `session_engine_append`/`thread_append` |
-| **DF-161** | `CORE_PROVIDER_PIPELINE_EXEC` (Classic: append KO) | `THREAD_ID`, `CONTENT`, `$0 ${ARGS[*]}` | Variabili RAM | Solo messaggio utente + `meta_cmd` sanificato (in caso di errore richiesta) | Salvataggio del solo prompt utente nel thread (se `DRY_RUN=0`) | **DS4** (`threads/${THREAD_ID}.ndjson`), **DS3** (via `thread_append`) | Data Store | `thread_sanitize_cmd`, `jq -c -n`, `thread_append` |
-| **DF-162** | `cleanup_run_tmp_on_exit` (trigger `EXIT`) | **DS7** (`RUN_TMPDIR`, `*.lockdir`) | Data Store (Temp) | Directory temporanea di sessione e lock residui | Attivazione handler di uscita: ripristino `stty echo`, rilascio lock thread e rimozione `RUN_TMPDIR` (salvo `DEBUG_PRESERVE=1`) | **E1** (`/dev/tty` / terminale), **DS7** (eliminazione file temp) + **P2** (`log_info "TMP"`) | Entità Esterna / Data Store / Processo | `trap ... EXIT INT TERM`, `release_thread_lock`, `rm -rf` |
+#### 3.1 Vista A — Ciclo di vita dei segreti, isolamenti e canali di esposizione `[FACT]`
+
+**Dati trattati:** **Credenziali** (primario), **Contenuti utente**, **Metadati**, **Diagnostica**.
+
+```mermaid
+flowchart LR
+  subgraph TB1["TB-1: Origine segreti"]
+    E1_TTY["E1: /dev/tty (stty -echo)"]
+    E2_ENV["E2: env *_API_KEY"]
+    E1_JSON["E1/MS2: stdin / JSON_INPUT"]
+  end
+
+  subgraph TB3["TB-3: Moduli & Sandbox"]
+    E5_VAULT["E5: openssl-helper.sh\n(vault_load_keys) [EXTRA-ONLY]"]
+    E5_MOD["E5/TS2: hook / provider import /\nbuildpayload (sandbox dry-run)"]
+  end
+
+  subgraph CORE_SEC["Core: Gestione Credenziali (P3 / P7)"]
+    P3_KEY["P3: ensure_api_key_for_provider\n(check _BASH4LLM_VAULT_PBKDF2)"]
+    MS1["MS1: <PROV>_API_KEY (export -n)\nBASH4LLM_DECRYPTED_VAULT_JSON"]
+    BLK_API["BLOCCO rc=17: api_key in JSON\nunset BASH4LLM_AUTH_TOKEN"]
+    P4_SCOPE["P4: _with_scoped_provider_key_export\n(export temporaneo -> export -n)"]
+    P7_CURL["P7: _exec_curl_secure\n(-H @hdr_file + _run_clean_env)"]
+    TS2_HDR["TS2: curl_hdr.XXXXXX (0600)\nrimosso post-curl"]
+  end
+
+  subgraph TB4["TB-4: Rete & Canali Uscita"]
+    E3["E3: API HTTPS (POST/GET)"]
+    TS2_ERR["TS2: $ERRF / err.tmp / $RESP"]
+    LOG_OUT["E1: stderr / DS8: BASH4LLM_LOG\nDS4: history/threads"]
+  end
+
+  E5_VAULT -->|"Credenziali [EXTRA-ONLY]"| P3_KEY
+  E2_ENV -->|"Credenziali (se !REQUIRE_VAULT)"| P3_KEY
+  E1_TTY -->|"Credenziali (cieco)"| P3_KEY
+  E1_JSON -->|"api_key top-level"| BLK_API
+
+  P3_KEY -->|"Credenziali"| MS1
+  MS1 -->|"Credenziali (scoping)"| P4_SCOPE
+  P4_SCOPE -->|"Credenziali + env temporanea"| P7_CURL
+  P7_CURL -->|"Credenziali (scrittura 0600)"| TS2_HDR
+  TS2_HDR -->|"Header HTTP (curl -H @file)"| E3
+
+  P3_KEY -.->|"_strip_secret_vars / FDs 3,8 chiusi"| E5_MOD
+  P7_CURL -.->|"stderr curl (su rc!=0)"| TS2_ERR
+  TS2_ERR -.->|"DEBUG=1: head $RESP/$errf\n(se E3 eco/errore)"| LOG_OUT
+```
+
+##### Percorsi verificati e canali residui (nessuna assunzione ottimistica) `[FACT]`
+- **Protezioni attive verificate:**
+  1. `curl` non riceve mai API key in `argv` (`-H @"$hdr_file"` `0600`, rimosso subito dopo `_run_clean_env()` e anche nella trap di uscita su `EXIT`/`INT`/`TERM` perfino se `DEBUG_PRESERVE=1`).
+  2. `BASH4LLM_AUTH_TOKEN` viene azzerata all'avvio; `api_key` top-level in `stdin` JSON o `--json-input` è rifiutata con `rc=17`; `PROVIDER_API_ENV_<prov>` è validata contro `_is_protected_env_name()` (`rc=17`).
+  3. `_strip_secret_vars()` azzera le variabili sensibili nelle subshell di import provider (`load_provider_module`), hook (`execute_isolated_hook`) e sandbox `dry-run` (`build_payload_from_vars`).
+  4. `_run_clean_env()` filtra l'ambiente tramite allowlist chiusa, chiude FD `3` e `8` e rimuove funzioni esportate.
+  5. `_redact_payload_summary()` in `DEBUG=1` redige `content` e prefissi segreti (`gsk_`, `sk-`, `hf_`, `AIza`, `Bearer`) su `model`; `print_persistence_reminder()` stampa solo `<YOUR_API_KEY>` su `stderr` senza caratteri della chiave.
+- **Canali di esposizione residui verificati nel codice (da considerare in threat modeling):**
+  1. **`TS2` durante la chiamata (o su `SIGKILL`):** `curl_hdr.XXXXXX` (`0600`) risiede su disco durante l'esecuzione di `curl`; un `SIGKILL` (`kill -9`) impedisce l'esecuzione sia della `rm -f` finale sia di `cleanup_run_tmp_on_exit()`.
+  2. **`stderr` / `$ERRF` su errori o `DEBUG=1`:** `_b4l_provider_call_sync()` e `_b4l_provider_call_streaming()` copiano `tmp_err`/`curl_err_log` in `$ERRF`; in `DEBUG=1`, `_b4l_provider_fetch_json()` stampa `head -n 200 "$errf"` e `perform_request_once()` stampa `head -n 50 "$RESP"` (o `20` righe in `--json-diagnostics`). Se il server `E3` o `curl` includesse dati sensibili nel body d'errore o nell'errore `curl`, questi raggiungerebbero `stderr` / `$ERRF`.
+  3. **Segreti inseriti dall'utente nei contenuti (`CONTENT` / `ARGS`):** eventuali segreti messi dall'utente nel prompt o nei file `-f` transitano in `PAYLOAD` (`TS2`), nei messaggi thread `DS4` (`threads/*.ndjson`), nei primi 35 caratteri del titolo automatico `DS3`, e — se passati in `ARGS` posizionali senza parole chiave `token`/`key`/`secret` — in `meta.cmd` (troncato a 256 char da `thread_sanitize_cmd()`).
+  4. **Prefisso `B4L_*` in `_run_clean_env()`:** `B4L_*` è nell'allowlist di `_run_clean_env()` (mentre `_B4L_RT_CTX` inizia con `_B4L_`, quindi viene esclusa). Variabili personalizzate chiamate `B4L_*` attraversano i sottoprocessi puliti.
+  5. **Funzioni provider fidate a runtime:** durante `call_api_<p>`/`refresh_models_<p>`/`validate_key_<p>`, il modulo provider già caricato opera nel processo Core con `_with_scoped_provider_key_export` attivo (necessario per autenticare le chiamate HTTP).
+  6. **`DEBUG=1` con `model` atipico:** `_redact_payload_summary()` non redige un valore `model` entro 128 caratteri `[a-zA-Z0-9._/:+@=-]` privo dei 5 prefissi noti.
 
 ---
 
-*Ecco un metodo pratico in due fasi — prima per **verificare e validare** le tabelle, poi per **sfruttarle concretamente** sullo sviluppo, sicurezza e manutenzione di `bash4llm`.*
+#### 3.2 Vista B — Moduli esterni: installazione, verifica, caricamento e deleghe `exec` `[FACT]`
 
-### Fase 1: Come controllare e validare le tabelle
+**Dati trattati:** **Metadati** (`manifest.sha256`, `.sig`, `.pub`), moduli eseguibili/sourced (`E5`), parametri di runtime (`MS1`–`MS3`). I quattro percorsi effettivi sono rappresentati separatamente:
 
-1. **Unisci e testa l'integrità strutturale in un foglio di calcolo (o Markdown/CSV)**
-   * Controlla che ogni riga abbia esattamente 9 colonne e che gli ID scorrano senza salti da `DF-001` a `DF-162`.
-   * Se importi tutto in LibreOffice Calc / Excel / Google Sheets (o in Obsidian/Notion), usa i filtri sulle colonne `Sorgente (Da)` e `Destinazione (A)` per verificare che i codici (`E1..E5`, `DS1..DS8`, `P1..P9`) siano coerenti.
+```mermaid
+flowchart TB
+  subgraph PATH1["1. Installazione (--install-extras)"]
+    E4_SRC["E4: SRC_DIR"] -->|"find no-symlink/ctrl"| STG_IE["TS2: .extras-stage.XXXXXX\n(in dirname DEST)"]
+    STG_IE -->|"Ed25519 + SHA-256 +\nclosed allowlist"| CHM_IE["chmod 700/600 +\nswap .extras-bak"]
+    CHM_IE -->|"Successo"| DS7_NEW["DS7 + E5 aggiornati"]
+    CHM_IE -.->|"Errore/Tamper (rc=17)"| RB_IE["Rollback backup + abort"]
+  end
 
-2. **Controllo incrociato "Lettori vs Scrittori" sui Data Store**
-   * Filtra la colonna `Destinazione` e `Sorgente` per ogni `DS`: ogni archivio dovrebbe avere almeno un processo che ci scrive e almeno uno che lo legge.
-   * **Esempio pratico emerso su `bash4llm`:** noterai che `manifest_create`, `manifest_add_part` e `manifest_read` (`DF-097..099`) e `_locked_history_save` (`DF-104`) scrivono/leggono file ma non hanno chiamanti nel flusso principale (`CORE_PROVIDER_PIPELINE_EXEC`). Questo controllo ti conferma subito quali funzioni sono **API di libreria esportate** per gli script esterni (quando usi `BASH4LLM_SOURCE_ONLY=1`) rispetto a quelle usate dal core.
+  subgraph PATH2["2. Caricamento in-process con staging"]
+    E5_MOD["E5: openssl-helper / session-engine /\nprovider / hook / completion / man"] -->|"validate_path_security\n+_safe_copy_regular_file"| TS2_STG["TS2: .staged.* + .mf-snap.*"]
+    TS2_STG -->|"verify_module_integrity\n(vendor: Ed25519+SHA-256;\nlocal: path only)"| BASH_N["bash -n\n(solo moduli .sh; omesso per hook e manuali .txt)"]
+    BASH_N -->|"provider: comm whitelist\nhook: parser 3 chiavi\nvault/sess/comp: source\nman: less/cat"| CORE_RUN["Core attivo (MS2/MS3)"]
+    TS2_STG -.->|"Assente / BASH4LLM_VAULT_ENABLED=0\n/ BASH4LLM_SESSION_ENGINE=off"| FB["Fallback Core o skip\n(rc=15 per --man* assente)"]
+    TS2_STG -.->|"Tamper/Symlink/PBKDF2=0"| ERR17_2["Fail-closed rc=17"]
+  end
 
-3. **Verifica a campione sui "confini di fiducia" (Trust Boundaries)**
-   * Non serve rileggere tutte le 162 righe riga per riga: controlla sul codice sorgente almeno i flussi che attraversano confini esterni:
-     * **Input esterni -> RAM/Temp:** `DF-020` (`read_secure_input`), `DF-127` (`stdin` JSON con `api_key`), `DF-128..130` (file utente e template).
-     * **Moduli esterni -> Core:** `DF-034` (`openssl-helper.sh`), `DF-062..063` (provider esterni), `DF-101..102` (`hook.sh`), `DF-120` (`session-engine.sh`).
-     * **Segreti -> Rete/Log:** `DF-057..058` -> `DF-125..126` (`curl_hdr`).
+  subgraph PATH3["3. Delega exec (--chat / --gui / --test)"]
+    E5_EXEC["E5: tui-repl.sh / gui-py.sh /\nrun-all-tests.sh"] -->|"verify_module_integrity\nIN-PLACE (no staging)"| EXEC_B["exec bash (TB-5)"]
+    E5_EXEC -.->|"File assente"| ERR15_3["Errore rc=15"]
+    E5_EXEC -.->|"Symlink/Integrità fallita"| ERR17_3["Fail-closed rc=17"]
+  end
+
+  subgraph PATH4["4. Letture documentali/template senza firma"]
+    R_DOCS["DS7: help.txt / core-notes.sh\nDS6: templates/"] -->|"help & templates: validate_path_security\ncore-notes: awk non-exec"| CORE_DOC["Output/Testo o fallback\n(help/check-config assente: rc=0; explain: rc=1; sec: rc=17)"]
+  end
+```
+
+*Note chiave sui percorsi:*
+- **Installazione vs runtime:** `--install-extras` richiede destinazione strettamente dentro `BASH4LLM_DIR` (Policy 5A); a runtime `BASH4LLM_EXTRAS_DIR` può risiedere anche altrove in sola lettura.
+- **Disallineamento `openssl-helper.sh` al boot:** se presente con `BASH4LLM_VAULT_ENABLED=1` e non allineato al manifest, blocca con `rc=17` prima del parsing CLI (`--version`/`--diagnostics`/`--check-config` inclusi; aggirabile in ispezione con `BASH4LLM_VAULT_ENABLED=0`).
+- **Session Engine:** se assente o `off`, il Core usa `thread_read_window()`/`thread_append()`; se chiamato a runtime e restituisce `rc=17`, il Core **non** fa fallback e abortisce (`rc=17`).
+- **Provider implicito:** `--provider <p>` controlla prima `vendor`, poi `local`, poi `builtin` (`rc=17` se `<p>` non esiste; `builtin:<p>` con `<p> != groq` esce subito `rc=1`).
 
 ---
 
-### Fase 2: Come utilizzarle in pratica
+#### 3.3 Vista C — Pipeline Richiesta / Risposta (Sync, Stream A, Stream B, Batch, `dry-run`) `[FACT]`
 
-Un DFD da 162 righe è troppo denso per essere letto tutto d'un fiato come un disegno unico, ma diventa potentissimo se lo usi come **database interrogabile**:
+**Dati trattati:** **Contenuti utente**, **Risposte**, **Metadati**, **Credenziali** (tramite `_exec_curl_secure`), **Diagnostica**, **Storico**.
 
-#### 1. Audit di Sicurezza & Threat Modeling (es. modello STRIDE)
-Puoi filtrare le tabelle per tracciare il ciclo di vita di ogni dato sensibile:
-* **Tracciamento segreti (`API Key` e Vault):** segui il percorso `DF-057/058` → `DF-125` → `DF-126` (e `DF-127` per `stdin` JSON). Verifica che nessuna freccia porti `GROQ_API_KEY`, `_B4L_RT_CTX` o il contenuto di `curl_hdr` verso `DS8 ($BASH4LLM_LOG)`, `DS3 (ui_state)` o `E1 (stderr)` in chiaro (es. `DF-060` maschera la chiave prima di stamparla, `DF-108` redige `token|key|secret` prima di scrivere nel thread).
-* **Audit Logging (`P2` / `DS8`):** filtrando `Destinazione = P2` o `DS8` vedi in un colpo solo *tutto* ciò che finisce nei log e su `stderr`, utile per assicurarti che nessun contenuto di prompt utente o payload sensibile venga loggato per sbaglio fuori da `DEBUG=1`.
+```mermaid
+flowchart TB
+  START["P6/P9: Controlli anti-conflitto (rc=15)\n+ assemble_content (E1/E4/DS6)"] --> ROUTE{"--batch ?"}
 
-#### 2. Analisi d'Impatto prima di una modifica (Change Impact Analysis)
-Quando vuoi modificare un formato dati o un percorso file, filtra il nome della variabile o del file nella tabella per vedere subito cosa rompi:
-* Esempio: vuoi cambiare lo schema di `ui_state` (`DS3`) o di `BUILD_MESSAGES_FILE` (`DS7`)? Filtrando quel nome vedrai tutte le righe coinvolte (es. `DF-050`, `DF-064`, `DF-096`, `DF-109..111`, `DF-114`, `DF-116`, `DF-140`, `DF-142`) senza rischiare di dimenticare un punto nascosto nello script.
+  ROUTE -->|"Sì (E4: BATCH_FILE)"| B_LOOP["P9: Loop per riga (reset stato + thread window DS4)\nbuild_payload_from_vars (live o sandbox dr_bp)"]
+  B_LOOP -->|"--stream"| ST_CHK
+  B_LOOP -->|"Sync"| SYNC_P
+  B_LOOP -.->|"errore item (!=130)"| B_ERR["P5: DS4 batch-errors.log\n+ _batch_exit_rank"]
 
-#### 3. Refactoring e riduzione duplicazioni
-Guardando i flussi per blocco noti subito dove lo script ripete pipeline dati quasi identiche:
-* Esempio evidente in **Blocco D**: la sequenza *"carica finestra thread → costruisci payload → check API key → chiama API → append `user` e `assistant` su thread"* è replicata in tre punti distinti (`--batch` `DF-151..152`, streaming `DF-154..156`, classico `DF-158..161`). Il DFD ti mostra esattamente quali dati entrano ed escono da quella sequenza se volessi estrarla in una funzione comune.
+  ROUTE -->|"No (Richiesta singola)"| S_TH["Thread window (se THREAD_ID): DS4/E5 -> TS2"]
+  S_TH --> BP{"DRY_RUN=1 ?"}
+  BP -->|"Sì"| DR_SB["P6: TS2 dr_bp.XXXXXX sandbox\n(no *vault*/*.enc/*.dat)"]
+  BP -->|"No"| LIVE_P["P6: TS2 payload.json -> .b64"]
+  DR_SB --> DISP{"--stream ?"}
+  LIVE_P --> DISP
 
-#### 4. Piano di Test (`run-all-tests.sh`)
-Ogni riga `DF-xxx` rappresenta una trasformazione o un ramo di errore reale:
-* Puoi usare i flussi come **checklist di copertura test**: per esempio verificare di avere test dedicati per `DF-102` (whitelist hook `TRANSFORMED_PAYLOAD`/`FALLBACK_PAYLOAD`), `DF-127` (`stdin` JSON con `api_key`), `DF-145..147` (`detect_empty_edge_case` e `diagnostic:true`), `DF-150` (salvataggio automatico oltre `THRESHOLD`).
+  DISP -->|"No: Sync"| SYNC_P["P7: pre-hook -> TS1 rate-limit -> lock\n_exec_curl_secure -> E3 (retry MAX_RETRIES)\nextract_text -> _validate_response_syntax_file\npost-hook -> P8 finalize_and_output"]
+  DISP -->|"Sì"| ST_CHK{"--validate-sml o\n--validate-regex ?"}
 
-#### 5. Creazione di diagrammi visivi mirati (Mermaid / Draw.io)
-Invece di disegnare 162 flussi in un unico grafico illeggibile, estrai **viste tematiche** da 10–15 righe ciascuna:
-* *Vista 1:* Solo pipeline richiesta/risposta (`DF-127..150`)
-* *Vista 2:* Solo ciclo vita Thread & Cache (`DF-100`, `DF-109..123`, `DF-156`, `DF-160..161`)
-* *Vista 3:* Solo caricamento sicuro moduli & Vault (`DF-025..035`, `DF-057..064`, `DF-077`, `DF-101..102`, `DF-120`)
+  ST_CHK -->|"No: Mode A"| ST_A["P7: lock + TS1 rate-limit -> _exec_curl_secure (E3)\nAWK tee raw <= 20 MiB (TS2 resp.raw; rc=15 se oltre)\njq realtime (+ _sanitize_ecma48_utf8 se attivo)\n-> E1 stdout -> check HTTP/SSE -> RESP + DS3"]
+  ST_CHK -->|"Sì: Mode B\n(no --dry-run; head/ghead -c, else rc=15)"| ST_B["P7: lock + TS1 rate-limit -> _exec_curl_secure (E3)\njq E/C + AWK demux (err_flag)\nhead/ghead -c (10 MiB+1) -> TS2 stream_buf\ncheck <= 10 MiB + HTTP 2xx + !err_flag + _validate_sml/regex\n-> OK: RESP + E1 stdout + DS3 (KO: rc=13/15/16, 0 output)"]
+
+  SYNC_P -->|"rc=0 (singolo o batch)"| SAVE_T["P5: _save_thread_turn\n(DS4 + DS3; saltato in DRY_RUN e su errore)"]
+  ST_A -->|"rc=0 (singolo o batch)"| SAVE_T
+  ST_B -->|"rc=0 (singolo o batch)"| SAVE_T
+
+  SYNC_P -->|"P8: text/raw > THRESHOLD o --save/--out"| SAVE_OUT["DS4 *-b4l-output-*.txt\no E4 --out (tmp_save in dest_dir)"]
+```
+
+*Peculiarità verificate sul sorgente:*
+- **Hook solo in Sync:** `execute_isolated_hook()` gira solo dentro `perform_request_once()`, mai in `call_api_streaming()`.
+- **Mode B bufferizzato:** a differenza di Mode A (che invia i token in tempo reale a `stdout`), Mode B non stampa alcun byte su `stdout` finché l'intero stream (`<= 10 MiB`) non ha superato status HTTP `2xx`, `!err_flag`, `_sanitize_ecma48_utf8` (se attivo) e `_validate_response_syntax_file()`.
+- **Errori Batch vs Sync:** in Batch gli errori di un singolo item vengono registrati in `DS4` (`batch-errors.log`) e non bloccano le righe successive (salvo `INT`/`130`); in Sync un errore di `perform_request_once()` esce direttamente senza chiamare `_save_thread_turn()`.
+
+---
+
+#### 3.4 Vista D — Ciclo di vita Thread, Cache, Storico & Lock `[FACT]`
+
+**Dati trattati:** **Storico**, **Contenuti utente**, **Risposte**, **Metadati**, **Diagnostica** (`batch-errors.log`).
+
+```mermaid
+flowchart LR
+  TID["E1/E2: THREAD_ID"] -->|"thread_validate_id\n+ anonymize_thread_id (SHA-256 only)"| STID["MS2: SAFE_THREAD_ID\n(rc=17 se no SHA-256)"]
+
+  STID -->|"--init-thread / --rename / --delete"| CRUD["P5: CRUD thread\n(HISTORY_LOCK + concurrency.lock)"]
+  STID -->|"Richiesta attiva"| LOCK_T["acquire_thread_lock\n(flock FD 8 o .concurrency.lockdir)"]
+
+  LOCK_T --> SE_CHK{"E5 session-engine\nattivo ?"}
+  SE_CHK -->|"Sì"| E5_SE["E5: session-engine.sh\n(rc=17 -> abort; altro -> fallback)"]
+  SE_CHK -->|"No / fallback"| TRW["P5: thread_read_window\n(tail -n + jq -s -R resiliente)"]
+
+  TRW <-->|"lock .ndjson.lock"| DS4_TH["DS4: threads/<tid>.ndjson"]
+  TRW -->|"scrive"| TS2_MSG["TS2: thread-<tid>-messages.json"]
+  TRW -->|"aggiorna"| DS3_TH["DS3: ui_state/threads/<tid>.json"]
+
+  APP["P5: thread_append / _save_thread_turn\n(solo rc=0 e DRY_RUN=0)"] -->|"dedup atomic mkdir"| TS2_DED["TS2: thread-msg-<id>.lockdir"]
+  APP -->|"append sotto lock"| DS4_TH
+  APP -->|"upsert meta + index.json"| DS3_TH
+
+  STID <-->|"thread_cache_get / set / invalidate\n(API P5; nel Core: invalidate su delete)"| DS5_C["DS5: config/thread_cache/\n(TTL 300s; fallback b64<=112)"]
+  P8_SAVE["P8/P5: save_to_history"] -->|"HISTORY_LOCK + rotate_history"| DS4_OUT["DS4: *-b4l-output-*.txt\n+ DS3 last_history.json"]
+```
+
+---
+
+*Nota su `DS5`:* `thread_cache_get()` e `thread_cache_set()` sono primitive di libreria fornite da `P5` e disponibili agli script/caller che caricano il Core; nel flusso interno del Core, `thread_read_window()` e `thread_append()` non popolano né leggono `DS5`, mentre `thread_delete_core()` chiama `thread_cache_invalidate()`.
+
+---
+
+#### 3.5 Vista E — Logging, Diagnostica & Documentazione `[FACT]`
+
+**Dati trattati:** **Diagnostica**, **Metadati**.
+
+```mermaid
+flowchart TB
+  EV["P1..P9: eventi log_* / dbg"] -->|"JSON_DIAGNOSTICS=1"| JDIAG["P2: emit_json_diagnostics -> E1 stderr"]
+  EV -->|"JSON_DIAGNOSTICS=0"| TDIAG["P2: testo formattato -> E1 stderr\n(filtrato da DEBUG/QUIET)"]
+  EV -->|"se BASH4LLM_LOG non vuota"| LAPP["P2: _log_append\n(no symlink, strip ctrl -> DS8)"]
+
+  CLI_D["E1: --show-config / --diagnostics /\n--check-config / --explain-error"] -->|"--show-config"| SC["P4+P2: dump MS2 -> E1 stdout"]
+  CLI_D -->|"--diagnostics"| DG["P2: percorsi + DS7 manifest count +\nE5 diagnose_tls_connection(E3) -> E1 stdout"]
+  CLI_D -->|"--check-config"| CC["P1: validate_path_security(DS1 config)\n+ DS7 core-notes.sh AWK -> E1 stdout/stderr"]
+  CLI_D -->|"--explain-error"| EE["P1: DS7 core-notes.sh AWK -> E1 stdout/stderr"]
+
+  CLI_M["E1: -h/--help | --man / --man-it"] -->|"-h/--help"| HLP["P1: validate_path_security(DS7 help.txt)\n-> sed color / cat -> E1 stdout"]
+  CLI_M -->|"--man / --man-it"| MAN["P1: _safe_copy -> TS2 .staged.man\n-> verify_module_integrity ->\nenv LESSSECURE=1 less / cat -> E1 stdout"]
+```
+
+---
+
+### 4. Matrice Lettori / Scrittori (`Data Store × Processo` e `Stato volatile × Processo`) `[FACT]`
+
+**Legenda operazioni:**
+- **`R`** = Lettura (inclusa verifica integrità/contenuto)
+- **`W`** = Scrittura / aggiornamento in-place o append
+- **`R/W`** = Lettura e scrittura nello stesso processo
+- **`C/D`** = Creazione e/o eliminazione fisica di file o directory
+- **`—`** = Nessun accesso diretto dal processo Core *(le chiamate interne di `E5` sono `[EXTRA-ONLY]` / `[NOT_VERIFIABLE]`)*
+
+#### 4.1 Matrice Archivi su Disco (`DS1`–`DS8`, `TS1`–`TS2`) × Processi (`P1`–`P9`)
+
+| Store (Disco) | P1 Boot/CLI | P2 Log/Diag | P3 Sicurezza | P4 Provider/Cfg | P5 Thread/Hist | P6 Input/Payload | P7 HTTP/Hook | P8 San/Out | P9 Batch/Inst/`exec` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **DS1** `config/` *(config, provider, url, model)* | `C/D, R` | — | `R` *(meta/path)* | `R/W` | — | `R` *(copia `dry-run`)* | — | — | `W` *(`--set-default`)* |
+| **DS2** `models/` *(`<prov>.txt`, `models.txt`)* | `C/D` | — | `R` *(meta/path)* | `C/D, R/W` | — | `R` *(copia `dry-run`)* | — | — | — |
+| **DS3** `config/ui_state/` *(telemetria, meta thread)* | — | — | `R` *(meta/path)* | `W` | `C/D, R/W` | — | `W` | `R/W` | `W` *(via P5)* |
+| **DS4** `history/` *(`*-b4l-output-*`, `batch-errors`, `threads/`)* | `C/D` | — | `R` *(meta/path)* | — | `C/D, R/W` | — | — | `W` *(via P5)* | `C/D, W` *(via P5)* |
+| **DS5** `config/thread_cache/` *(cache TTL)* | — | — | `R` *(meta/path)* | — | `C/D, R/W` | — | — | — | — |
+| **DS6** `templates/` *(template utente)* | `C/D` | — | `R` *(meta/path)* | — | — | `R` | — | — | — |
+| **DS7** `extras/` *(manifest, `.sig`, `.pub`, `docs/`)* | `C/D, R` | `R` | `R` | — | — | — | — | — | `C/D, R/W` *(`--install-extras`)* |
+| **DS8** `$BASH4LLM_LOG` *(log file opzionale)* | — | `C, W` | `R` *(meta/path)* | — | — | — | — | — | — |
+| **TS1** `tmp/rates/` *(rate-limit 30 s)* | `C/D` | — | `C/D, R/W` | — | — | — | — | — | — |
+| **TS2** `RUN_TMPDIR` + staging + `.extras-stage/bak` | `C/D, R/W` | — | `C/D, R/W` | `C/D, R/W` | `C/D, R/W` | `C/D, R/W` | `C/D, R/W` | `C/D, R/W` | `C/D` |
+
+#### 4.2 Matrice Stato Volatile in RAM (`MS1`–`MS3`) × Processi (`P1`–`P9`)
+
+| Stato RAM | P1 Boot/CLI | P2 Log/Diag | P3 Sicurezza | P4 Provider/Cfg | P5 Thread/Hist | P6 Input/Payload | P7 HTTP/Hook | P8 San/Out | P9 Batch/Inst/`exec` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **MS1** Credenziali & contesto Vault | `C/D, R/W` *(unset + `source`)* | — | `C/D, R/W` | `R` *(scoped export)* | — | — | `R` *(key lookup)* | — | — |
+| **MS2** Stato config, richiesta & cache | `R/W` | `R` | `R/W` *(`SAFE_THREAD_ID`)* | `R/W` | `R` | `R/W` | `R/W` | `R` | `R/W` |
+| **MS3** Stato transazione, hook & diag. | `R/W` | `R` | `R/W` | `W` *(`_B4L_LAST_HTTP_CODE`)* | — | — | `R/W` | `R/W` | `C/D, R/W` |
+
+*Nota sulle celle `P3 R (meta/path)` nella Matrice 4.1:* indicano controlli di metadati inode/percorso (`lstat`, verifica symlink e permessi tramite `_verify_path_no_symlinks()` o `validate_path_security()`), non la lettura dei contenuti applicativi di quei file.
+
+---
+
+### 5. Come usare questo documento
+
+Questo documento è progettato come **mappa interrogabile del Core `v2.9.0.0`** da consultare per vista tematica o matrice, evitando di dover leggere l'intero script.
+
+| Obiettivo / Contesto | Cosa consultare | Cosa permette di ottenere |
+| :--- | :--- | :--- |
+| **Capire rapidamente come funziona `bash4llm`** | **§ 2 (Livello 0)** → poi **Vista C** (richieste) e **Vista D** (thread/storico) | Visione end-to-end di ingressi, elaborazione e uscite; per i dettagli di implementazione e i marker esatti di riga nel codice si prosegue su `bash4llm-arch-spec.md`. |
+| **Audit di sicurezza e Threat Modeling (es. STRIDE)** | **§ 1.5 (`TB-1..TB-5`)** → **Vista A** + **Vista B** + **Matrice 4.2 (`MS1`)** | Traccia dove entrano credenziali e input non fidati (`TB-1`, `TB-2`), quali blocchi vengono applicati (`rc=17`), dove restano canali residui (`curl_hdr.*`, `DEBUG=1`, `B4L_*`, verifiche *in-place* su `exec`) e quali processi (`P1`, `P3`, `P4`, `P7`) toccano `MS1`. |
+| **Change Impact Analysis prima di una modifica** | **§ 1.2–1.3** → **Matrici 4.1 / 4.2** → vista tematica corrispondente | Individuando lo store (`DS*`, `TS*`) o lo stato (`MS*`) da cambiare, la riga della matrice mostra tutti i processi (`P1..P9`) che leggono (`R`), scrivono (`W`, `R/W`) o creano/eliminano (`C/D`) quella risorsa. Esempi: cambiare `ui_state` (`DS3`) impatta `P4`, `P5`, `P7`, `P8`, `P9`; cambiare i thread (`DS4`) impatta `P1`, `P5`, `P8`, `P9` e `E5`. |
+| **Diagnosi guasti ed errori (`rc=13`, `15`, `16`, `17`)** | **Vista B** (moduli/boot/permessi), **Vista C** (HTTP/streaming/SML), **Vista D** (lock/thread), **Vista E** (log/diagnostica) | Permette di risalire dal codice di uscita o dal file temporaneo coinvolto (`TS2`) allo stadio esatto in cui il flusso si è interrotto (es. fallback di `P5`/`E5`, fallimento Mode B prima dell'output su `stdout`, mismatch `DS7`). |
+| **Analisi d'integrazione per moduli opzionali (`extras/` / `local-extras/`)** | **§ 1.1 (`E5`)**, **Vista B**, **Vista D (`E5`)** e colonna `E5` in **§ 2** | Isola i soli punti di contatto tra il Core e gli extras esterni (staging, whitelist `comm`, parser hook a 3 chiavi, `session-engine`, `openssl-helper`, deleghe `exec`), integrando i contratti tabellari di `bash4llm-arch-spec.md`. |
 
 ---

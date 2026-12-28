@@ -11,9 +11,16 @@
 
 'use strict';
 
-// Compact DOM Helpers
+// Compact DOM Helpers & Strict Client-Side Validators
 const $ = id => document.getElementById(id);
 const on = id => (evt, fn) => $(id)?.addEventListener(evt, fn);
+const THREAD_ID_RE = /^(?!\.{1,2}$)(?!-)[A-Za-z0-9._-]{1,128}$/;
+const VAULT_PROV_RE = /^(?!-)[a-z0-9_-]{1,64}$/;
+
+function formatErrorText(msg) {
+  const s = String(msg || "").trim();
+  return /^\[Error(?:e)?:/i.test(s) ? s : `[Error: ${s}]`;
+}
 
 let csrfToken = "";
 let currentThreadId = "default";
@@ -117,9 +124,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     window.history.replaceState({}, document.title, "/");
   }
 
-  // Restore saved active thread from LocalStorage if available
+  // Restore saved active thread from LocalStorage only if valid
   const savedThread = localStorage.getItem("bash4llm_current_thread");
-  if (savedThread) {
+  if (savedThread && THREAD_ID_RE.test(savedThread)) {
     currentThreadId = savedThread;
     knownThreads.add(currentThreadId);
   }
@@ -179,7 +186,7 @@ async function apiFetch(url, options = {}) {
   options.credentials = "same-origin";
   const res = await fetch(url, options);
   
-  if (res.status === 401 && !url.includes("/api/vault/unlock")) {
+  if (res.status === 401 && !url.includes("/api/vault/")) {
     window.location.reload();
   }
   return res;
@@ -208,14 +215,31 @@ async function sendHeartbeat() {
 async function checkVaultStatus() {
   try {
     const res = await apiFetch("/api/vault/status");
+    const banner = $("vault-status-banner");
+    const text = $("vault-status-text");
+    const unlockBtn = $("btn-unlock-vault");
+    const confirmGroup = $("group-confirm-password");
+
+    if (res.status === 403) {
+      if (banner) banner.className = "vault-banner";
+      if (text) text.textContent = "Unsafe vault path detected (policy violation).";
+      $("vault-unlock-section")?.classList.add("hidden");
+      $("vault-key-section")?.classList.add("hidden");
+      return;
+    }
+
     if (res.ok) {
       const data = await res.json();
       isVaultInitialized = Boolean(data.vault_exists);
       isVaultUnlocked = Boolean(data.unlocked);
-      const banner = $("vault-status-banner");
-      const text = $("vault-status-text");
-      const unlockBtn = $("btn-unlock-vault");
-      const confirmGroup = $("group-confirm-password");
+
+      if (data.vault_corrupted) {
+        if (banner) banner.className = "vault-banner";
+        if (text) text.textContent = "Partial or corrupted vault files detected. Inspect or recover via CLI.";
+        $("vault-unlock-section")?.classList.add("hidden");
+        $("vault-key-section")?.classList.add("hidden");
+        return;
+      }
 
       if (data.unlocked) {
         if (banner) banner.className = "vault-banner unlocked";
@@ -256,7 +280,7 @@ async function loadVaultKeys() {
 function renderVaultSavedKeys(keys) {
   const container = $("vault-saved-keys-list");
   if (!container) return;
-  container.innerHTML = "";
+  container.replaceChildren();
   if (!keys || keys.length === 0) {
     const noKeysSpan = document.createElement("span");
     noKeysSpan.className = "status-text";
@@ -281,7 +305,7 @@ async function loadThreads() {
       const data = await res.json();
       const listEl = $("thread-list");
       if (!listEl) return;
-      listEl.innerHTML = "";
+      listEl.replaceChildren();
       
       const rawList = (data.threads && data.threads.length > 0) ? data.threads : ["default"];
       rawList.forEach(t => knownThreads.add(t));
@@ -334,7 +358,7 @@ async function switchThread(tid) {
 function renderChatHistory(messages) {
   const container = $("chat-messages");
   if (!container) return;
-  container.innerHTML = "";
+  container.replaceChildren();
   if (Array.isArray(messages) && messages.length > 0) {
     messages.forEach(msg => appendMessageUI(msg.role, msg.content));
   }
@@ -385,13 +409,23 @@ function appendMessageUI(role, content) {
 function populateSelect(id, items, selected = "", defaultOption = "", defaultOptionKey = "") {
   const el = $(id);
   if (!el) return;
-  let html = "";
+  const frag = document.createDocumentFragment();
   if (defaultOption) {
-    const i18nAttr = defaultOptionKey ? ` data-i18n="${defaultOptionKey}"` : "";
-    html += `<option value=""${i18nAttr}>${defaultOption}</option>`;
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = defaultOption;
+    if (defaultOptionKey) defOpt.setAttribute("data-i18n", defaultOptionKey);
+    frag.appendChild(defOpt);
   }
-  html += items.map(i => `<option value="${i}" ${i === selected ? "selected" : ""}>${i}</option>`).join("");
-  el.innerHTML = html;
+  (Array.isArray(items) ? items : []).forEach(item => {
+    const val = String(item);
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = val;
+    if (val === selected) opt.selected = true;
+    frag.appendChild(opt);
+  });
+  el.replaceChildren(frag);
 }
 
 async function loadProviders() {
@@ -404,7 +438,7 @@ async function loadProviders() {
         availableProviders = data.providers;
       }
     }
-    
+
     if (availableProviders.length === 0) {
       availableProviders = ["groq"];
     }
@@ -412,14 +446,24 @@ async function loadProviders() {
     if (!currentProvider || !availableProviders.includes(currentProvider)) {
       currentProvider = availableProviders[0];
     }
-    
+
     populateSelect("select-provider", availableProviders, currentProvider);
 
     const vaultSelectEl = $("select-vault-provider");
     if (vaultSelectEl) {
-      let vaultHtml = availableProviders.map(p => `<option value="${p}">${p}</option>`).join("");
-      vaultHtml += `<option value="custom">${t("custom_provider_opt", "-- Custom / Other... --")}</option>`;
-      vaultSelectEl.innerHTML = vaultHtml;
+      const frag = document.createDocumentFragment();
+      availableProviders.forEach(p => {
+        const val = String(p);
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = val;
+        frag.appendChild(opt);
+      });
+      const customOpt = document.createElement("option");
+      customOpt.value = "custom";
+      customOpt.textContent = t("custom_provider_opt", "-- Custom / Other... --");
+      frag.appendChild(customOpt);
+      vaultSelectEl.replaceChildren(frag);
     }
 
     await loadModelsForProvider(currentProvider);
@@ -470,7 +514,7 @@ function setupEventListeners() {
     const userChoice = prompt(t("prompt_new_thread", "Enter new thread name:"), autoId);
     if (userChoice && userChoice.trim()) {
       const sanitized = userChoice.trim().replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 128);
-      if (sanitized) {
+      if (sanitized && THREAD_ID_RE.test(sanitized)) {
         try {
           await apiFetch("/api/threads", {
             method: "POST",
@@ -524,12 +568,19 @@ function setupEventListeners() {
     }
 
     try {
-      await apiFetch("/api/shutdown", { method: "POST" });
-    } catch (e) {}
+      const res = await apiFetch("/api/shutdown", { method: "POST" });
+      if (!res.ok) {
+        alert("Failed to stop server.");
+        return;
+      }
+    } catch (e) {
+      alert("Failed to stop server.");
+      return;
+    }
 
     if ($("status-dot")) $("status-dot").className = "status-dot";
     if ($("status-text")) $("status-text").textContent = t("status_stopped", "Server Stopped");
-    
+
     toggleInputState(true);
     alert(t("msg_server_stopped", "Server has been shut down cleanly. You can safely close this browser window."));
   });
@@ -564,6 +615,9 @@ function setupEventListeners() {
         const data = await res.json();
         attachedFiles.push({ name: data.filename, path: data.file_path });
         renderAttachmentChips();
+      } else {
+        const errData = await res.json().catch(() => ({}));
+        alert(errData.detail || t("msg_upload_failed", "Failed to upload attachment."));
       }
     } catch (err) {
       alert(t("msg_upload_failed", "Failed to upload attachment."));
@@ -664,11 +718,11 @@ function setupEventListeners() {
           startSSEStream(activeJobId);
         } else {
           const errData = await res.json().catch(() => ({ detail: t("err_submission_failed", "Error submitting job.") }));
-          appendMessageUI("assistant", `[Error: ${errData.detail || t("err_submission_failed", "Error submitting job.")}]`);
+          appendMessageUI("assistant", formatErrorText(errData.detail || t("err_submission_failed", "Error submitting job.")));
           toggleInputState(false);
         }
       } catch (e) {
-        appendMessageUI("assistant", `[Error: ${t("err_network_failed", "Network connection failed")}]`);
+        appendMessageUI("assistant", formatErrorText(t("err_network_failed", "Network connection failed")));
         toggleInputState(false);
       }
     });
@@ -705,12 +759,21 @@ function setupEventListeners() {
   });
 
   // Vault Modal Handlers
-  on("btn-vault")("click", () => { 
-    checkVaultStatus(); 
+  const clearVaultSensitiveFields = () => {
+    if ($("input-master-password")) $("input-master-password").value = "";
+    if ($("input-confirm-password")) $("input-confirm-password").value = "";
+    if ($("input-vault-api-key")) $("input-vault-api-key").value = "";
+    if ($("vault-recovery-key")) $("vault-recovery-key").textContent = "";
+    $("vault-recovery-notice")?.classList.add("hidden");
+  };
+
+  on("btn-vault")("click", () => {
+    checkVaultStatus();
     $("group-custom-provider")?.classList.toggle("hidden", $("select-vault-provider")?.value !== "custom");
-    $("vault-modal")?.showModal(); 
+    $("vault-modal")?.showModal();
   });
   on("btn-close-vault")("click", () => $("vault-modal")?.close());
+  $("vault-modal")?.addEventListener("close", clearVaultSensitiveFields);
 
   on("select-vault-provider")("change", e => {
     const isCustom = e.target.value === "custom";
@@ -719,7 +782,11 @@ function setupEventListeners() {
 
   on("btn-unlock-vault")("click", async () => {
     const pass = $("input-master-password")?.value || "";
-    if (!pass) return;
+    if (!pass || !pass.trim()) return;
+    if (/[\r\n]/.test(pass)) {
+      alert("Master Password must not contain line breaks.");
+      return;
+    }
 
     if (!isVaultInitialized) {
       const confirmPass = $("input-confirm-password")?.value || "";
@@ -740,12 +807,22 @@ function setupEventListeners() {
         body: JSON.stringify({ master_password: pass })
       });
       if (res.ok) {
+        const data = await res.json().catch(() => ({}));
         if ($("input-master-password")) $("input-master-password").value = "";
         if ($("input-confirm-password")) $("input-confirm-password").value = "";
         await checkVaultStatus();
         await refreshStatus();
+        if (data.initialized && data.recovery_key) {
+          if ($("vault-recovery-key")) $("vault-recovery-key").textContent = String(data.recovery_key);
+          $("vault-recovery-notice")?.classList.remove("hidden");
+        }
       } else {
-        alert(t("msg_invalid_password", "Invalid Master Password."));
+        const errData = await res.json().catch(() => ({}));
+        if (res.status === 429 || res.status === 403 || res.status === 500 || res.status === 400) {
+          alert(errData.detail || t("msg_invalid_password", "Invalid Master Password."));
+        } else {
+          alert(t("msg_invalid_password", "Invalid Master Password."));
+        }
       }
     } catch (e) {}
   });
@@ -758,6 +835,14 @@ function setupEventListeners() {
     }
     const key = $("input-vault-api-key")?.value.trim() || "";
     if (!prov || !key) return;
+    if (!VAULT_PROV_RE.test(prov)) {
+      alert("Invalid provider name (allowed: a-z, 0-9, _, -).");
+      return;
+    }
+    if (/[\r\n]/.test(key)) {
+      alert("API key must not contain line breaks.");
+      return;
+    }
 
     try {
       const res = await apiFetch("/api/vault/keys", {
@@ -774,12 +859,13 @@ function setupEventListeners() {
         await loadVaultKeys();
         await refreshStatus();
       } else {
-        alert(t("msg_save_key_failed", "Failed to save API key."));
+        const errData = await res.json().catch(() => ({}));
+        alert(errData.detail || t("msg_save_key_failed", "Failed to save API key."));
       }
     } catch (e) {}
   });
 
-  // Snapshot Modal Handlers
+  // Snapshot Modal Handlers (safe DOM construction — zero innerHTML)
   on("btn-thread-stats")("click", async () => {
     try {
       const res = await apiFetch(`/api/threads/${encodeURIComponent(currentThreadId)}/snapshot`);
@@ -788,12 +874,19 @@ function setupEventListeners() {
         const detailsEl = $("snapshot-details");
         if (detailsEl) {
           if (data.stats) {
-            detailsEl.innerHTML = `
-<strong>Thread ID:</strong> ${data.session_id || currentThreadId}<br>
-<strong>Total Messages:</strong> ${data.stats.message_count ?? 0}<br>
-<strong>Segment Files:</strong> ${data.stats.segments ?? 0}<br>
-<strong>Total Byte Size:</strong> ${((data.stats.total_size_bytes || 0) / 1024).toFixed(2)} KB
-  `;
+            const frag = document.createDocumentFragment();
+            const addRow = (label, value) => {
+              const strong = document.createElement("strong");
+              strong.textContent = label;
+              frag.appendChild(strong);
+              frag.appendChild(document.createTextNode(` ${value}`));
+              frag.appendChild(document.createElement("br"));
+            };
+            addRow("Thread ID:", String(data.session_id || currentThreadId));
+            addRow("Total Messages:", String(data.stats.message_count ?? 0));
+            addRow("Segment Files:", String(data.stats.segments ?? 0));
+            addRow("Total Byte Size:", `${((data.stats.total_size_bytes || 0) / 1024).toFixed(2)} KB`);
+            detailsEl.replaceChildren(frag);
           } else if (data.error) {
             detailsEl.textContent = `${t("msg_snapshot_error", "Snapshot Info")}: ${data.error}`;
           } else {
@@ -811,7 +904,7 @@ function setupEventListeners() {
 function renderAttachmentChips() {
   const container = $("attachment-list");
   if (!container) return;
-  container.innerHTML = "";
+  container.replaceChildren();
   attachedFiles.forEach((att, idx) => {
     const chip = document.createElement("div");
     chip.className = "chip-attachment";
@@ -836,13 +929,17 @@ function renderAttachmentChips() {
 
 function startSSEStream(jobId) {
   const assistantMsgEl = appendMessageUI("assistant", "");
-  eventSource = new EventSource(`/api/stream/${jobId}`);
+  eventSource = new EventSource(`/api/stream/${encodeURIComponent(jobId)}`);
 
   eventSource.addEventListener("token", e => {
-    const data = JSON.parse(e.data);
-    if (assistantMsgEl) assistantMsgEl.textContent += data.delta;
-    const messagesEl = $("chat-messages");
-    if (messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
+    try {
+      const data = JSON.parse(e.data);
+      if (assistantMsgEl && typeof data.delta === "string") {
+        assistantMsgEl.textContent += data.delta;
+      }
+      const messagesEl = $("chat-messages");
+      if (messagesEl) messagesEl.scrollTop = messagesEl.scrollHeight;
+    } catch (err) {}
   });
 
   eventSource.addEventListener("done", e => {
@@ -856,8 +953,10 @@ function startSSEStream(jobId) {
       }
     } catch (err) {}
 
-    eventSource.close();
-    eventSource = null;
+    if (eventSource) {
+      eventSource.close();
+      eventSource = null;
+    }
     activeJobId = null;
     toggleInputState(false);
     loadThreads();
@@ -869,15 +968,18 @@ function startSSEStream(jobId) {
       eventSource = null;
     }
     if (assistantMsgEl && !assistantMsgEl.textContent.trim()) {
-      assistantMsgEl.textContent = `[Error: ${t("err_stream_disconnected", "Stream disconnected")}]`;
+      assistantMsgEl.textContent = formatErrorText(t("err_stream_disconnected", "Stream disconnected"));
     }
+    activeJobId = null;
     toggleInputState(false);
   };
 }
 
 async function cancelJob() {
   if (activeJobId) {
-    await apiFetch(`/api/jobs/${activeJobId}/cancel`, { method: "POST" });
+    const jid = activeJobId;
+    activeJobId = null;
+    await apiFetch(`/api/jobs/${encodeURIComponent(jid)}/cancel`, { method: "POST" });
     if (eventSource) {
       eventSource.close();
       eventSource = null;

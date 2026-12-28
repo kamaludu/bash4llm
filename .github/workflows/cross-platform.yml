@@ -60,78 +60,62 @@ jobs:
           brew install bash jq
           
           # Aggiungiamo Homebrew bin in cima al PATH così che 'env bash' usi Bash 5
-          echo "$(brew --prefix)/bin" >> $GITHUB_PATH
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
 
-      - name: Prepariamo le cartelle e la whitelist dei modelli
+      - name: Esecuzione offline Smoke Test e Regression Suite
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$HOME/.config/bash4llm/groq"
-          mkdir -p "$HOME/.config/groq"
-          mkdir -p ./bin/bash4llm.d/models
-          mkdir -p ./bash4llm.d/models
-          
-          echo "llama-3.3-70b-versatile" > "$HOME/.config/bash4llm/groq/models.txt"
-          echo "llama-3.3-70b-versatile" > "$HOME/.config/groq/models.txt"
-          echo "llama-3.3-70b-versatile" > ./bin/bash4llm.d/models/models.txt
-          echo "llama-3.3-70b-versatile" > ./bash4llm.d/models/models.txt
-          echo "llama-3.3-70b-versatile" > ./bin/bash4llm.d/models/groq.txt
-          echo "llama-3.3-70b-versatile" > ./bash4llm.d/models/groq.txt
-
-      - name: Esecuzione Smoke Test / Dry-Run
-        shell: bash
-        env:
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY || 'dummy_key_for_dry_run' }}
-        run: |
-          B4L_BIN="./bin/bash4llm"
-          if [ ! -f "$B4L_BIN" ]; then
-            B4L_BIN="./bash4llm"
-          fi
-          
-          chmod +x "$B4L_BIN"
-          "$B4L_BIN" --dry-run tests/good.json
+          if [ -f "bin/bash4llm" ]; then chmod +x bin/bash4llm; elif [ -f "bash4llm" ]; then chmod +x bash4llm; fi
+          chmod +x tests/smoke.sh tests/regression_tests.sh
+          bash ./tests/smoke.sh
+          bash ./tests/regression_tests.sh
 
   test-windows-wsl:
     name: Test su Windows (WSL)
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout del codice
         uses: actions/checkout@v4
 
       - name: Avvio Istantaneo WSL Ubuntu
-        uses: Vampire/setup-wsl@v3
+        uses: Vampire/setup-wsl@v7
         with:
           distribution: Ubuntu-22.04
+          wsl-version: 2
 
-      - name: Esecuzione Test dentro WSL
+      - name: Esecuzione Test dentro WSL (Tier-1 ext4, NON Windows nativo/MSYS2)
         shell: bash
-        env:
-          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY || 'dummy_key_for_dry_run' }}
         run: |
           wsl -u root -- exec bash << 'EOF'
           set -euo pipefail
-          
-          # Verifica presenza jq dentro WSL
-          command -v jq >/dev/null 2>&1 || (apt-get update && apt-get install -y jq)
+          command -v jq >/dev/null 2>&1 || (apt-get update && apt-get install -y jq curl coreutils findutils gawk sed grep util-linux)
 
-          # Configurazione cartelle e whitelist modelli
-          mkdir -p "$HOME/.config/bash4llm/groq" "$HOME/.config/groq" ./bin/bash4llm.d/models ./bash4llm.d/models
-          echo "llama-3.3-70b-versatile" > "$HOME/.config/bash4llm/groq/models.txt"
-          echo "llama-3.3-70b-versatile" > "$HOME/.config/groq/models.txt"
-          echo "llama-3.3-70b-versatile" > ./bin/bash4llm.d/models/models.txt
-          echo "llama-3.3-70b-versatile" > ./bash4llm.d/models/models.txt
-          echo "llama-3.3-70b-versatile" > ./bin/bash4llm.d/models/groq.txt
-          echo "llama-3.3-70b-versatile" > ./bash4llm.d/models/groq.txt
+          printf '=== WSL KERNEL ===\n'
+          uname -a || true
+          printf '=== /proc/mounts ===\n'
+          cat /proc/mounts || true
 
-          # Localizzazione eseguibile e bonifica CRLF
-          B4L_BIN="./bin/bash4llm"
-          if [ ! -f "$B4L_BIN" ]; then
-            B4L_BIN="./bash4llm"
-          fi
-
-          sed -i 's/\r$//' "$B4L_BIN"
-          chmod +x "$B4L_BIN"
-          
-          # Esecuzione Dry-Run
-          "$B4L_BIN" --dry-run tests/good.json
+          # Copy workspace onto WSL ext4 (Tier-1) so drvfs/9p never triggers rc=17 and repo checkout stays untouched
+          WSL_WORK="$(mktemp -d /root/.b4l-ci-wsl.XXXXXX)"
+          trap 'rm -rf -- "${WSL_WORK:-}"' EXIT
+          mkdir -p "${WSL_WORK}/repo" "${WSL_WORK}/tmp"
+          chmod 700 "$WSL_WORK" "${WSL_WORK}/repo" "${WSL_WORK}/tmp"
+          cp -R . "${WSL_WORK}/repo/"
+          cd "${WSL_WORK}/repo"
+          for f in bin/bash4llm bash4llm tests/smoke.sh tests/regression_tests.sh; do
+            if [ -f "$f" ]; then
+              sed -i 's/\r$//' "$f"
+              chmod +x "$f"
+            fi
+          done
+          for f in extras/providers/*.sh; do
+            if [ -f "$f" ]; then
+              sed -i 's/\r$//' "$f"
+            fi
+          done
+          export RUNNER_TEMP="${WSL_WORK}/tmp"
+          bash ./tests/smoke.sh
+          bash ./tests/regression_tests.sh
           EOF
