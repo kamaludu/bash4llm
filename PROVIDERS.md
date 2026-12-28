@@ -11,7 +11,7 @@ Bash4LLM⁺ `v2.9.0.0` (`BASH4LLM_SUPPORTED_PROVIDER_API=1`)
 
 # Contratto Provider per Bash4LLM⁺
 
-Questo documento definisce il **contratto ufficiale** (API v1, `BASH4LLM_SUPPORTED_PROVIDER_API=1`) per la creazione o l'integrazione di provider esterni compatibili con Bash4LLM⁺ (`v2.9.0.0`, `post-C3`).  
+Questo documento definisce il **contratto ufficiale** (API v1, `BASH4LLM_SUPPORTED_PROVIDER_API=1`) per la creazione o l'integrazione di provider esterni compatibili con Bash4LLM⁺ (`v2.9.0.0`).  
 Un *provider* è un modulo Bash che implementa un adattatore per un'API LLM specifica (es. `gemini`, `huggingface`, `mistral`, `openrouter`, oltre al provider integrato `groq`).
 
 I provider vengono caricati in modalità isolata e risolti in base ai domini di fiducia:
@@ -251,7 +251,7 @@ call_api_streaming_example() {
 
 # Provider Contract for Bash4LLM⁺
 
-This document defines the **official contract** (API v1, `BASH4LLM_SUPPORTED_PROVIDER_API=1`) for creating or integrating external providers compatible with Bash4LLM⁺ (`v2.9.0.0`, `post-C3`).  
+This document defines the **official contract** (API v1, `BASH4LLM_SUPPORTED_PROVIDER_API=1`) for creating or integrating external providers compatible with Bash4LLM⁺ (`v2.9.0.0`).  
 A *provider* is a Bash module implementing an adapter for a specific LLM API (e.g., `gemini`, `huggingface`, `mistral`, `openrouter`, alongside built-in `groq`).
 
 Providers are loaded in an isolated sandbox and resolved based on trust domains:
