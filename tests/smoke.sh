@@ -165,14 +165,9 @@ CURL_STUB_ACTIVE=0
 mkdir -p "$B4L_DIR" "$FAKE_HOME" "$STUB_BIN"
 chmod 700 "$TEST_WORK" "$B4L_DIR" "$FAKE_HOME" "$STUB_BIN"
 
-_smoke_cleanup() {
-  if [ -n "${TEST_WORK:-}" ] && [ ! -L "$TEST_WORK" ] && [ -d "$TEST_WORK" ]; then
-    rm -rf -- "$TEST_WORK" 2>/dev/null || true
-  fi
-}
-trap '_smoke_cleanup' EXIT
-trap '_smoke_cleanup; exit 130' INT
-trap '_smoke_cleanup; exit 143' TERM
+trap 'if [ -n "${TEST_WORK:-}" ] && [ ! -L "$TEST_WORK" ] && [ -d "$TEST_WORK" ]; then rm -rf -- "$TEST_WORK" 2>/dev/null || true; fi' EXIT
+trap 'if [ -n "${TEST_WORK:-}" ] && [ ! -L "$TEST_WORK" ] && [ -d "$TEST_WORK" ]; then rm -rf -- "$TEST_WORK" 2>/dev/null || true; fi; exit 130' INT
+trap 'if [ -n "${TEST_WORK:-}" ] && [ ! -L "$TEST_WORK" ] && [ -d "$TEST_WORK" ]; then rm -rf -- "$TEST_WORK" 2>/dev/null || true; fi; exit 143' TERM
 
 _probe_sh="${STUB_BIN}/probe-exec"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$_probe_sh"
