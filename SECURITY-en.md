@@ -8,7 +8,7 @@ This document describes the threat model, filesystem assumptions, built-in secur
 
 ## 1. Supported versions
 
-Maintenance and security patch releases are provided exclusively for the latest stable version on the `main` branch of the repository (currently Core **`v2.9.0.0`** / checkpoint `post-C4`).
+Maintenance and security patch releases are provided exclusively for the latest stable version on the `main` branch of the repository (currently Core **`v2.9.0.0`**).
 
 ---
 
@@ -43,7 +43,7 @@ All HTTP calls are routed through `_exec_curl_secure()`. API keys and authorizat
 Bash4LLM⁺ never evaluates or executes model text output inside the shell. When using the optional WebApp GUI module, security headers further enforce `Content-Security-Policy: default-src 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, Host/Origin/`Sec-Fetch-Site`/CSRF validation, zero `innerHTML` usage in `app.js`, CLI option-injection blocking, and NUL-delimited `stdin` secret passing to the Core.
 
 ### Full Zero-Eval Design (`_restore_trap_no_eval`)
-In accordance with invariant **[INV-5]**, the Core contains zero `eval` constructs: signal trap restoration also operates without `eval` via `_restore_trap_no_eval()`. Hook execution (`execute_isolated_hook`) and documentation parsing (`_extract_notes_section`) rely on deterministic whitelist and AWK parsers.
+In accordance with the system architecture ([Architecture Specification](docs/timeless/timeless-arc-spec.md)), the Core contains zero `eval` constructs: signal trap restoration also operates without `eval` via `_restore_trap_no_eval()`. Hook execution (`execute_isolated_hook`) and documentation parsing (`_extract_notes_section`) rely on deterministic whitelist and AWK parsers.
 
 ### Temporary file isolation and runtime prohibition on `/tmp`
 All application data, payloads, headers, and responses reside strictly under `BASH4LLM_TMPDIR` / `RUN_TMPDIR` inside `bash4llm.d/tmp/` (`0700` directories, `0600` files, `umask 077`); `_tmpf` and startup checks forbid `/tmp`, `/var/tmp`, `/dev/shm`, `/private/tmp`, `/data/local/tmp`, and `$PREFIX/tmp` via `_is_forbidden_tmp_root()`. *(During initial startup before runtime use, only the stateless boot probes `_probe_mktemp_dir`/`_probe_stat_candidate` test `mktemp -d` and `stat` capability by creating and immediately removing an empty `0700` directory).*

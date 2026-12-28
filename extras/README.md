@@ -145,7 +145,7 @@ extras/
 ### 6. Autocompletamento e Documentazione (`extras/docs/`)
 * **Shell Completion Module (`bash4llm-completion.sh`)**
   * **Attivazione:** Sourcing diretto (`source extras/docs/bash4llm-completion.sh`) oppure sourcing del Core (`. ./bash4llm`), che carica lo script solo dopo copia di staging in `BASH4LLM_TMPDIR` e verifica obbligatoria Ed25519 + SHA-256.
-  * **Caratteristiche:** Autocompletamento contestuale nativo per Bash 4.0+ per le 69 opzioni/alias CLI in `opts=()` del Core (`post-C4`, escluso `--` e le forme `=`), modelli locali per provider attivo e codici di errore diagnostici.
+  * **Caratteristiche:** Autocompletamento contestuale nativo per Bash 4.0+ per le 69 opzioni/alias CLI in `opts=()` del Core (escluso `--` e le forme `=`), modelli locali per provider attivo e codici di errore diagnostici.
 * **Guide e Manuali:**
   * `help.txt` (`./bash4llm -h` / `--help`)
   * `manual-en.txt` (`./bash4llm --man`) e `manual-it.txt` (`./bash4llm --man-it`) — verificati via Ed25519 + SHA-256 su staging copy prima della paginazione (`less` con `LESSSECURE=1` in `_run_clean_env` su TTY, fallback a `cat`; `rc=15` se file assente, nessun fallback tra lingue)
@@ -155,7 +155,7 @@ extras/
 
 ## Gestione dell'Integrità Crittografica del Manifest
 
-Nel Core `v2.9.0.0` (`post-C4`), l'integrità di `extras/` richiede obbligatoriamente **entrambi** i controlli: il manifest `manifest.sha256` (*closed allowlist*) e la firma Ed25519 valida (`manifest.sha256.sig` verificata con `official-ed25519.pub`). L'assenza della firma causa rifiuto *fail-closed* (`rc=17`) sia con `--install-extras` sia a runtime.
+Nel Core `v2.9.0.0`, l'integrità di `extras/` richiede obbligatoriamente **entrambi** i controlli: il manifest `manifest.sha256` (*closed allowlist*) e la firma Ed25519 valida (`manifest.sha256.sig` verificata con `official-ed25519.pub`). L'assenza della firma causa rifiuto *fail-closed* (`rc=17`) sia con `--install-extras` sia a runtime.
 
 ```bash
 # 1. Generazione di una nuova coppia di chiavi Ed25519 e firma completa (chiave privata fuori dal repository)
@@ -241,7 +241,7 @@ extras/
 ### 6. Autocompletion & Documentation (`extras/docs/`)
 * **Native Shell Completion (`bash4llm-completion.sh`)**
   * **Activation:** Direct source (`source extras/docs/bash4llm-completion.sh`) or core sourcing (`. ./bash4llm`), which stages the script into `BASH4LLM_TMPDIR` and verifies its Ed25519 signature and SHA-256 digest before sourcing.
-  * **Features:** Contextual autocompletion for Bash 4.0+ covering the 69 Core CLI options/aliases in `opts=()` (`post-C4`, excluding `--` and `=` forms), cached local provider models, and diagnostic error codes.
+  * **Features:** Contextual autocompletion for Bash 4.0+ covering the 69 Core CLI options/aliases in `opts=()` (excluding `--` and `=` forms), cached local provider models, and diagnostic error codes.
 * **Technical Manuals:**
   * `help.txt` (`./bash4llm -h` / `--help`)
   * `manual-en.txt` (`./bash4llm --man`) and `manual-it.txt` (`./bash4llm --man-it`) — verified via Ed25519 + SHA-256 on a staging copy before display (`less` with `LESSSECURE=1` inside `_run_clean_env` on TTY, fallback to `cat`; explicit `rc=15` if missing, no cross-language fallback)
@@ -251,7 +251,7 @@ extras/
 
 ## Supply Chain Security & Manifest Integrity
 
-In Core `v2.9.0.0` (`post-C4`), `extras/` integrity enforces **both** `manifest.sha256` (closed allowlist) and a valid Ed25519 signature (`manifest.sha256.sig` verified against `official-ed25519.pub`). Missing or invalid signatures fail closed (`rc=17`) both during `--install-extras` and at runtime.
+In Core `v2.9.0.0`, `extras/` integrity enforces **both** `manifest.sha256` (closed allowlist) and a valid Ed25519 signature (`manifest.sha256.sig` verified against `official-ed25519.pub`). Missing or invalid signatures fail closed (`rc=17`) both during `--install-extras` and at runtime.
 
 ```bash
 # 1. Generate a new Ed25519 key pair and sign the manifest (keep private key outside repository)

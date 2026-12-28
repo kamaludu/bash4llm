@@ -4,7 +4,7 @@
 # Bash4LLM⁺ — Bash-first wrapper for the LLM
 # File: extras/hooks/sml-gate.sh
 # Component: Extra Hook Module: Structured Metadata Layout - Semantic Safety Gate
-# Target Category: T2 Boundary Integration Hook
+# Target Category: Post-Execution Semantic & Security Hook
 # Paired Template: extras/templates/sml.txt
 # Requirements: Model conditioning via SML v2.0 prompt template or --system directive
 # Copyright (C) 2026 Cristian Evangelisti

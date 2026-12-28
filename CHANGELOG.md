@@ -3,7 +3,7 @@
 # Changelog
 
 ## [Unreleased]
- * Step 12 (`post-C4`): moved `generate-manifest.sh` to `tools/generate-manifest.sh` (with `*.bak.*` exclusion and fail-closed auto-detection); removed `extras/test/` gatekeeper and `stage_dir/test` branch from Core (`--test` is now a neutral placeholder returning `rc=15`); added `.gitattributes` (`eol=lf`, `*.sig binary`); aligned `sourcing-isolation.yml` paths and repository documentation.
+ * Moved `generate-manifest.sh` to `tools/generate-manifest.sh` (with `*.bak.*` exclusion and fail-closed auto-detection); removed `extras/test/` gatekeeper and `stage_dir/test` branch from Core (`--test` is now a neutral placeholder returning `rc=15`); added `.gitattributes` (`eol=lf`, `*.sig binary`); aligned `sourcing-isolation.yml` paths and repository documentation.
 
 ## [2.9.0] – 2026‑12‑20 - RELEASE NOTES
 ### Added
@@ -16,13 +16,13 @@
  * **Esecuzione Batch Resiliente e Ranking Codici d'Uscita (`_batch_exit_rank`)**: Introduzione della gerarchia deterministica dei codici di uscita in modalità `--batch` ($17 > 15 > 10 > 11 > 16 > 12 > 13 > 14 > 0$) e tracciamento strutturato dei fallimenti atomici nel log di audit `history/batch-errors.log`.
  * **Sandboxing Isolato per `--dry-run`**: Esecuzione simulata di `buildpayload_<provider>` all'interno di una sandbox temporanea effimera ripulita da qualsiasi chiave o file cifrato (`*vault*`, `*.enc`, `*.dat`, `*.key`), con verifica del perimetro e confinamento del file `$PAYLOAD`.
 ### Changed
- * **Invarianti di Non-Interferenza CLI (Anti-Conflict Gates)**: Introdotti controlli di mutua esclusione immediati *fail-closed* (`rc=15`) che impediscono combinazioni incoerenti: `--stream` con `--json`/`--pretty` (D2); `--json-input` con `--thread` (B-07) o con `--batch` (ADV-3.1); `--dry-run` con validatori sintattici, comandi persistenti o `--vault` (D5).
+ * **Invarianti di Non-Interferenza CLI (Anti-Conflict Gates)**: Introdotti controlli di mutua esclusione immediati *fail-closed* (`rc=15`) che impediscono combinazioni incoerenti: `--stream` con `--json`/`--pretty`; `--json-input` con `--thread` o con `--batch`; `--dry-run` con validatori sintattici, comandi persistenti o `--vault`.
  * **Evoluzione Vault a `B4LV2` Encrypt-then-MAC**: Riprogettato il Key Vault OpenSSL (`extras/security/openssl-helper.sh`) con cifratura simmetrica AES-256-CBC e KDF `pbkdf2-sha512` a 220.000 iterazioni per `keys.enc` e `keys.rec`, archivio `keys.dat` protetto da chiavi separate derivate via RFC 2104 HMAC-SHA256 e verifica MAC a lunghezza costante prima di decifrare (`enc -d`). Passphrase passata via `-pass fd:3` (zero `env:`/`argv`), arresto fail-closed (`rc=17`) in assenza di PBKDF2 e rimozione di qualsiasi fallback PRNG debole.
  * **Zero-Eval Integrale nel Core (`_restore_trap_no_eval`)**: Rimosso anche l'ultimo costrutto `eval` residuo per il ripristino delle trap dei segnali, rendendo il Core 100% Zero-Eval.
  * **Firma Ed25519 Obbligatoria per Moduli Vendor**: Rimossa la variabile opzionale `BASH4LLM_REQUIRE_MANIFEST_SIG`; la presenza e validità della firma Ed25519 (`manifest.sha256.sig` con `official-ed25519.pub`) e il controllo SHA-256 con closed allowlist sono ora sempre vincolanti e fail-closed (`rc=17`) sia per `--install-extras` che per il caricamento a runtime.
  * **Hardening Filesystem (`validate_path_security`)**: Aggiunto controllo obbligatorio `nlink == 1` su file regolari (rifiuto di hardlink per prevenire evasioni anti-tamper), divieto di directory gestite su filesystem WSL 2 Tier-2 (`drvfs`/`9p`/`virtiofs`, consentito solo Tier-1 `ext4`/`tmpfs`), rifiuto percorsi UNC `//` su Cygwin e non onoranza di `BASH4LLM_IGNORE_SEC_CHECKS`.
  * **Rimozione Fallback Deboli su Thread Anonymization**: Rimosso il fallback legacy MD5 in `anonymize_thread_id`: la conversione dei thread ID avviene esclusivamente tramite SHA-256, con previa validazione sintattica dell'identificativo (`thread_validate_id`).
- * **Rimozione Flag di Test Legacy e Gatekeeper `extras/test/` (`--run-all-test`/`--run-all-tests`)**: Eliminati i vecchi flag CLI e il gatekeeper verso `extras/test/run-all-tests.sh` (`post-C4`); `--test` resta un segnaposto neutro riservato a uso futuro (`rc=15`), mentre i test automatici del repository risiedono in `tests/` (`smoke.sh`, `regression_tests.sh`).
+ * **Rimozione Flag di Test Legacy e Gatekeeper `extras/test/` (`--run-all-test`/`--run-all-tests`)**: Eliminati i vecchi flag CLI e il gatekeeper verso `extras/test/run-all-tests.sh`; `--test` resta un segnaposto neutro riservato a uso futuro (`rc=15`), mentre i test automatici del repository risiedono in `tests/` (`smoke.sh`, `regression_tests.sh`).
  * **Estensione Guardie Read-Only (`_lock_security_guards`)**: Esteso `readonly -f` a 54 funzioni critiche e bloccate le variabili `BASH4LLM_STAT_BIN`, `BASH4LLM_STAT_DIALECT` e `BASH4LLM_HEAD_C_BIN`.
  * **Sanificazione Ambiente e Rimozione Token all'Avvio**: `BASH4LLM_AUTH_TOKEN` viene eliminata con `unset` all'avvio del Core e non consente più il bypass del rate limiter locale.
  * **Allineamento Complessivo Opzioni CLI**: Riorganizzato il parser CLI su 70 opzioni/alias base e 3 forme `=val` (`--print-model-file=<p>`, `--install-extras=<dir>`, `--install-extra=<dir>`).
@@ -60,9 +60,9 @@
  * **Interfaccia TUI REPL e Localizzazione Multilingua**: Chat interattiva da terminale (`extras/chat/tui-repl.sh`) con supporto i18n via `BASH4LLM_LANG` (`en`, `it`, `de`, `es`, `fr`).
  * **Estensione della Master Test Suite (Modulo Hardening & Security)**: Integrazione di asserzioni di test avversarie per convalidare automaticamente il blocco delle funzioni `readonly`, il comportamento fail-closed in presenza di moduli manomessi e la verifica dell'isolamento dei segreti.
 ### Changed
- * **Secret Redaction in `argv` [INV-1]**: Azzerata completamente l'esposizione delle chiavi API e dei token Bearer nei vettori d'argomento del processo (`ps aux` / `/proc/<pid>/cmdline`). Gli header di autenticazione vengono scritti esclusivamente in file temporanei isolati (`0600`) in `$RUN_TMPDIR` e passati a `curl` tramite reindirizzamento di File Descriptor (`/dev/fd/3`).
+ * **Secret Redaction in `argv`**: Azzerata completamente l'esposizione delle chiavi API e dei token Bearer nei vettori d'argomento del processo (`ps aux` / `/proc/<pid>/cmdline`). Gli header di autenticazione vengono scritti esclusivamente in file temporanei isolati (`0600`) in `$RUN_TMPDIR` e passati a `curl` tramite reindirizzamento di File Descriptor (`/dev/fd/3`).
  * **Bonifica dell'Ambiente di Esecuzione all'Avvio**: Rimozione automatica all'avvio delle variabili d'ambiente ad alto rischio (`unset BASH_ENV ENV CDPATH GLOBIGNORE`) nella sezione iniziale di boot del Core.
- * **Integrità Crittografica Moduli Fail-Closed [INV-4]**: Trasformazione della funzione `verify_module_integrity()` in un modello strictly *fail-closed*, con blocco immediato ed errore canonico `17` (`BASH4LLM_ERR_SEC`) qualora il calcolo dell'hash SHA-256 fallisca o differisca dal manifesto `extras/manifest.sha256`.
+ * **Integrità Crittografica Moduli Fail-Closed**: Trasformazione della funzione `verify_module_integrity()` in un modello strictly *fail-closed*, con blocco immediato ed errore canonico `17` (`BASH4LLM_ERR_SEC`) qualora il calcolo dell'hash SHA-256 fallisca o differisca dal manifesto `extras/manifest.sha256`.
  * **Migrazione dei Provider Secondari (`gemini.sh`, `huggingface.sh`, `mistral.sh`)**: Refactoring completo delle chiamate HTTP dei provider opzionali sulla funzione centrale `_exec_curl_secure()`. Per Gemini e Hugging Face, le chiavi API sono state completamente rimosse dai parametri dell'URL (`?key=...`).
  * **Allineamento della Documentazione e dell'Indice LLM**: Aggiornamento integrale della documentazione ufficiale (`README`, `SECURITY`, `INSTALL`, `llms.txt`, `manual-it.txt`, `manual-en.txt` e `core-notes.sh`) alla versione **v2.8.0** in conformità con l'**Architecture Specification (Edition 2026.1)**.
 ### Fixed
@@ -151,7 +151,7 @@
 ## [1.0.0] – 2026‑01‑23 - RELEASE NOTES
 Announcements
 ### Added
- * Full security‑hardened release after STEP 5.6 → STEP 7.2 audit cycle
+ * Full security-hardened release
  * Dynamic model whitelist using Groq Models API (/openai/v1/models)
  * External help system (extras/docs/help.txt)
  * Provider module system (extras/providers/)

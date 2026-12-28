@@ -37,7 +37,7 @@ Operating system environment: Linux (Debian/Ubuntu/Fedora), macOS (Homebrew Bash
 
 ## Security, Vault & Content Sanitization
 
-- [Security Specification (Canonical - EN)](https://raw.githubusercontent.com/kamaludu/bash4llm/main/SECURITY-en.md): T3 Hardened security model, threat mitigations, and credential isolation invariants.
+- [Security Specification (Canonical - EN)](https://raw.githubusercontent.com/kamaludu/bash4llm/main/SECURITY-en.md): Hardened security model, threat mitigations, and credential isolation invariants.
 - [Security Specification (Italian Translation)](https://raw.githubusercontent.com/kamaludu/bash4llm/main/SECURITY.md): Security policy and vulnerability boundaries in Italian.
 - [OpenSSL Encrypted Vault Guide](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/security/OPENSSL-HELPER.md): Cryptographic vault architecture (`keys.enc`, `keys.rec`, `keys.dat`), master key wrapping, and RAM session context (`_B4L_RT_CTX`).
 - [OpenSSL Helper Module](https://raw.githubusercontent.com/kamaludu/bash4llm/main/extras/security/openssl-helper.sh): Cryptographic engine providing non-interactive vault decryption, offline recovery, and TLS diagnostics.

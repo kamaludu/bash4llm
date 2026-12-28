@@ -214,7 +214,7 @@ Key primitives (documented)
   Rotate history under HISTORY_LOCK using BASH4LLM_HISTORY_MAX_FILES, MAX_BYTES, and KEEP_DAYS.
 - save_to_history(text)
   Atomically append/save history entry, update last_history.json via ui_state_write, call rotate_history.
-- (manifest_create / manifest_add_part / manifest_read were removed in C2a.)
+- (Legacy manifest_create / manifest_add_part / manifest_read helpers were removed.)
 - anonymize_thread_id(raw_id)
   Validate raw ID via thread_validate_id first, then hash to 64-hex SHA-256 ($SAFE_THREAD_ID;
   idempotent if already 64-hex; SHA-256 only, no MD5 fallback).
@@ -265,7 +265,7 @@ Key primitives (documented)
 
 Blocks of Code / Flows
 - PRECORE_RUN_HISTORY: Handles rotating history, array mapping, and saving files.
-- PRECORE_RUN_MANIFEST: Empty placeholder (legacy manifest_create/add_part/read helpers removed in C2a).
+- PRECORE_RUN_MANIFEST: Empty placeholder (legacy manifest_create/add_part/read helpers removed).
 - PRECORE_RUN_UTIL_HELPERS: Perms, owner, temp files, hook isolation, rate limit, and signature utilities.
 - PRECORE_RUN_THREAD_ENGINE: Core thread mechanics, indexing, locks, appends, and thread cache.
 - PRECORE_RUN_RUNTIME_GLOBALS: Initialize non-destructive default values and normalize global environment flags.
@@ -478,7 +478,7 @@ Persist conversation history safely under lock.
 Key points
 - save_to_history() writes entries atomically (0600) and updates last_history.json via ui_state_write.
 - rotate_history() enforces BASH4LLM_HISTORY_MAX_FILES, BASH4LLM_HISTORY_MAX_BYTES, BASH4LLM_HISTORY_KEEP_DAYS under HISTORY_LOCK.
-- Unused multimodal manifest_create/manifest_add_part/manifest_read helpers were removed in C2a.
+- Unused multimodal manifest_create/manifest_add_part/manifest_read helpers were removed.
 
 ----------------------------------------
 NETWORK POLICY (centralized)
@@ -600,7 +600,7 @@ OPERATIONAL TIPS (concise)
 CHANGE NOTES (summary)
 ----------------------------------------
 This document provides the reference core notes aligned to:
-- bash4llm (v2.9.0.0, 2026-12-20) — post-C4 hardened Core (--man/--man-it with Ed25519 verification; legacy test aliases and extras/test gatekeeper removed; --test reserved placeholder rc=15), 11 P-NEUTRAL helpers, mandatory Ed25519 manifest snapshot, B4LV2 Encrypt-then-MAC Vault, hardened WebApp GUI (extras/gui-py/).
+- bash4llm (v2.9.0.0, 2026-12-20) — hardened Core (--man/--man-it with Ed25519 verification; legacy test aliases and extras/test gatekeeper removed; --test reserved placeholder rc=15), 11 P-NEUTRAL helpers, mandatory Ed25519 manifest snapshot, B4LV2 Encrypt-then-MAC Vault, hardened WebApp GUI (extras/gui-py/).
 - Tested runtime: Termux aarch64 (bash 5.3.20, OpenSSL 4.1.1, lockdir); other OSes/versions remain [UNKNOWN].
 All critical primitives, structures, aliases, and invariants from the SPEC are documented above.
 

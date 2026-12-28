@@ -8,7 +8,7 @@ Questo documento descrive il modello di minaccia, le assunzioni del filesystem, 
 
 ## 1. Versioni supportate
 
-La manutenzione e il rilascio di patch di sicurezza vengono forniti esclusivamente per l'ultima versione stabile presente sul ramo `main` del repository (attualmente Core **`v2.9.0.0`** / checkpoint `post-C4`).
+La manutenzione e il rilascio di patch di sicurezza vengono forniti esclusivamente per l'ultima versione stabile presente sul ramo `main` del repository (attualmente Core **`v2.9.0.0`**).
 
 ---
 
@@ -43,7 +43,7 @@ Tutte le chiamate HTTP sono convogliate in `_exec_curl_secure()`. Le chiavi API 
 Bash4LLM⁺ non valuta né esegue mai l'output testuale restituito dai modelli all'interno della shell. Nei moduli esterni l'uso della WebApp GUI applica inoltre `Content-Security-Policy: default-src 'none'`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, validazione Host/Origin/`Sec-Fetch-Site`/CSRF, zero `innerHTML` in `app.js`, blocco dell'option-injection sui parametri CLI e passaggio dei segreti al Core su `stdin` delimitati da NUL.
 
 ### Zero-Eval Integrale (`_restore_trap_no_eval`)
-In conformità all'invariante **[INV-5]**, il Core non contiene alcun costrutto `eval`: anche il ripristino dei signal handler avviene senza `eval` tramite `_restore_trap_no_eval()`. Il caricamento degli hook (`execute_isolated_hook`) e dei documenti (`_extract_notes_section`) impiega parser deterministici basati su whitelist e AWK.
+In conformità all'architettura del sistema ([Specifica Architetturale](docs/timeless/timeless-arc-spec.md)), il Core non contiene alcun costrutto `eval`: anche il ripristino dei signal handler avviene senza `eval` tramite `_restore_trap_no_eval()`. Il caricamento degli hook (`execute_isolated_hook`) e dei documenti (`_extract_notes_section`) impiega parser deterministici basati su whitelist e AWK.
 
 ### Isolamento dei file temporanei e divieto di runtime in `/tmp`
 Tutti i dati applicativi, payload, header e risposte risiedono esclusivamente sotto `BASH4LLM_TMPDIR` / `RUN_TMPDIR` dentro `bash4llm.d/tmp/` (`0700` per directory, `0600` per file, `umask 077`); `_tmpf` e la validazione di avvio vietano `/tmp`, `/var/tmp`, `/dev/shm`, `/private/tmp`, `/data/local/tmp` e `$PREFIX/tmp` tramite `_is_forbidden_tmp_root()`. *(A livello di boot iniziale prima dell'uso applicativo, le sole probe stateless `_probe_mktemp_dir`/`_probe_stat_candidate` possono verificare la capacità di `mktemp -d` e `stat` creando ed eliminando subito una directory vuota `0700`)*.
