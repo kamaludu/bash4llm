@@ -972,7 +972,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "$#" -gt 0 ]; then
           fi
         fi
         ;;
-      --|--help|-h|--version|--test|--run-all-test|--run-all-tests|--gui|--webapp)
+      --|--help|-h|--man|--man-it|--version|--test|--gui|--webapp)
         break
         ;;
     esac
@@ -4109,7 +4109,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "$#" -gt 0 ]; then
           fi
         fi
         ;;
-      --|--help|-h|--version|--test|--run-all-test|--run-all-tests|--gui|--webapp)
+      --|--help|-h|--man|--man-it|--version|--test|--gui|--webapp)
         break
         ;;
       *)
@@ -8988,6 +8988,70 @@ is_tty_out() {
   [ -t 1 ]
 }
 
+_display_manual_cli() {
+  local lang="${1:-en}" extras_base="" man_file=""
+  case "$lang" in
+    en|it) ;;
+    *)
+      log_error "ARGS" "Unsupported manual language: $lang"
+      return "${BASH4LLM_ERR_TMP:-15}"
+      ;;
+  esac
+  extras_base="${BASH4LLM_EXTRAS_DIR:-}"
+  extras_base="${extras_base%/}"
+  if [ -z "$extras_base" ]; then
+    log_error "SEC" "BASH4LLM_EXTRAS_DIR is empty; cannot verify manual"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  man_file="${extras_base}/docs/manual-${lang}.txt"
+  if [ -L "$man_file" ] || { [ -e "$man_file" ] && [ ! -f "$man_file" ]; }; then
+    log_error "SEC" "Symbolic link or non-regular manual file rejected: $man_file"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if [ ! -f "$man_file" ]; then
+    log_error "DOCS" "Manual file not found: $man_file (install extras with: $0 --install-extras)"
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+  if [ ! -r "$man_file" ] || ! validate_path_security "$man_file"; then
+    log_error "SEC" "Manual file failed security or readability check: $man_file"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if [ -z "${BASH4LLM_TMPDIR:-}" ]; then
+    log_error "SEC" "BASH4LLM_TMPDIR is unset; cannot stage manual"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if [ ! -d "$BASH4LLM_TMPDIR" ]; then
+    safe_mkdir "$BASH4LLM_TMPDIR" 700 || return $?
+  fi
+  if [ -L "${BASH4LLM_TMPDIR%/}" ] || [ ! -d "$BASH4LLM_TMPDIR" ] || [ ! -w "$BASH4LLM_TMPDIR" ]; then
+    log_error "SEC" "BASH4LLM_TMPDIR unavailable or unsafe for staging manual"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  (
+    local man_staged="" _less_bin="" _env_bin="" _cat_bin="" _rc=0
+    trap '[ -n "${man_staged:-}" ] && [ ! -L "$man_staged" ] && rm -f -- "$man_staged" 2>/dev/null || true' EXIT
+    trap '[ -n "${man_staged:-}" ] && [ ! -L "$man_staged" ] && rm -f -- "$man_staged" 2>/dev/null || true; exit 130' INT
+    trap '[ -n "${man_staged:-}" ] && [ ! -L "$man_staged" ] && rm -f -- "$man_staged" 2>/dev/null || true; exit 143' TERM
+    man_staged="$( ( umask 077; mktemp "${BASH4LLM_TMPDIR%/}/.staged.man.XXXXXX" ) 2>/dev/null || true)"
+    if [ -z "$man_staged" ] || ! _safe_copy_regular_file "$man_file" "$man_staged" || [ -L "$man_staged" ] || [ ! -f "$man_staged" ]; then
+      log_error "SEC" "Failed to stage manual file safely: $man_file"
+      exit "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    if ! verify_module_integrity "$man_staged" "vendor" "docs/manual-${lang}.txt"; then
+      log_error "SEC" "Manual failed cryptographic integrity or Ed25519 signature check: $man_file"
+      exit "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    if [ -t 1 ] && [ -t 0 ] && _less_bin="$(type -P less 2>/dev/null)" && [ -n "$_less_bin" ] && _env_bin="$(type -P env 2>/dev/null)" && [ -n "$_env_bin" ]; then
+      _run_clean_env "$_env_bin" LESSSECURE=1 "$_less_bin" -- "$man_staged" || _rc=$?
+    elif _cat_bin="$(type -P cat 2>/dev/null)" && [ -n "$_cat_bin" ]; then
+      _run_clean_env "$_cat_bin" -- "$man_staged" || _rc=$?
+    else
+      cat -- "$man_staged" || _rc=$?
+    fi
+    exit "$_rc"
+  )
+}
+
 # ------------------------------------
 # Sourcing Guard & Session Unlock
 # ------------------------------------
@@ -9059,6 +9123,7 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
                  _b4l_provider_build_payload_openai _b4l_provider_call_sync _b4l_provider_call_streaming \
                  _b4l_provider_call_streaming_openai _b4l_provider_fetch_json _b4l_provider_save_models \
                  _b4l_provider_validate_key _b4l_provider_auto_select_model \
+                 _display_manual_cli \
                  diagnose_tls_connection emit_json_diagnostics _cleanup_sourced_env 2>/dev/null || true
     unset BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT BASH4LLM_HEAD_C_BIN _B4L_PATH_ERR_REASON _B4L_LAST_HTTP_CODE 2>/dev/null || true
   }
@@ -9298,9 +9363,9 @@ while [ $# -gt 0 ]; do
     --show-config) SHOW_CONFIG=1; shift ;;
     --diagnostics|--diagnostic) DIAGNOSTICS=1; shift ;;
     # --------------------------------------------------
-    # Test Suite Orchestration Entrypoint Gatekeeper
+    # Test Suite Entrypoint Gatekeeper (reserved for Test Suite v2)
     # --------------------------------------------------
-    --test|--run-all-test|--run-all-tests)
+    --test)
       shift
       extras_base="${BASH4LLM_EXTRAS_DIR:-}"
       extras_base="${extras_base%/}"
@@ -9316,8 +9381,7 @@ while [ $# -gt 0 ]; do
       fi
 
       if [ ! -f "$suite_script" ]; then
-        log_error "TEST" "Master test suite orchestrator not found at: $suite_script"
-        log_error "TEST" "Please install optional extras using: $0 --install-extras"
+        log_error "TEST" "Test suite orchestrator not installed (reserved for Test Suite v2): $suite_script"
         exit "$BASH4LLM_ERR_TMP"
       fi
 
@@ -9454,6 +9518,14 @@ while [ $# -gt 0 ]; do
         printf 'Help file not found: %s\n' "$help_file" >&2
       fi
       exit 0 ;;
+    --man)
+      _man_rc=0
+      _display_manual_cli "en" || _man_rc=$?
+      exit "$_man_rc" ;;
+    --man-it)
+      _man_rc=0
+      _display_manual_cli "it" || _man_rc=$?
+      exit "$_man_rc" ;;
     --bootstrap-only)
       BOOTSTRAP_ONLY=1
       shift
