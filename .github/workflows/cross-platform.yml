@@ -74,14 +74,16 @@ jobs:
   test-windows-wsl:
     name: Test su Windows (WSL)
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout del codice
         uses: actions/checkout@v4
 
       - name: Avvio Istantaneo WSL Ubuntu
-        uses: Vampire/setup-wsl@v3
+        uses: Vampire/setup-wsl@v7
         with:
           distribution: Ubuntu-22.04
+          wsl-version: 2
 
       - name: Esecuzione Test dentro WSL (Tier-1 ext4, NON Windows nativo/MSYS2)
         shell: bash
@@ -89,6 +91,11 @@ jobs:
           wsl -u root -- exec bash << 'EOF'
           set -euo pipefail
           command -v jq >/dev/null 2>&1 || (apt-get update && apt-get install -y jq curl coreutils findutils gawk sed grep util-linux)
+
+          printf '=== WSL KERNEL ===\n'
+          uname -a || true
+          printf '=== /proc/mounts ===\n'
+          cat /proc/mounts || true
 
           # Copy workspace onto WSL ext4 (Tier-1) so drvfs/9p never triggers rc=17 and repo checkout stays untouched
           WSL_WORK="$(mktemp -d /root/.b4l-ci-wsl.XXXXXX)"
