@@ -24,7 +24,7 @@ A Bash wrapper (`v2.9.0.0`) for secure interfacing with LLM APIs. It includes a 
 The project Core (`./bash4llm`) is a single standalone Bash script relying solely on standard system dependencies (Bash >= 4.0, `printf`, `stat`/`gnustat`/`gstat`, `curl`, `jq >= 1.6`, POSIX/core utilities), requiring no compilation or Python/Node runtime for CLI and TUI.
 
 Target compatibility: Linux (Debian/Ubuntu/Fedora), macOS (Homebrew Bash >= 4.0; `/bin/bash 3.2` excluded), WSL 2 (Tier-1 `ext4`/`tmpfs` filesystems only for managed directories), Cygwin (`acl`/`noacl`; UNC `//` paths rejected), Termux (Android), OpenBSD 7.9/8.0 `amd64`, FreeBSD >= 14, NetBSD >= 10, DragonFly BSD. Excluded: Bash < 4.0, non-Bash shells, MSYS2/MinGW/Git Bash (`rc=15`).
-> **Verification note:** Core `v2.9.0.0` (`post-C3`) empirically verified on **Termux `aarch64` (Bash 5.3.20 / `lockdir`)**; execution on all other target operating systems/architectures is currently classified as `[UNKNOWN]`.
+> **Verification note:** Core `v2.9.0.0` (`post-C4`) empirically verified on **Termux `aarch64` (Bash 5.3.20 / `lockdir`)**; execution on all other target operating systems/architectures is currently classified as `[UNKNOWN]`.
 
 ---
 
@@ -92,7 +92,7 @@ cd bash4llm
 # 4. Initialization and model refresh (requires API key for active provider)
 ./bash4llm --refresh-models
 ```
-*(Note: `--install-extras` enforces a closed allowlist against `manifest.sha256` + mandatory `manifest.sha256.sig`; any staging or maintenance files not included in the manifest must be filtered out beforehand).*
+*(Note: `--install-extras` enforces a closed allowlist against `manifest.sha256` + mandatory `manifest.sha256.sig`; the repository `extras/` directory is directly installable without staging because the manifest signer lives in `tools/generate-manifest.sh`).*
 
 On first launch without an environment variable set, the script will prompt for interactive input of the API key (hidden input on screen).
 
@@ -131,7 +131,7 @@ Use of a secondary provider:
 
 ## Extended Modules (*Extras*)
 
-While the Core `./bash4llm` executable relies solely on standard system dependencies (Bash >= 4.0, `jq`, `curl`, `stat`, POSIX/core utilities), the `extras/` directory extends the runtime with optional modules and targeted soft dependencies. All modules adhere to **Zero-Eval**, workspace isolation (`BASH4LLM_TMPDIR` / `RUN_TMPDIR`, zero `/tmp` usage), and the Principle of Least Privilege (`0700` for directories and runtime entrypoints `chat/tui-repl.sh`, `gui-py/gui-py.sh`, `security/output-sanitizer.sh`, plus `test/*.sh` for upcoming Suite v2; `0600` for remaining regular files).
+While the Core `./bash4llm` executable relies solely on standard system dependencies (Bash >= 4.0, `jq`, `curl`, `stat`, POSIX/core utilities), the `extras/` directory extends the runtime with optional modules and targeted soft dependencies. All modules adhere to **Zero-Eval**, workspace isolation (`BASH4LLM_TMPDIR` / `RUN_TMPDIR`, zero `/tmp` usage), and the Principle of Least Privilege (`0700` for directories and runtime entrypoints `chat/tui-repl.sh`, `gui-py/gui-py.sh`, `security/output-sanitizer.sh`; `0600` for remaining regular files).
 
 * **Advanced User Interfaces**:
   * **TUI REPL (`extras/chat/tui-repl.sh`)**: Native full-screen interactive Bash 4.0+ Terminal UI with multilingual support (`--chat`, `--tui`).
@@ -143,16 +143,16 @@ While the Core `./bash4llm` executable relies solely on standard system dependen
 * **Advanced Session Engine (`extras/session/session-engine.sh`)**: Loaded via staging copy and Ed25519 + SHA-256 verification (`BASH4LLM_SESSION_ENGINE=on` default), providing NDJSON segmentation, rotation (`.gz`), deduplication, byte-budgeting, and TTL caching.
 * **Semantic Safety Hooks (`extras/hooks/sml-gate.sh`)**: Isolated hook enabled explicitly via opt-in `BASH4LLM_HOOK_MODULE=sml-gate` (`--validate-sml` runs the Core's built-in SML v2.0 validator).
 * **Shell Autocompletion & Offline Documentation (`extras/docs/`)**: `bash4llm-completion.sh` (sourced on `. ./bash4llm` only after Ed25519 + SHA-256 verification), `help.txt`, `core-notes.sh`, `manual-en.txt` (`--man`), and `manual-it.txt` (`--man-it`).
-* **Test Suite v2 Entrypoint (`extras/test/run-all-tests.sh`)**: The `--test` flag is reserved for the verified orchestrator of the upcoming **Test Suite v2** *(legacy `extras/test/` is currently excluded and old `--run-all-test` / `--run-all-tests` flags have been removed)*.
+* **Repository Automated Tests (`tests/`)**: `tests/smoke.sh` and `tests/regression_tests.sh` verify the Core offline without network calls. The `--test` flag remains a neutral placeholder reserved for future use (`rc=15`); legacy `--run-all-test` / `--run-all-tests` flags and the `extras/test/` gatekeeper have been removed.
 
 ### Supply Chain Integrity & Manifest
 Loading `vendor` modules enforces a fail-closed **Manifest-Authorized** model (`rc=17`): every component must pass `validate_path_security` (`nlink == 1`), appear in the `extras/manifest.sha256` closed allowlist, and be authenticated by a mandatory **Ed25519** signature (`manifest.sha256.sig` + `official-ed25519.pub`). Unsigned user-created modules belong in `bash4llm.d/local-extras/providers/` (`--provider local:<name>`).
 
 ```bash
-# Generate Ed25519 key pair and sign manifest (mandatory for Core post-C3)
-./extras/security/generate-manifest.sh --generate-key
+# Generate Ed25519 key pair and sign manifest (mandatory for Core post-C4; keep key outside repo)
+./tools/generate-manifest.sh --generate-key --key /path/outside/repo/extras-private-key.pem
 # Or sign using an existing private key:
-./extras/security/generate-manifest.sh --key /path/to/private-key.pem
+./tools/generate-manifest.sh --key /path/outside/repo/extras-private-key.pem
 ```
 *(Note: `--no-sign-if-missing-key` regenerates local checksums only, producing a manifest rejected by Core `v2.9.0.0` until signed with `.sig`).*
 
@@ -266,7 +266,7 @@ The `./bash4llm` executable integrates continuous checks on code and execution e
 | `--chat`, `--tui` | No | Launches interactive TUI/REPL interface. |
 | `--gui`, `--webapp` | No | Launches local browser WebApp GUI. |
 | `--bootstrap-only` | No | Executes startup phase and filesystem checks, then exits. |
-| `--test` | No | Invokes the Ed25519-verified orchestrator in `extras/test/run-all-tests.sh` (reserved for upcoming Test Suite v2). |
+| `--test` | No | Neutral placeholder reserved for future use (`rc=15`). Repository tests reside in `tests/`. |
 
 ### Configuration, maintenance, and documentation
 | Flag | Argument | Description |
