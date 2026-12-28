@@ -843,15 +843,36 @@ chmod 700 "${_s6}/bash4llm.d/templates"
 RUN_B4L_ENV=("GROQ_API_KEY=gsk_dummy")
 expect_cli_rc "SEC-06" "SECURITY" "--template traversal rifiutato" 17 "$_s6" -m test-model-001 --template "../secret.txt"
 
-# SEC-07: BASH4LLM_DIR in root temporanea vietata (/tmp) -> rc=15 senza creare directory
+# SEC-07: BASH4LLM_DIR in root temporanea vietata -> rc=15 senza creare directory
+# (su macOS /tmp è symlink verso private/tmp: verifica rc=15 su /private/tmp e rc=17 sul symlink /tmp)
 _s7="${TEST_WORK}/sec07"
-_forb_dir="/tmp/b4l-forbidden-test-$$-${RANDOM}"
-RUN_B4L_ENV=("BASH4LLM_DIR=${_forb_dir}")
-run_b4l "$_s7" --version
-if [ "$LAST_RC" -eq 15 ] && [ ! -e "$_forb_dir" ]; then
-  record_pass "SEC-07" "SECURITY" "BASH4LLM_DIR in /tmp rifiutato senza creazione (rc=15)"
+if [ "$_uname_s" = "Darwin" ] && [ -L "/tmp" ]; then
+  _forb_dir="/private/tmp/b4l-forbidden-test-$$-${RANDOM}"
+  _forb_sym="/tmp/b4l-forbidden-test-$$-${RANDOM}"
+  RUN_B4L_ENV=("BASH4LLM_DIR=${_forb_dir}")
+  run_b4l "$_s7" --version
+  _s7_rc_real="$LAST_RC"
+  RUN_B4L_ENV=("BASH4LLM_DIR=${_forb_sym}")
+  run_b4l "$_s7" --version
+  _s7_rc_sym="$LAST_RC"
+  _s7_ex=0
+  if [ -e "$_forb_dir" ] || [ -e "$_forb_sym" ]; then _s7_ex=1; fi
+  if [ "$_s7_rc_real" -eq 15 ] && [ "$_s7_rc_sym" -eq 17 ] && [ "$_s7_ex" -eq 0 ]; then
+    record_pass "SEC-07" "SECURITY" "BASH4LLM_DIR in /private/tmp (rc=15) e symlink /tmp (rc=17) rifiutati senza creazione"
+  else
+    record_fail "SEC-07" "SECURITY" "BASH4LLM_DIR in /private/tmp e /tmp" "real_rc=${_s7_rc_real} sym_rc=${_s7_rc_sym} exists=${_s7_ex}"
+  fi
 else
-  record_fail "SEC-07" "SECURITY" "BASH4LLM_DIR in /tmp" "rc=$LAST_RC exists=$([ -e "$_forb_dir" ] && echo 1 || echo 0)"
+  _forb_dir="/tmp/b4l-forbidden-test-$$-${RANDOM}"
+  RUN_B4L_ENV=("BASH4LLM_DIR=${_forb_dir}")
+  run_b4l "$_s7" --version
+  _s7_ex=0
+  if [ -e "$_forb_dir" ]; then _s7_ex=1; fi
+  if [ "$LAST_RC" -eq 15 ] && [ "$_s7_ex" -eq 0 ]; then
+    record_pass "SEC-07" "SECURITY" "BASH4LLM_DIR in /tmp rifiutato senza creazione (rc=15)"
+  else
+    record_fail "SEC-07" "SECURITY" "BASH4LLM_DIR in /tmp" "rc=$LAST_RC exists=${_s7_ex}"
+  fi
 fi
 
 # SEC-08: BASH4LLM_TMPDIR fuori da BASH4LLM_DIR -> rc=17
