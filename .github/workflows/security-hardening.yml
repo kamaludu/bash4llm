@@ -31,7 +31,7 @@ jobs:
           fi
 
           if [ -z "$B4L_BIN" ] || [ ! -f "$B4L_BIN" ]; then
-            echo "❌ ERROR: Executable file '\''bash4llm'\'' not found in repository!"
+            printf '%s\n' "❌ ERROR: Executable file 'bash4llm' not found in repository!"
             exit 1
           fi
 
@@ -89,7 +89,7 @@ jobs:
           # Active Socket Polling to guarantee server readiness
           echo "Waiting for Security Mock Server on port 19090..."
           READY=0
-          for i in {1..30}; do
+          for _ in {1..30}; do
             if python3 -c 'import socket; s = socket.socket(); s.connect(("127.0.0.1", 19090)); s.close()' 2>/dev/null; then
               READY=1
               break
@@ -107,8 +107,12 @@ jobs:
 
           # 2. High-Frequency Continuous Process Sampler in Background (5ms interval)
           (
-            for i in {1..200}; do
-              if ps aux | grep -v grep | grep -q "$SECRET_KEY"; then
+            for _ in {1..200}; do
+              if SECRET_PROBE="$SECRET_KEY" awk '
+                BEGIN { k = ENVIRON["SECRET_PROBE"] }
+                index($0, k) > 0 { found = 1; exit 0 }
+                END { exit(found ? 0 : 1) }
+              ' < <(ps aux); then
                 echo "LEAK_DETECTED" > "$LEAK_FILE"
                 break
               fi
@@ -118,8 +122,8 @@ jobs:
           SAMPLER_PID=$!
 
           # 3. Execute REAL HTTP Request and verify exit code 0 + POST actually received (no || true!)
-          "$B4L_BIN" "Security Audit Prompt" > /dev/null 2>&1
-          REQ_RC=$?
+          REQ_RC=0
+          "$B4L_BIN" "Security Audit Prompt" > /dev/null 2>&1 || REQ_RC=$?
           wait $SAMPLER_PID 2>/dev/null || true
 
           if [ "$REQ_RC" -ne 0 ] || [ ! -s "$POST_SEEN_FILE" ]; then
