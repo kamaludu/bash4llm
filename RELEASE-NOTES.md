@@ -93,4 +93,4 @@
 
 ---
 
-*This release notes document corresponds to release <a href='https://github.com/kamaludu/bash4llm/releases/tag/v2.9.0'>Bash4LLM⁺ v2.9.0</a>.*
+*This release notes document corresponds to release <a href='https://github.com/kamaludu/bash4llm/releases/tag/2.9.0'>Bash4LLM⁺ v2.9.0</a>.*
