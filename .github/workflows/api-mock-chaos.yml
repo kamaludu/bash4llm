@@ -31,7 +31,7 @@ jobs:
           fi
 
           if [ -z "$B4L_BIN" ] || [ ! -f "$B4L_BIN" ]; then
-            echo "❌ ERROR: Executable file '\''bash4llm'\'' not found in repository!"
+            printf '%s\n' "❌ ERROR: Executable file 'bash4llm' not found in repository!"
             exit 1
           fi
 
@@ -95,7 +95,7 @@ jobs:
           # 2. Active Socket Polling
           echo "Waiting for Mock Server on port 18080..."
           READY=0
-          for i in {1..30}; do
+          for _ in {1..30}; do
             if python3 -c 'import socket; s = socket.socket(); s.connect(("127.0.0.1", 18080)); s.close()' 2>/dev/null; then
               READY=1
               break
