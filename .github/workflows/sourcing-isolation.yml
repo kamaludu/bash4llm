@@ -5,11 +5,13 @@ on:
     branches: [ main ]
     paths:
       - 'bash4llm'
+      - 'bin/bash4llm'
       - '.github/workflows/sourcing-isolation.yml'
   pull_request:
     branches: [ main ]
     paths:
       - 'bash4llm'
+      - 'bin/bash4llm'
       - '.github/workflows/sourcing-isolation.yml'
   workflow_dispatch:
 
@@ -23,8 +25,11 @@ jobs:
           bash -c '
             set -euo pipefail
             
-            # Dynamic Path Detection
-            B4L_BIN="./bash4llm"
+            # Dynamic Path Detection (prefer canonical bin/bash4llm)
+            B4L_BIN="./bin/bash4llm"
+            if [ ! -f "$B4L_BIN" ]; then
+              B4L_BIN="./bash4llm"
+            fi
             if [ ! -f "$B4L_BIN" ]; then
               B4L_BIN=$(find . -maxdepth 2 -name "bash4llm" -type f | head -n 1 || true)
             fi
