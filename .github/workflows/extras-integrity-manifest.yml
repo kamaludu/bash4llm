@@ -128,14 +128,20 @@ jobs:
 
           CI_WORK="$(mktemp -d "${RUNNER_TEMP:-$PWD}/.b4l-inst.XXXXXX")"
           trap 'rm -rf -- "${CI_WORK:-}"' EXIT
-          mkdir -p "${CI_WORK}/bash4llm.d"
-          chmod 700 "$CI_WORK" "${CI_WORK}/bash4llm.d"
+          mkdir -p "${CI_WORK}/bash4llm.d" "${CI_WORK}/extras-src"
+          chmod 700 "$CI_WORK" "${CI_WORK}/bash4llm.d" "${CI_WORK}/extras-src"
+
+          # Stage clean runtime bundle excluding maintainer-only generate-manifest.sh
+          # (explicitly excluded by generate-manifest.sh; any other unlisted file still fails rc=17)
+          cp -R -P ./extras/. "${CI_WORK}/extras-src/"
+          rm -f -- "${CI_WORK}/extras-src/security/generate-manifest.sh"
+          chmod -R go-rwx -- "${CI_WORK}/extras-src"
 
           # Core v2.9.0.0 requires a valid Ed25519 signature (fail-closed rc=17 if missing/invalid).
-          if [ ! -s "extras/manifest.sha256.sig" ] || [ ! -s "extras/official-ed25519.pub" ]; then
+          if [ ! -s "${CI_WORK}/extras-src/manifest.sha256.sig" ] || [ ! -s "${CI_WORK}/extras-src/official-ed25519.pub" ]; then
             echo "FAIL/BLOCKED: extras/manifest.sha256.sig o official-ed25519.pub assenti (Core fail-closed rc=17)."
             exit 1
           fi
 
-          BASH4LLM_DIR="${CI_WORK}/bash4llm.d" BASH4LLM_VAULT_ENABLED=0 "$B4L_BIN" --install-extras ./extras
+          BASH4LLM_DIR="${CI_WORK}/bash4llm.d" BASH4LLM_VAULT_ENABLED=0 "$B4L_BIN" --install-extras "${CI_WORK}/extras-src"
           echo "✅ Installer sanity test passed (Ed25519 fail-closed verified)!"
