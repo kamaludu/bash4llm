@@ -60,7 +60,7 @@ jobs:
           brew install bash jq
           
           # Aggiungiamo Homebrew bin in cima al PATH così che 'env bash' usi Bash 5
-          echo "$(brew --prefix)/bin" >> $GITHUB_PATH
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
 
       - name: Esecuzione offline Smoke Test e Regression Suite
         shell: bash
