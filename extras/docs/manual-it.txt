@@ -254,7 +254,7 @@ OPZIONI
         punta a un file, lo sovrascrive atomicamente in modo sicuro (0600).
 
     --threshold NUMBER
-        Imposta la soglia, espressa in byte/caratteri (predefinita: 1000),
+        Imposta la soglia, espressa in byte (predefinita: 1000),
         oltre la quale la risposta viene salvata automaticamente nella
         directory della cronologia delle interazioni.
 
@@ -418,9 +418,9 @@ OPZIONI
         Emette errori diagnostici strutturati su singola riga JSON su stderr.
 
     --test
-        Riservato alla futura Test Suite v2 (extras/test/ è attualmente
-        esclusa). Il Core verifica la firma Ed25519 e delega a
-        extras/test/run-all-tests.sh solo se tale suite è presente e firmata.
+        Segnaposto riservato a uso futuro. Stampa un avviso neutro ed esce
+        con codice 15 (BASH4LLM_ERR_TMP). I test automatici del repository
+        risiedono in tests/ (smoke.sh e regression_tests.sh).
 
     --bootstrap-only
         Esegue il bootstrap dell'ambiente ed esce senza effettuare chiamate API.
@@ -748,15 +748,17 @@ DETTAGLI DI IMPLEMENTAZIONE INTERNI
     curl con -H @"$hdr_file" (zero segreti in argv / ps) e rimossi subito dopo.
 
   2. Integrità Crittografica dei Moduli, Verifica Manifest e Funzioni Read-Only
-    Gli extra vendor (provider, hook, openssl-helper.sh, session-engine.sh,
-    bash4llm-completion.sh, tui-repl.sh, gui-py.sh) vengono validati tramite
-    validate_path_security (nessun symlink, proprietario EUID, nessuna
-    scrittura gruppo/altri, nlink == 1 su file regolari), copiati in staging
-    privato con _safe_copy_regular_file e verificati in modalità fail-closed
-    (rc=17) contro uno snapshot di manifest.sha256, della firma Ed25519
-    obbligatoria (.sig) e di official-ed25519.pub. Al termine del bootstrap,
-    _lock_security_guards blocca come readonly le funzioni critiche di
-    sicurezza/stat/P-NEUTRAL e i percorsi degli eseguibili verificati.
+    Gli extra vendor vengono validati tramite validate_path_security (nessun
+    symlink, proprietario EUID, nessuna scrittura gruppo/altri, nlink == 1 su
+    file regolari) e verificati in modalità fail-closed (rc=17) contro uno
+    snapshot di manifest.sha256, della firma Ed25519 obbligatoria (.sig) e di
+    official-ed25519.pub. I moduli caricati/letti (provider, hook,
+    openssl-helper.sh, session-engine.sh, bash4llm-completion.sh, manual-*.txt)
+    vengono prima copiati in staging privato con _safe_copy_regular_file; gli
+    entrypoint delegati via exec bash (tui-repl.sh, gui-py.sh) vengono
+    verificati in-place. Al termine del bootstrap, _lock_security_guards blocca
+    come readonly le funzioni critiche di sicurezza/stat/P-NEUTRAL e i percorsi
+    degli eseguibili verificati.
 
   3. Anonimizzazione PII dei Thread e Locking
     Gli ID thread grezzi vengono prima validati con thread_validate_id e poi
