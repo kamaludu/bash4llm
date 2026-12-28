@@ -3,9 +3,11 @@
 # Changelog
 
 ## [Unreleased]
- * Moved `generate-manifest.sh` to `tools/generate-manifest.sh` (with `*.bak.*` exclusion and fail-closed auto-detection); removed `extras/test/` gatekeeper and `stage_dir/test` branch from Core (`--test` is now a neutral placeholder returning `rc=15`); added `.gitattributes` (`eol=lf`, `*.sig binary`); aligned `sourcing-isolation.yml` paths and repository documentation.
 
-## [2.9.0] – 2026‑12‑20 - RELEASE NOTES
+## [2.9.0] – 2026‑12‑28 - RELEASE NOTES
+### Added
+ * **Ricollocazione strumento manifest (`tools/generate-manifest.sh`)**: Spostato lo script di generazione e firma fuori dal bundle runtime `extras/` in `tools/`, rendendo `extras/` direttamente installabile 1:1 con `./bash4llm --install-extras ./extras` senza passaggi di staging manuali.
+ * **Protezione checkout multipiattaforma (`.gitattributes`)**: Normalizzazione fine riga `eol=lf` per script e metadati e preservazione binaria (`*.sig binary`) per firme crittografiche.
 ### Added
  * **Documentazione Offline Verificata Ed25519 (`--man`, `--man-it`)**: Aggiunte le opzioni CLI per consultare i manuali utente (`extras/docs/manual-en.txt` e `extras/docs/manual-it.txt`), verificati tramite copia di staging, firma Ed25519 e SHA-256 (`_display_manual_cli`), con paginazione sicura (`less` con `LESSSECURE=1` in `_run_clean_env` su TTY o fallback a `cat`, fallimento esplicito `rc=15` se assente).
  * **Architettura WebApp GUI (`extras/gui-py/`)**: Nuova interfaccia grafica locale per browser (`--gui`, `--webapp`) in Python >= 3.10 (FastAPI + Uvicorn) e frontend HTML5/CSS/Vanilla JS (zero CDN, zero `innerHTML`). Implementa streaming SSE, CSP restrittiva (`default-src 'none'`), `nosniff`, `DENY`, `no-referrer`, `Cache-Control: no-store`, validazione Host/Origin/`Sec-Fetch-Site`/CSRF, upload confinati in `gui_uploads/` (cap 10 MiB, validazione UTF-8/C0/C1/Bidi, `O_EXCL|O_NOFOLLOW`), protezione option-injection CLI, IPC `B4LV2` verso il Core verificato Ed25519 e arresto automatico per inattività dopo 30 minuti (1800 s).
