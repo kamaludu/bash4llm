@@ -110,6 +110,11 @@ jobs:
               chmod +x "$f"
             fi
           done
+          for f in extras/providers/*.sh; do
+            if [ -f "$f" ]; then
+              sed -i 's/\r$//' "$f"
+            fi
+          done
           export RUNNER_TEMP="${WSL_WORK}/tmp"
           bash ./tests/smoke.sh
           bash ./tests/regression_tests.sh
