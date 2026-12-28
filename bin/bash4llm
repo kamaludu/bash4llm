@@ -9363,58 +9363,11 @@ while [ $# -gt 0 ]; do
     --show-config) SHOW_CONFIG=1; shift ;;
     --diagnostics|--diagnostic) DIAGNOSTICS=1; shift ;;
     # --------------------------------------------------
-    # Test Suite Entrypoint Gatekeeper (reserved for Test Suite v2)
+    # Test Option Placeholder (reserved for future use)
     # --------------------------------------------------
     --test)
-      shift
-      extras_base="${BASH4LLM_EXTRAS_DIR:-}"
-      extras_base="${extras_base%/}"
-      if [ -z "$extras_base" ]; then
-        log_error "SEC" "BASH4LLM_EXTRAS_DIR is empty; cannot verify test orchestrator"
-        exit "${BASH4LLM_ERR_SEC:-17}"
-      fi
-      suite_script="${extras_base}/test/run-all-tests.sh"
-
-      if [ -L "$suite_script" ] || { [ -e "$suite_script" ] && [ ! -f "$suite_script" ]; }; then
-        log_error "SEC" "Unsafe file type or symbolic link detected for test orchestrator: $suite_script"
-        exit "${BASH4LLM_ERR_SEC:-17}"
-      fi
-
-      if [ ! -f "$suite_script" ]; then
-        log_error "TEST" "Test suite orchestrator not installed (reserved for Test Suite v2): $suite_script"
-        exit "$BASH4LLM_ERR_TMP"
-      fi
-
-      if [ ! -r "$suite_script" ]; then
-        log_error "SEC" "Test orchestrator is unreadable: $suite_script"
-        exit "${BASH4LLM_ERR_SEC:-17}"
-      fi
-
-      # Strict Path Security, Ed25519 Signature & SHA-256 Enforcement (D10/INV-4a)
-      if ! verify_module_integrity "$suite_script" "vendor" "test/run-all-tests.sh"; then
-        log_error "SEC" "Test suite orchestrator failed integrity or Ed25519 signature check: $suite_script"
-        exit "${BASH4LLM_ERR_SEC:-17}"
-      fi
-
-      if [ "${DEBUG:-0}" -eq 1 ]; then
-        log_info "TEST" "Delegating test execution to verified orchestrator: $suite_script"
-      fi
-
-      # Atomic process image transfer forwarding context flags and remaining positional arguments
-      suite_args=()
-      _has_nc=0; _has_dr=0
-      for _sa in "$@"; do
-        case "$_sa" in
-          --) break ;;
-          --no-color) _has_nc=1 ;;
-          --dry-run) _has_dr=1 ;;
-        esac
-      done
-      [ -n "${NO_COLOR:-}" ] && [ "$_has_nc" -eq 0 ] && suite_args+=("--no-color")
-      [ "${DRY_RUN:-0}" -eq 1 ] && [ "$_has_dr" -eq 0 ] && suite_args+=("--dry-run")
-      suite_args+=("$@")
-      unset _has_nc _has_dr _sa
-      exec bash "$suite_script" ${suite_args[@]+"${suite_args[@]}"}
+      log_error "TEST" "Option --test is reserved for future use and is not currently implemented."
+      exit "${BASH4LLM_ERR_TMP:-15}"
       ;;
     --gui|--webapp)
       shift
@@ -10274,13 +10227,6 @@ if is_truthy "${INSTALL_EXTRAS:-0}"; then
       fi
     fi
   done
-  if [ -d "${stage_dir}/test" ]; then
-    if [ -L "${stage_dir}/test" ] || ! "$_ie_find" "${stage_dir}/test" -type f -name "*.sh" -exec "$_ie_chmod" 700 {} +; then
-      _ie_rm_stage
-      log_error "SEC" "Failed to apply executable permissions to staged test scripts."
-      exit "${BASH4LLM_ERR_SEC:-17}"
-    fi
-  fi
 
   # 4. Atomic swap into DEST_BASE with rollback on failure
   # Limitation: shell-level TOCTOU remains against concurrent same-UID or root
