@@ -8,6 +8,20 @@
 # Repository: https://github.com/kamaludu/bash4llm
 # Contact: opensource@cevangel.anonaddy.me
 # ======================================
+# Manifest signing and local test keys:
+#   - This script ALWAYS writes manifest.sha256 and, when signing, atomically
+#     overwrites BOTH manifest.sha256.sig and official-ed25519.pub inside
+#     EXTRAS_DIR to match --key.
+# 
+#   - For local testing without altering the official trust key in the repo,
+#     work on a separate copy of extras/ (passed via --extras-dir) and store
+#     the temporary private key strictly outside EXTRAS_DIR (via --key with
+#     --generate-key on first run). Do NOT commit test-signed .sig/.pub files
+#     to main; official releases must be re-signed with the release key.
+# 
+#   - Security note: Bash4LLM Core does NOT pin official-ed25519.pub. Ed25519
+#     verification checks internal bundle integrity against the public key on
+#     disk; verify the public key SHA-256 fingerprint out-of-band before use.
 
 set -euo pipefail
 umask 077
