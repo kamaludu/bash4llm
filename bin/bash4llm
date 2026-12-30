@@ -972,7 +972,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "$#" -gt 0 ]; then
           fi
         fi
         ;;
-      --|--help|-h|--man|--man-it|--version|--test|--gui|--webapp)
+      --|--help|-h|--man|--man-it|--version|--test|--gui|--webapp|--auth|--authentication)
         break
         ;;
     esac
@@ -1869,7 +1869,7 @@ _run_clean_env() {
         HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|http_proxy|https_proxy|all_proxy|no_proxy|\
         B4L_*|BASH4LLM_DIR|BASH4LLM_TMPDIR|RUN_TMPDIR|BASH4LLM_EXTRAS_DIR|\
         BASH4LLM_CONFIG_DIR|BASH4LLM_MODELS_DIR|BASH4LLM_HISTORY_DIR|\
-        BASH4LLM_PLAT_*|DEBUG|QUIET|DRY_RUN|\
+        BASH4LLM_PLAT_*|BASH4LLM_REQUIRE_VAULT|JSON_DIAGNOSTICS|DEBUG|QUIET|DRY_RUN|\
         BASH_VERSION|BASH_VERSINFO|UID|EUID|PPID|BASHPID|RANDOM|SECONDS|LINENO|OPTIND|SHLVL|_)
           ;;
         *)
@@ -4109,7 +4109,7 @@ if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "$#" -gt 0 ]; then
           fi
         fi
         ;;
-      --|--help|-h|--man|--man-it|--version|--test|--gui|--webapp)
+      --|--help|-h|--man|--man-it|--version|--test|--gui|--webapp|--auth|--authentication)
         break
         ;;
       *)
@@ -7578,6 +7578,138 @@ auto_select_model_dispatch() {
 }
 
 # --------------------------------------------------
+# Function: _dispatch_auth_cli
+# Purpose: Stage, verify (Ed25519 + SHA-256), and run extras/auth/auth-cli.sh
+#          in an isolated subshell with RUN_TMPDIR unset so output files created
+#          inside BASH4LLM_TMPDIR persist after Core exit.
+# --------------------------------------------------
+if ! _is_readonly_func _dispatch_auth_cli; then
+_dispatch_auth_cli() {
+  if is_truthy "${DRY_RUN:-0}"; then
+    log_error "TMP" "Option --dry-run cannot be combined with --auth/--authentication"
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+
+  local _b4l_ext="${BASH4LLM_EXTRAS_DIR:-}"
+  _b4l_ext="${_b4l_ext%/}"
+  if [ -z "$_b4l_ext" ]; then
+    log_error "SEC" "BASH4LLM_EXTRAS_DIR is empty; cannot verify auth hub"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+
+  local _b4l_acli_src="${_b4l_ext}/auth/auth-cli.sh"
+  # Reject symlink or non-regular file before absence check (fail-closed)
+  if [ -L "$_b4l_acli_src" ] || { [ -e "$_b4l_acli_src" ] && [ ! -f "$_b4l_acli_src" ]; }; then
+    log_error "SEC" "Unsafe file type or symbolic link detected for auth hub: $_b4l_acli_src"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if [ ! -f "$_b4l_acli_src" ]; then
+    log_error "TMP" "Optional auth hub 'extras/auth/auth-cli.sh' is not installed. Run: ./bash4llm --install-extras"
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+  if [ ! -r "$_b4l_acli_src" ] || ! validate_path_security "$_b4l_acli_src"; then
+    log_error "SEC" "Auth hub failed readability or path security validation: $_b4l_acli_src"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+
+  local _b4l_tmp="${BASH4LLM_TMPDIR:-}"
+  _b4l_tmp="${_b4l_tmp%/}"
+  if [ -z "$_b4l_tmp" ] || [ -L "$_b4l_tmp" ] || [ ! -d "$_b4l_tmp" ] || [ ! -w "$_b4l_tmp" ]; then
+    log_error "SEC" "BASH4LLM_TMPDIR unavailable or unsafe for staging auth hub"
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+
+  local _b4l_acli_rc=0
+  (
+    _b4l_acli_staged=""
+    _b4l_sub_rc=0
+    trap '[ -n "${_b4l_acli_staged:-}" ] && [ ! -L "$_b4l_acli_staged" ] && rm -f -- "$_b4l_acli_staged" 2>/dev/null || true' EXIT
+    trap '[ -n "${_b4l_acli_staged:-}" ] && [ ! -L "$_b4l_acli_staged" ] && rm -f -- "$_b4l_acli_staged" 2>/dev/null || true; exit 130' INT
+    trap '[ -n "${_b4l_acli_staged:-}" ] && [ ! -L "$_b4l_acli_staged" ] && rm -f -- "$_b4l_acli_staged" 2>/dev/null || true; exit 143' TERM
+
+    _b4l_acli_staged="$( ( umask 077; mktemp "${_b4l_tmp}/.staged.acli.XXXXXX" ) 2>/dev/null || true )"
+    if [ -z "$_b4l_acli_staged" ] || ! _safe_copy_regular_file "$_b4l_acli_src" "$_b4l_acli_staged" || [ -L "$_b4l_acli_staged" ] || [ ! -f "$_b4l_acli_staged" ]; then
+      log_error "SEC" "Failed to stage auth hub safely: $_b4l_acli_src"
+      exit "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    if ! verify_module_integrity "$_b4l_acli_staged" "vendor" "auth/auth-cli.sh"; then
+      log_error "SEC" "Auth hub failed integrity or Ed25519 signature verification: $_b4l_acli_src"
+      exit "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    if ! bash -n "$_b4l_acli_staged" >/dev/null 2>&1; then
+      log_error "SEC" "Auth hub failed syntax validation: $_b4l_acli_src"
+      exit "${BASH4LLM_ERR_SEC:-17}"
+    fi
+
+    # Snapshot non-secret context before stripping secret environment variables
+    _b4l_is_termux=0
+    [ "${BASH4LLM_PLAT_ANDROID:-0}" -eq 1 ] && _b4l_is_termux=1
+    _b4l_is_ssh=0
+    if [ -n "${SSH_TTY:-}" ] || [ -n "${SSH_CONNECTION:-}" ]; then
+      _b4l_is_ssh=1
+    fi
+    _b4l_req_vault="${BASH4LLM_REQUIRE_VAULT:-0}"
+    _b4l_json_diag="${JSON_DIAGNOSTICS:-0}"
+    _b4l_quiet="${QUIET:-0}"
+    _b4l_debug="${DEBUG:-0}"
+    _b4l_no_color="${NO_COLOR:-}"
+    _b4l_base_dir="${BASH4LLM_DIR:-}"
+    _b4l_cfg_dir="${BASH4LLM_CONFIG_DIR:-}"
+    _b4l_vault_ok="${BASH4LLM_OPENSSL_ACTIVE:-0}"
+    _b4l_vault_pbkdf2="${_BASH4LLM_VAULT_PBKDF2:-0}"
+    # 0=absent, 1=present, 2=unsafe symlink on vault path
+    _b4l_vault_state=0
+    if [ -n "$_b4l_cfg_dir" ] && { [ -L "${_b4l_cfg_dir%/}/keys.enc" ] || [ -L "${_b4l_cfg_dir%/}/keys.dat" ]; }; then
+      _b4l_vault_state=2
+    elif type vault_exists >/dev/null 2>&1 && vault_exists; then
+      _b4l_vault_state=1
+    elif [ -n "$_b4l_cfg_dir" ] && { [ -f "${_b4l_cfg_dir%/}/keys.enc" ] || [ -f "${_b4l_cfg_dir%/}/keys.dat" ]; }; then
+      _b4l_vault_state=1
+    fi
+
+    exec 3>&- 3<&- 8>&- 2>/dev/null || true
+    _strip_secret_vars
+    # Unset ephemeral RUN_TMPDIR (deleted on Core exit) so auth output files stay in BASH4LLM_TMPDIR
+    unset RUN_TMPDIR BASH4LLM_DECRYPTED_VAULT_JSON BASH4LLM_VAULT_PASS 2>/dev/null || true
+
+    BASH4LLM_DIR="$_b4l_base_dir"
+    BASH4LLM_CONFIG_DIR="$_b4l_cfg_dir"
+    BASH4LLM_TMPDIR="$_b4l_tmp"
+    BASH4LLM_EXTRAS_DIR="$_b4l_ext"
+    BASH4LLM_REQUIRE_VAULT="$_b4l_req_vault"
+    JSON_DIAGNOSTICS="$_b4l_json_diag"
+    QUIET="$_b4l_quiet"
+    DEBUG="$_b4l_debug"
+    B4L_IS_TERMUX="$_b4l_is_termux"
+    B4L_IS_SSH="$_b4l_is_ssh"
+    B4L_VAULT_STATE="$_b4l_vault_state"
+    B4L_VAULT_ACTIVE="$_b4l_vault_ok"
+    B4L_VAULT_PBKDF2="$_b4l_vault_pbkdf2"
+    export BASH4LLM_DIR BASH4LLM_CONFIG_DIR BASH4LLM_TMPDIR BASH4LLM_EXTRAS_DIR \
+           BASH4LLM_REQUIRE_VAULT JSON_DIAGNOSTICS QUIET DEBUG \
+           B4L_IS_TERMUX B4L_IS_SSH B4L_VAULT_STATE B4L_VAULT_ACTIVE B4L_VAULT_PBKDF2
+    if [ -n "$_b4l_no_color" ]; then
+      export NO_COLOR="$_b4l_no_color"
+    fi
+
+    # shellcheck source=/dev/null
+    if ! . "$_b4l_acli_staged"; then
+      log_error "SEC" "Failed to source verified auth hub: $_b4l_acli_src"
+      exit "${BASH4LLM_ERR_SEC:-17}"
+    fi
+    if ! type _b4l_acli_main >/dev/null 2>&1; then
+      log_error "SEC" "Auth hub missing required entrypoint _b4l_acli_main"
+      exit "${BASH4LLM_ERR_SEC:-17}"
+    fi
+
+    _b4l_acli_main "$@" || _b4l_sub_rc=$?
+    exit "$_b4l_sub_rc"
+  ) || _b4l_acli_rc=$?
+  return "$_b4l_acli_rc"
+}
+fi
+
+# --------------------------------------------------
 # Function: _lock_security_guards
 # Purpose: Lock critical security & mediation functions as read-only
 # Invariant: Prevents post-initialization function hijacking or override
@@ -7636,7 +7768,8 @@ _lock_security_guards() {
               _b4l_provider_fetch_json \
               _b4l_provider_save_models \
               _b4l_provider_validate_key \
-              _b4l_provider_auto_select_model 2>/dev/null || true
+              _b4l_provider_auto_select_model \
+              _dispatch_auth_cli 2>/dev/null || true
   readonly BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT BASH4LLM_HEAD_C_BIN 2>/dev/null || true
 }
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
@@ -9123,7 +9256,7 @@ if [ "${BASH_SOURCE[0]}" != "$0" ]; then
                  _b4l_provider_build_payload_openai _b4l_provider_call_sync _b4l_provider_call_streaming \
                  _b4l_provider_call_streaming_openai _b4l_provider_fetch_json _b4l_provider_save_models \
                  _b4l_provider_validate_key _b4l_provider_auto_select_model \
-                 _display_manual_cli \
+                 _display_manual_cli _dispatch_auth_cli \
                  diagnose_tls_connection emit_json_diagnostics _cleanup_sourced_env 2>/dev/null || true
     unset BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT BASH4LLM_HEAD_C_BIN _B4L_PATH_ERR_REASON _B4L_LAST_HTTP_CODE 2>/dev/null || true
   }
@@ -9407,6 +9540,12 @@ while [ $# -gt 0 ]; do
 
       # 3. Atomic Process Image Transfer forwarding remaining positional CLI arguments
       exec bash "$gui_script" "$@"
+      ;;
+    --auth|--authentication)
+      shift
+      _b4l_acli_exit=0
+      _dispatch_auth_cli "$@" || _b4l_acli_exit=$?
+      exit "$_b4l_acli_exit"
       ;;
     --provider|--providers)
       if [ "$#" -ge 2 ] && [ "${2:0:1}" != "-" ]; then
@@ -10199,6 +10338,13 @@ if is_truthy "${INSTALL_EXTRAS:-0}"; then
       fi
     done < "$disk_file"
     log_info_user "EXTRAS" "Verified Ed25519 signature, closed allowlist, and ${verified_count} extra modules."
+    _ie_pub_fp="$(_core_sha256 "${stage_dir}/official-ed25519.pub" 2>/dev/null || true)"
+    _ie_pub_fp="${_ie_pub_fp,,}"
+    if [[ "$_ie_pub_fp" =~ ^[0-9a-f]{64}$ ]]; then
+      log_info_user "EXTRAS" "official-ed25519.pub SHA-256 fingerprint: ${_ie_pub_fp} (no key is pinned in Core; verify out-of-band against the official release)."
+    else
+      log_warn "EXTRAS" "Unable to compute SHA-256 fingerprint for official-ed25519.pub (verify out-of-band against the official release)."
+    fi
   ); then
     _ie_rm_stage
     log_error "SEC" "Extras installation aborted before modifying destination (fail-closed)."
