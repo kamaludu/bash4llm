@@ -188,10 +188,12 @@ Key primitives (documented)
   (curl -q ... -H @"$hdr_file", zero secrets in argv), enforces --max-redirs 0 and --proto/--proto-redir,
   executes inside _run_clean_env, and deletes the header file immediately.
 - _run_clean_env(cmd...) / _strip_secret_vars()
-  Execute external binaries with exported functions and secret/ambient env variables stripped.
+  Execute external binaries with exported functions and secret/ambient env variables stripped
+  (preserves non-secret policy/format flags BASH4LLM_REQUIRE_VAULT and JSON_DIAGNOSTICS).
 - _lock_security_guards()
-  Mark critical security, stat, mount, copy, provider-neutral, and mediation functions (plus
-  BASH4LLM_STAT_BIN, BASH4LLM_STAT_DIALECT, BASH4LLM_HEAD_C_BIN) as read-only before request dispatch.
+  Mark 55 critical security, stat, mount, copy, provider-neutral, mediation, and dispatch functions
+  (including _dispatch_auth_cli, plus BASH4LLM_STAT_BIN, BASH4LLM_STAT_DIALECT, BASH4LLM_HEAD_C_BIN)
+  as read-only before request dispatch.
 
 Blocks of Code / Flows
 - PRECORE_BOOT_SETUP_SHELL: Set restrictive options (`set -euo pipefail`) only when executed directly.
@@ -315,6 +317,26 @@ Key primitives (documented)
   Verify strict https:// TLS handshake with custom port, IPv4/IPv6, -verify_return_error, and hostname/IP verification.
 
 ----------------------------------------
+OPTIONAL AUTHENTICATION HUB (auth-cli.sh / oauth_sts.py)
+----------------------------------------
+Purpose
+Provide an additive, verified multi-backend authentication entrypoint (--auth / --authentication)
+while keeping API Key (B4LV2 Vault > env > blind TTY prompt) as Core's default.
+
+Key components (documented)
+- extras/auth/auth-cli.sh (mode 0600, sourced strictly inside Core's isolated subshell)
+  Closed vendor backend registry exposing status, list-backends, oauth <cmd>, interactive TTY menu,
+  and shortcuts (wizard, defaults, login, exchange, revoke, list-profiles, describe, self-check).
+  Reuses Core verify_module_integrity() and _safe_copy_regular_file() on a nested subshell trap.
+  Works for status/list-backends even when python3 is absent.
+- extras/auth/oauth_sts.py (mode 0600, Python >= 3.10 stdlib only, invoked via python3 -I -B)
+  OAuth 2.0 PKCE S256 / Device (RFC 8628) and separated STS RFC 8693 / RFC 7523 flows, RFC 7009
+  revocation, --out-auto (b4l-cred-*.tmp kept outside RE_STALE_TMP), --tmpdir/--bash4llm-dir,
+  guided wizard, pre-flight validation, and public-only config/auth-defaults.json (0600, dir_fd +
+  O_NOFOLLOW + os.replace). Ephemeral tokens are excluded from B4LV2; refresh_token is always discarded.
+  Core unsets RUN_TMPDIR before invoking the hub so output files in BASH4LLM_TMPDIR persist on exit.
+
+----------------------------------------
 PROVIDER (embedded: groq)
 ----------------------------------------
 Purpose
@@ -418,6 +440,12 @@ Key flows and functions (documented)
 - _display_manual_cli(lang)
   Stage and verify docs/manual-<lang>.txt via verify_module_integrity (Ed25519 + SHA-256),
   then display with less (LESSSECURE=1 inside _run_clean_env on TTY) or cat fallback.
+- _dispatch_auth_cli(args...)
+  Reject --dry-run (rc=15), stage extras/auth/auth-cli.sh (0600) in BASH4LLM_TMPDIR, verify
+  Ed25519 + SHA-256 and bash -n, strip secrets in a subshell, unset RUN_TMPDIR, export
+  BASH4LLM_DIR/CONFIG_DIR/TMPDIR and non-secret flags (BASH4LLM_REQUIRE_VAULT, JSON_DIAGNOSTICS,
+  B4L_IS_TERMUX, B4L_IS_SSH, B4L_VAULT_STATE), source the hub, and invoke _b4l_acli_main.
+  Internal variables avoid "_AUTH_" to prevent stripping by _strip_secret_vars().
 - _cleanup_sourced_env()
   Unset internal core helper functions when script is sourced in interactive shell sessions to prevent namespace pollution.
 
@@ -425,7 +453,7 @@ Blocks of Code / Flows
 - CORE_SETUP_DISPATCH_HELPERS: Module interface validators and dynamic provider callers.
 - CORE_SETUP_API_CALL: Handles resolving models, compiling payloads, retries, and formatting outputs.
 - CORE_SETUP_INPUT_HELPERS: Trim space, config loaders, whitelist filters, and sourcing guards.
-- CORE_SETUP_CLI_PARSE: Evaluation of arguments and parameter mapping.
+- CORE_SETUP_CLI_PARSE: Evaluation of arguments and parameter mapping (early dispatch for --auth|--authentication before provider/model/Mode B checks; both pre-parsers break on --auth|--authentication).
 - CORE_SETUP_SESSION_ENGINE: Pre-checks syntax and sources the external session-engine script.
 - CORE_SETUP_NORM_FLAGS: Validates API callers, normalizes flag booleans, and dynamically populates provider lists.
 - CORE_SETUP_ACTIONS: Static/raw listings, --install-extras (writes strictly inside BASH4LLM_DIR,
@@ -600,7 +628,7 @@ OPERATIONAL TIPS (concise)
 CHANGE NOTES (summary)
 ----------------------------------------
 This document provides the reference core notes aligned to:
-- bash4llm (v2.9.0.0, 2026-12-20) — hardened Core (--man/--man-it with Ed25519 verification; legacy test aliases and extras/test gatekeeper removed; --test reserved placeholder rc=15), 11 P-NEUTRAL helpers, mandatory Ed25519 manifest snapshot, B4LV2 Encrypt-then-MAC Vault, hardened WebApp GUI (extras/gui-py/).
+- bash4llm (v2.9.0.0, 2026-12-20) — hardened Core (--man/--man-it with Ed25519 verification; legacy test aliases and extras/test gatekeeper removed; --test reserved placeholder rc=15; --auth/--authentication dispatcher _dispatch_auth_cli with BASH4LLM_REQUIRE_VAULT/JSON_DIAGNOSTICS preserved in _run_clean_env and extras/auth/auth-cli.sh + oauth_sts.py), 11 P-NEUTRAL helpers, mandatory Ed25519 manifest snapshot, B4LV2 Encrypt-then-MAC Vault, hardened WebApp GUI (extras/gui-py/).
 - Tested runtime: Termux aarch64 (bash 5.3.20, OpenSSL 4.1.1, lockdir); other OSes/versions remain [UNKNOWN].
 All critical primitives, structures, aliases, and invariants from the SPEC are documented above.
 
