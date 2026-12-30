@@ -79,7 +79,7 @@ cd bash4llm
   ```sh
   ./bash4llm --vault
   ```
-  To avoid re-entering your master password on each command, unlock the session once in RAM with `. ./bash4llm`. Optional policies: `export BASH4LLM_REQUIRE_VAULT=1` (forbids cleartext env/prompt keys) or `BASH4LLM_VAULT_ENABLED=0` (disables Vault loading).
+  To avoid re-entering your master password on each command, unlock the session once in RAM with `. ./bash4llm`. Optional policies: `export BASH4LLM_REQUIRE_VAULT=1` (forbids cleartext env/prompt keys and non-vault ephemeral `--auth` tokens) or `BASH4LLM_VAULT_ENABLED=0` (disables Vault loading).
 * **SML semantic safety gate (`sml-gate.sh`)**: *unlike Core `--validate-sml` (which verifies `SML_VERSION: 2.0`, the 4 `END_*`-delimited sections with non-empty bodies, no lone CR, and no ANSI/Bidi/invalid UTF-8)*, this hook enforces semantic and security checks: validates `EVIDENCE_TYPE`, blocks halt/escalation directives (`NO-GO`, `ABORT`, `HALT`, `BLOCK`, `ESCALATE`, `UNKNOWN_UNDER_SPECIFIED`) in `PROPOSED_TRANSITION`, rejects leaked secrets or invisible Unicode in responses, and can unwrap Markdown fences (`BASH4LLM_SML_UNWRAP_FENCES=1`). Useful for enforcing verifiable structured outputs in synchronous scripts or automation (not active with `--stream`). Does not activate automatically; enable it with `BASH4LLM_HOOK_MODULE=sml-gate`:
   ```sh
   BASH4LLM_TEMPLATES_DIR=./bash4llm.d/extras/templates \
@@ -94,6 +94,13 @@ cd bash4llm
   ./bash4llm "..." | ./bash4llm.d/extras/security/output-sanitizer.sh --strict --fail-on-finding
   ```
 * **Advanced session engine (`session-engine.sh`)**: **activates automatically** when extras are installed and `--thread <id>` is used (disable with `BASH4LLM_SESSION_ENGINE=off`). Compared to the Core's basic thread handler, it adds automatic NDJSON segment rotation over 1 MB (with optional `.gz` compression when segments exceed `BASH4LLM_SESSION_SEGMENT_MAX_FILES`, default `100`, via `BASH4LLM_SESSION_COMPRESSION_ENABLED=1`), duplicate detection across the last `20` messages (marked `ignored:true`), in-memory window caching (`30 s` TTL), and UTF-8 byte-budgeted context windows instead of fixed message counts (using `--thread-window 0` with `BASH4LLM_SESSION_TARGET_BYTES=<bytes>`, default `32768`).
+* **Optional authentication hub (`auth-cli.sh` / `oauth_sts.py`)**: additive, non-replacement complement to API keys and the `B4LV2` Vault (which remain the Core default). Requires Python `>= 3.10` (**stdlib only**, zero `pip`) for the `oauth` backend (OAuth 2.0 PKCE/Device and STS `RFC 8693`/`RFC 7523`, `openrouter-pkce` static key handover to Vault, ephemeral-only tokens with `refresh_token` discarded, `config/auth-defaults.json` for public metadata only). Launch via:
+  ```sh
+  ./bash4llm --auth
+  ./bash4llm --auth wizard
+  ./bash4llm --auth status
+  ```
+  *(See [extras/auth/README.md](extras/auth/README.md) for profiles, `--out-auto`, and residual limits.)*
 
 *Continue reading below for technical features, permissions, interactive interfaces, and the full CLI reference.*
 
@@ -107,6 +114,8 @@ cd bash4llm
   Temporary files are confined under `BASH4LLM_TMPDIR` / `RUN_TMPDIR` (`0700`, `umask 077`, never in shared `/tmp`). Network transport (`_exec_curl_secure`) isolates authorization headers in a `0600` temp file (`-H @"$hdr_file"`, removed immediately afterward) inside a cleaned environment (`_run_clean_env`), with zero secrets in `argv` or `/dev/fd`.
 * **API key encryption (`--vault`, `B4LV2` format)**  
   Optional OpenSSL extension using an **Encrypt-then-MAC (`B4LV2`)** scheme: master and recovery keys encrypted in `keys.enc` / `keys.rec` (`pbkdf2-sha512`, `220000` iterations) and encrypted payload in `keys.dat` with separate HMAC-SHA256 key derivation (RFC 2104) and constant-time MAC verification prior to `enc -d`. Uses `-pass fd:3` (zero `env:`/`argv`), fails closed (`rc=17`) without PBKDF2, and supports `_B4L_RT_CTX` (via `source ./bash4llm`) and the `BASH4LLM_REQUIRE_VAULT` policy.
+* **Optional authentication hub (`--auth`, `--authentication`)**  
+  Verified dispatcher (`_dispatch_auth_cli`) staging `extras/auth/auth-cli.sh` and `extras/auth/oauth_sts.py` (mode `0600`, mandatory Ed25519 + SHA-256) in an isolated subshell with `RUN_TMPDIR` unset so output files created in `BASH4LLM_TMPDIR` persist until removed. Preserves `BASH4LLM_REQUIRE_VAULT` and `JSON_DIAGNOSTICS` across `_run_clean_env()`; API Key / `B4LV2` Vault remains the default.
 * **Portable locking (Linux/WSL2/Cygwin vs Termux/macOS/BSD)**  
   Uses `flock` on Linux, WSL 2, and Cygwin; on Termux, macOS, and BSD uses atomic directory locks (`mkdir` `.lockdir`) with PID/identity-verified stale lock recovery.
 * **State data integration (`ui_state`)**  
@@ -116,7 +125,7 @@ cd bash4llm
 * **Extensible modules, 11 shared `P-NEUTRAL` helpers, and Ed25519 signature**  
   Loads driver modules (`builtin:groq`, `vendor:<p>`, `local:<p>`) backed by the shared Core helpers `_b4l_provider_*` (API v1), via staging copy (`_safe_copy_regular_file`), manifest snapshot + mandatory **Ed25519** signature (`manifest.sha256.sig` + `official-ed25519.pub`) + SHA-256 hash + `validate_path_security` (`nlink == 1`, zero symlinks), and `comm`-based function whitelist filtering.
 * **Deterministic validation and Mode A / Mode B streaming**  
-  Native support for `--validate-sml` (SML v2.0), `--validate-regex`, **Mode A** streaming (raw buffer up to 20 MiB) and **Mode B** streaming (`10 MiB` buffer with `head`/`ghead -c` for SML/regex validation), native ECMA-48/C0/C1/Bidi/UTF-8 filter (`--sanitize`), opt-in `BASH4LLM_HOOK_MODULE`, `--json-diagnostics`, `readonly -f` on 54 critical guards/helpers, startup `unset BASH4LLM_AUTH_TOKEN`, and per-thread sliding-window rate limiting (30s).
+  Native support for `--validate-sml` (SML v2.0), `--validate-regex`, **Mode A** streaming (raw buffer up to 20 MiB) and **Mode B** streaming (`10 MiB` buffer with `head`/`ghead -c` for SML/regex validation), native ECMA-48/C0/C1/Bidi/UTF-8 filter (`--sanitize`), opt-in `BASH4LLM_HOOK_MODULE`, `--json-diagnostics`, `readonly -f` on 55 critical guards/helpers (including `_dispatch_auth_cli`), startup `unset BASH4LLM_AUTH_TOKEN`, and per-thread sliding-window rate limiting (30s).
 * **Local WebApp GUI interface (`--gui`, `--webapp`):**  
   Responsive WebApp based on Python >= 3.10 (FastAPI + Uvicorn) and HTML5/CSS/Vanilla JS frontend (zero CDN, zero `innerHTML` in `app.js`), SSE streaming, exclusive loopback binding (`127.0.0.1`), One-Time URL, `HttpOnly` / `SameSite=Strict` cookies, strict CSP `default-src 'none'`, `nosniff`, `DENY`, `no-referrer`, `Cache-Control: no-store`, Host/Origin/`Sec-Fetch-Site`/CSRF validation, confined uploads in `gui_uploads/` (`10 MiB` cap, UTF-8/C0/C1/Bidi validation, `O_EXCL|O_NOFOLLOW`), `/api/vault/unlock` rate-limiting, CLI option-injection blocking, `B4LV2` IPC via the Ed25519-verified Core (NUL-delimited `stdin` secrets), and automatic idle shutdown after **30 minutes (1800 s)**.
 
@@ -127,7 +136,7 @@ cd bash4llm
 ## System requirements
 
 * **Mandatory Core:** `bash >= 4.0`, builtin `printf`, `stat` (`gnustat`/`gstat` fallback, GNU/BSD dialect with `nlink` `%h`/`%l`), and **30 executables in `PATH`**: `bash`, `jq` (`>= 1.6` with `--rawfile`; **`>= 1.8.2` recommended** for `CVE-2026-49839`), `curl`, `mktemp` (`-d`), `base64`, `find`, `awk`, `sed` (`-E`), `grep`, `tr`, `sort`, `head`, `wc`, `tee`, `date`, `mv`, `chmod`, `cp`, `rm`, `cat`, `basename`, `dirname`, `id`, `mkdir`, `touch`, `sleep`, `uname`, `cut`, `tail`, `fold` (`-w 64`).
-* **On-demand:** `head`/`ghead -c` (Mode B streaming with `--validate-*` only; requires `coreutils` on OpenBSD), `stty` (hidden TTY prompt), `comm` (external providers), `readlink` (macOS `/var` exception), `sha256sum` / `openssl` / `shasum` (SHA-256), `ssh-keygen` (SSHSIG), `flock` (Linux/WSL2/Cygwin), **OpenSSL** with `pkeyutl -rawin` (Ed25519 for signed extras; e.g., `openssl@3` on macOS Homebrew, `openssl`/`eopenssl` on OpenBSD, `openssl` on DragonFly BSD) or `enc -aes-256-cbc -pbkdf2` (Key Vault).
+* **On-demand:** `head`/`ghead -c` (Mode B streaming with `--validate-*` only; requires `coreutils` on OpenBSD), `stty` (hidden TTY prompt), `comm` (external providers), `readlink` (macOS `/var` exception), `sha256sum` / `openssl` / `shasum` (SHA-256), `ssh-keygen` (SSHSIG), `flock` (Linux/WSL2/Cygwin), **OpenSSL** with `pkeyutl -rawin` (Ed25519 for signed extras; e.g., `openssl@3` on macOS Homebrew, `openssl`/`eopenssl` on OpenBSD, `openssl` on DragonFly BSD) or `enc -aes-256-cbc -pbkdf2` (Key Vault), and `python3 >= 3.10` stdlib only (optional `--auth` OAuth 2.0 / STS backend `oauth_sts.py`).
 * **Explicitly excluded:** Bash `< 4.0` (e.g., macOS `/bin/bash 3.2`), non-Bash shells, MSYS2/MinGW/Git Bash (`rc=15`).
 
 *Optional requirements for the GUI WebApp (`--gui`, `--webapp`):*
@@ -186,6 +195,7 @@ While the Core `./bash4llm` executable relies solely on standard system dependen
 * **Security, Encryption & Sanitization (`extras/security/`)**:
   * **OpenSSL Key Vault (`openssl-helper.sh`)**: Local API key encryption in **`B4LV2` Encrypt-then-MAC** format (`keys.enc` / `keys.rec` with `pbkdf2-sha512` `220000` iterations + `keys.dat` RFC 2104 HMAC-SHA256, `-pass fd:3`, `rc=17` fail-closed without PBKDF2) (`--vault`).
   * **Output Sanitizer (`output-sanitizer.sh`)**: Opt-in Zero-Eval post-filter built on `awk`/`tr`. The Core `--sanitize` flag uses the Core's built-in stateful filter (`_sanitize_ecma48_utf8`).
+* **Optional Authentication Hub (`extras/auth/`)**: Verified Bash hub (`auth-cli.sh`, mode `0600`) and Python `>= 3.10` stdlib-only OAuth 2.0 / STS backend (`oauth_sts.py`, mode `0600`) invoked via `--auth` / `--authentication` (`status`, `list-backends`, `wizard`, `defaults`, `login`, `exchange`, `revoke`). API keys and `B4LV2` remain the Core default. See [extras/auth/README.md](extras/auth/README.md).
 * **Advanced Session Engine (`extras/session/session-engine.sh`)**: Loaded via staging copy and Ed25519 + SHA-256 verification (`BASH4LLM_SESSION_ENGINE=on` default), providing NDJSON segmentation, rotation (`.gz`), deduplication, byte-budgeting, and TTL caching.
 * **Semantic Safety Hooks (`extras/hooks/sml-gate.sh`)**: Isolated hook enabled explicitly via opt-in `BASH4LLM_HOOK_MODULE=sml-gate` (`--validate-sml` runs the Core's built-in SML v2.0 validator).
 * **Shell Autocompletion & Offline Documentation (`extras/docs/`)**: `bash4llm-completion.sh` (sourced on `. ./bash4llm` only after Ed25519 + SHA-256 verification), `help.txt`, `core-notes.sh`, `manual-en.txt` (`--man`), and `manual-it.txt` (`--man-it`).
@@ -304,7 +314,7 @@ The `./bash4llm` executable integrates continuous checks on code and execution e
 ### Operating modes
 | Flag | Argument | Description |
 |------|-----------|-------------|
-| `--dry-run` | No | Simulates execution without network calls (cannot be combined with `--validate-*`, persistent commands, or `--vault`). |
+| `--dry-run` | No | Simulates execution without network calls (cannot be combined with `--validate-*`, persistent commands, `--vault`, or `--auth`/`--authentication`). |
 | `--quiet` | No | Omits non-essential informational messages on `stderr`. |
 | `--no-color` | No | Disables ANSI terminal colors and formatting. |
 | `--stream` | No | Enables SSE streaming (Mode A up to 20 MiB; Mode B 10 MiB with `head`/`ghead -c` when paired with `--validate-*`). |
@@ -323,6 +333,7 @@ The `./bash4llm` executable integrates continuous checks on code and execution e
 | `--show-config` | No | Prints active configuration variables. |
 | `--diagnostics`, `--diagnostic` | No | Executes system diagnostic tests and TLS verification. |
 | `--vault` | No | Launches encrypted Key Vault management console (`B4LV2`). |
+| `--auth [cmd]`, `--authentication [cmd]` | Optional | Launches verified optional auth hub (`extras/auth/auth-cli.sh`) for non-API-key backends (`oauth_sts.py`, stdlib only); API Key / `B4LV2` remains default. Cannot be combined with `--dry-run`. |
 | `--validate-sml` | No | Validates LLM response against SML v2.0 syntax standard (Core built-in validator). |
 | `--validate-regex <regex>` | Yes | Validates response against provided POSIX ERE regular expression. |
 | `--json-diagnostics` | No | Emits logs and system/network errors in structured JSON format on `stderr`. |
