@@ -21,6 +21,7 @@ All'avvio il Core verifica tramite `type -P` / probe funzionali che siano dispon
   - `stty` (input segreti nascosto su TTY), `comm` (caricamento provider esterni), `readlink` (verifica eccezione `/var` su macOS)
   - `sha256sum` | `openssl` | `shasum` (digest SHA-256), `ssh-keygen` (verifica alternativa firme `SSHSIG`)
   - `flock` (usato su Linux/WSL 2/Cygwin; Termux, macOS e BSD usano lock atomici su directory `.lockdir`)
+  - `python3 >= 3.10` (solo stdlib; richiesto **solo** dal backend opzionale `--auth` OAuth 2.0 / STS `extras/auth/oauth_sts.py`)
 - **OpenSSL (per Extras firmati e Key Vault):**
   - I moduli `vendor` firmati richiedono `openssl` (o `eopenssl`) con `pkeyutl -rawin` (Ed25519 via `_resolve_openssl_bin`)
   - Il Key Vault (`extras/security/openssl-helper.sh`) usa `enc -aes-256-cbc -pbkdf2` (con `pbkdf2-sha512`, `220000` iterazioni) e `dgst -sha256 -hmac` (`B4LV2`)
@@ -84,7 +85,7 @@ export GROQ_API_KEY="gsk_xxxxxxxxxxxxxxxxx"
 
 ### 2.2 Installazione degli Extras Opzionali (`--install-extras`)
 
-I moduli aggiuntivi (provider `gemini`, `huggingface`, `mistral`, `openrouter`, chat interattiva TUI, WebApp GUI, Key Vault `B4LV2`, session engine e manuali offline `--man` / `--man-it`) si installano in `bash4llm.d/extras/` tramite:
+I moduli aggiuntivi (provider `gemini`, `huggingface`, `mistral`, `openrouter`, hub opzionale `--auth` con backend OAuth 2.0 / STS, chat interattiva TUI, WebApp GUI, Key Vault `B4LV2`, session engine e manuali offline `--man` / `--man-it`) si installano in `bash4llm.d/extras/` tramite:
 
 ```sh
 ./bash4llm --install-extras ../repo-bash4llm/extras/
@@ -122,6 +123,8 @@ bash4llm.d/
 │   ├── provider                           # Nome del provider attivo (600)
 │   ├── provider-url.<provider>            # URL dell'API per singolo provider (600)
 │   ├── model.<provider>                   # Modello predefinito per il provider (600)
+│   ├── auth-defaults.json                 # Default pubblici OAuth opt-in (600; mai segreti)
+│   ├── auth-allowed-hosts                 # Allowlist opzionale host HTTPS custom per generic-* (600)
 │   ├── keys.enc                           # Chiave master cifrata Vault B4LV2 (600)
 │   ├── keys.rec                           # Chiave di ripristino cifrata Vault B4LV2 (600)
 │   ├── keys.dat                           # Payload chiavi API Encrypt-then-MAC (600)
@@ -150,6 +153,7 @@ bash4llm.d/
 │           └── rate-<safe_thread_id>.lock # Lock del rate limiter per thread
 ├── tmp/                                   # Cartella temporanea sicura e isolata (0700)
 │   ├── run.<XXXXXX>/                      # RUN_TMPDIR per-processo (payload, resp.json, err.log, gui_uploads/)
+│   ├── b4l-cred-<profile>-<hex>.tmp       # File handover opt-in da --auth --out-auto (600; rimuovere dopo l'uso)
 │   └── rates/                             # Tracciamento transazioni rate limiting (0700)
 │       └── <safe_thread_id>/              # Timestamp per finestra scorrevole (30s)
 ├── local-extras/                          # Estensioni utente non gestite dal manifest (700)
@@ -158,6 +162,7 @@ bash4llm.d/
     ├── manifest.sha256                    # Manifesto dell'integrità crittografica (600)
     ├── manifest.sha256.sig                # Firma crittografica Ed25519 del manifesto (600)
     ├── official-ed25519.pub               # Chiave pubblica ufficiale per verifica firma (600)
+    ├── auth/                              # Hub auth opzionale (auth-cli.sh 600, oauth_sts.py 600, README.md 600)
     ├── chat/                              # Interfaccia REPL TUI (tui-repl.sh 700, SPEC-TUI.md, langs/)
     ├── gui-py/                            # WebApp GUI Python 3.10+ (gui-py.sh 700, *.py, static/, langs/)
     ├── hooks/                             # Moduli hook opt-in (sml-gate.sh, sml-readme.md)
@@ -187,7 +192,7 @@ Se la cartella `extras/` è installata ed è presente `openssl` con supporto PBK
   L'operazione esporta `_B4L_RT_CTX` nella shell corrente (caricando inoltre `bash4llm-completion.sh` su copia di staging verificata Ed25519) ed esegue la pulizia automatica delle funzioni interne via `_cleanup_sourced_env`.
 * **Politiche di Sicurezza Avanzate**:
   * Per disattivare il caricamento dell'helper Vault, impostare `BASH4LLM_VAULT_ENABLED=0` (accetta esclusivamente `0` o `1`; altri valori causano `rc=15`).
-  * Per rendere il Vault **obbligatorio** (vietando l'uso di chiavi da variabili d'ambiente non cifrate o prompt), impostare `export BASH4LLM_REQUIRE_VAULT=1`.
+  * Per rendere il Vault **obbligatorio** (vietando l'uso di chiavi da variabili d'ambiente non cifrate, prompt e token effimeri non-Vault da `--auth`), impostare `export BASH4LLM_REQUIRE_VAULT=1`.
 
 ---
 
@@ -201,7 +206,7 @@ Se lo script termina con codice di uscita `17`, è stata rilevata una violazione
 * **Symlink o Hardlink rilevato (`nlink != 1`)**: Presenza di symlink non ammessi (su macOS è consentito solo `/var -> private/var` con UID 0) oppure di file regolari con `nlink != 1` (ad es. copie create con `cp -l` o backup con hardlink).
 * **Mount non conforme (WSL 2 / Cygwin)**: Su WSL 2 le directory gestite (`BASH4LLM_DIR`, ecc.) devono trovarsi su `ext4` o `tmpfs` (non su `drvfs`/`9p`/`virtiofs`); su Cygwin i percorsi UNC (`//`) vengono rifiutati.
 * **Mancata corrispondenza Hash/Firma Ed25519 o OpenSSL senza `-rawin`**: File alterati in `extras/`, `manifest.sha256.sig` mancante/invalida, oppure assenza di OpenSSL con `-rawin` (es. su macOS installare `openssl@3`, su OpenBSD `pkg_add openssl`, su DragonFly `pkg install openssl`).
-* **Violazione Policy Vault**: `BASH4LLM_REQUIRE_VAULT=1` attiva senza chiave nel Vault, autenticazione fallita, oppure OpenSSL privo di supporto PBKDF2 (`B4LV2`).
+* **Violazione Policy Vault**: `BASH4LLM_REQUIRE_VAULT=1` attiva senza chiave nel Vault, richiesta di token effimero non-Vault tramite `--auth`, autenticazione fallita, oppure OpenSSL privo di supporto PBKDF2 (`B4LV2`).
 
 Ripristino dei permessi POSIX standard sulla configurazione:
 ```sh
@@ -219,6 +224,7 @@ export BASH4LLM_RATE_LIMIT=10  # Consente 10 richieste ogni 30 secondi per threa
 * **Timeout sui lock:** estendere i timeout con `BASH4LLM_LOCK_TIMEOUT_HISTORY=30`, `BASH4LLM_LOCK_TIMEOUT_MODELS=30`, `BASH4LLM_LOCK_TIMEOUT_TMP=30`.
 * **`TMPDIR` marcata `readonly`:** non impostare `readonly TMPDIR` nella shell chiamante (provoca `rc=15`).
 * **Streaming Mode B su OpenBSD:** `--stream` combinato con `--validate-sml` o `--validate-regex` richiede `head -c` / `ghead -c` (installare `coreutils` su OpenBSD).
+* **Errori dell'hub opzionale `--auth`:** `--auth` non è combinabile con `--dry-run` (`rc=15`); il backend `oauth` (`oauth_sts.py`) richiede `python3 >= 3.10` (solo stdlib). `status` e `list-backends` restano utilizzabili anche se `python3` è assente.
 
 ---
 
