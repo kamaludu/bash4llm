@@ -282,8 +282,8 @@ function redact_url_userinfo(s,   out, rest, mstart, mlen, apos, i, n, ch, colon
 
 function is_secret_kv_name(name,   low) {
   low = tolower(name)
-  if (low ~ /^(api_key|apikey|secret|secret_key|access_key|auth_token|access_token|refresh_token|bearer_token|client_secret|private_key|password|passwd|token)$/) return 1
-  if (low ~ /_(api_key|apikey|secret_key|access_key|auth_token|access_token|refresh_token|bearer_token|session_token|oauth_token|private_key|password|passwd|secret)$/) return 1
+  if (low ~ /^(api_key|apikey|secret|secret_key|access_key|auth_token|access_token|refresh_token|bearer_token|client_secret|private_key|password|passwd|token|subject_token|id_token|device_code|code_verifier)$/) return 1
+  if (low ~ /_(api_key|apikey|secret_key|access_key|auth_token|access_token|refresh_token|bearer_token|session_token|oauth_token|private_key|password|passwd|secret|subject_token|id_token|device_code|code_verifier)$/) return 1
   return 0
 }
 
