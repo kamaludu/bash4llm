@@ -2,7 +2,7 @@
 
 ## Bash4LLM⁺ Optional Authentication Hub & OAuth 2.0 / STS Backend (`extras/auth/`)
 
-[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](../../LICENSE)
+[![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-green.svg)](../../LICENSE)
 
 ```text
 extras/auth/
@@ -27,7 +27,7 @@ extras/auth/
 **Vault cifrato `B4LV2` (`./bash4llm --vault`) → variabile d'ambiente → prompt TTY cieco.**
 
 Vincoli progettuali:
-* **Postura non ostile verso i provider:** nessun aggiramento di policy OAuth, nessun uso di `client_secret` statici distribuiti, nessuna estrazione di cookie/token da browser o CLI first-party.
+* **Approccio rispettoso verso i provider:** nessun aggiramento di policy OAuth, nessun uso di `client_secret` statici distribuiti, nessuna estrazione di cookie/token da browser o CLI first-party.
 * **Zero dipendenze `pip`:** `oauth_sts.py` usa esclusivamente la *stdlib* di Python `>= 3.10` (`-I -B`, zero `.pyc`).
 * **Verifica crittografica a runtime:** `./bash4llm --auth` mette in staging (`0600` in `BASH4LLM_TMPDIR`) e verifica firma **Ed25519** + SHA-256 sia su `auth-cli.sh` sia su `oauth_sts.py` ad ogni invocazione *(senza pinning della chiave pubblica nel Core: verificare il fingerprint SHA-256 di `official-ed25519.pub` out-of-band)*.
 * **Solo token effimeri non persistiti:** i token `ephemeral_access_token` sono esclusi dal Vault `B4LV2` (con `NOTICE` esplicita), gli eventuali `refresh_token` sono sempre scartati e **`BASH4LLM_REQUIRE_VAULT=1`** blocca qualsiasi token effimero (`rc=17`, nessun bypass tramite env).
@@ -167,7 +167,7 @@ python3 -I -B "$HOME/bash4llm.d/extras/auth/oauth_sts.py" self-check \
 **Encrypted `B4LV2` Vault (`./bash4llm --vault`) → environment variable → blind TTY prompt.**
 
 Design invariants:
-* **Strictly non-hostile posture toward providers:** no policy bypasses, no bundled static `client_secret`, no scraping/extraction of tokens from browsers or first-party CLIs.
+* **Strictly respectful approach toward providers:** no policy bypasses, no bundled static `client_secret`, no scraping/extraction of tokens from browsers or first-party CLIs.
 * **Zero `pip` dependencies:** `oauth_sts.py` relies strictly on Python `>= 3.10` stdlib (`-I -B`, zero `.pyc`).
 * **Runtime cryptographic verification:** `./bash4llm --auth` stages (`0600` inside `BASH4LLM_TMPDIR`) and verifies mandatory **Ed25519** + SHA-256 signatures on both `auth-cli.sh` and `oauth_sts.py` on every call *(no public key pinning in Core: verify `official-ed25519.pub`'s SHA-256 fingerprint out-of-band)*.
 * **Ephemeral-only non-vault tokens:** `ephemeral_access_token` credentials are excluded from `B4LV2` (with an explicit `NOTICE`), any `refresh_token` is discarded, and **`BASH4LLM_REQUIRE_VAULT=1`** blocks ephemeral tokens (`rc=17`, no env bypass).
