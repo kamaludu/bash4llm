@@ -14,7 +14,7 @@
 
 - **Componente:** Core `bash4llm` `v2.9.0.0` (`2026-12-20`, API provider `v1`)
 - **Licenza:** `GPL-3.0-or-later` — Copyright (C) 2026 Cristian Evangelisti
-- **Aggiornamento documento:** `2026-12-28`
+- **Aggiornamento documento:** `2026-12-30`
 - **Perimetro:** questo documento riguarda **solo il Core `bash4llm`**. I moduli opzionali in `extras/` (Vault, TUI, WebApp GUI, Session Engine, provider aggiuntivi, hook) possono richiedere requisiti ulteriori rispetto alla baseline qui descritta.
 - **Natura del documento:** guida tecnica per l'utente finale. **Non** costituisce certificazione di conformità o di sicurezza.
 
@@ -97,6 +97,7 @@ Questa sezione elenca l'esatta **baseline fornita/richiesta dal Core** (utile an
 | **`comm`** *(solo frontiera provider esterni)* | Caricamento moduli provider `vendor:` / `local:` | Abortisce con `rc=15`. |
 | **`openssl` (`pkeyutl -rawin`) \| `ssh-keygen` (`-Y verify`)** *(solo frontiera moduli `vendor`)* | Verifica firma obbligatoria di `manifest.sha256` (`--install-extras`, `--man`/`--man-it`, moduli `vendor` firmati) | Abortisce *fail-closed* (`rc=17`). **Raccomandato OpenSSL `>= 3.0`** (priorità a `OpenSSL*` su `LibreSSL*`); ordine di ricerca: `openssl` (`PATH`) → `eopenssl` (`PATH`) → `/usr/local/bin/eopenssl` → `/usr/local/bin/eopenssl35` → `/opt/homebrew/opt/openssl@3/bin/openssl` → `/usr/local/opt/openssl@3/bin/openssl` → `/usr/local/bin/openssl`. |
 | **`env` + `less`** *(solo frontiera manuali)* | Paginazione sicura `env LESSSECURE=1 less -- ...` di `--man` / `--man-it` su TTY | Ripiega automaticamente su `cat`. |
+| **`python3 >= 3.10`** *(solo frontiera `--auth` backend `oauth`)* | Invocazione di `extras/auth/oauth_sts.py` (`python3 -I -B`, solo stdlib, zero `pip`) | `status` e `list-backends` di `auth-cli.sh` funzionano comunque; la chiamata al backend `oauth` esce `rc=15`. |
 
 ---
 
@@ -104,10 +105,10 @@ Questa sezione elenca l'esatta **baseline fornita/richiesta dal Core** (utile an
 
 | Modalità | Attivazione | Requisiti oltre la baseline § 2.1 | Comportamento e limiti principali |
 | :--- | :--- | :--- | :--- |
-| **Core Standalone** | `./bash4llm ...` | Nessuno | Provider builtin `groq`, 70 opzioni/alias CLI (+ 3 forme `=val`: `--print-model-file=*`, `--install-extras=*`, `--install-extra=*`; `--test` segnaposto neutro `rc=15`), thread, batch (priorità exit code `17>15>10>11>16>12>13>14>0`, log in `history/batch-errors.log`), `--dry-run`, `--sanitize` (filtro nativo ECMA-48 / C0 / C1 / Bidi / UTF-8), **Streaming Modalità A** (cap raw `20 MiB`). |
+| **Core Standalone** | `./bash4llm ...` | Nessuno | Provider builtin `groq`, 72 opzioni/alias CLI (+ 3 forme `=val`: `--print-model-file=*`, `--install-extras=*`, `--install-extra=*`; `--test` segnaposto neutro `rc=15`), thread, batch (priorità exit code `17>15>10>11>16>12>13>14>0`, log in `history/batch-errors.log`), `--dry-run`, `--sanitize` (filtro nativo ECMA-48 / C0 / C1 / Bidi / UTF-8), **Streaming Modalità A** (cap raw `20 MiB`). |
 | **Streaming Modalità B** | `--stream` + `--validate-sml` oppure `--validate-regex` | `head -c` o `ghead -c` | Buffer contingentato a **`10 MiB`** prima dell'emissione. `--validate-sml` valida SML v2.0 nativo in AWK (`SML_VERSION: 2.0` + 4 sezioni delimitate). Incompatibile con `--json`/`--pretty` e `--dry-run` (`rc=15`). |
 | **Modalità `source`** | `. ./bash4llm` *(anche `BASH4LLM_SOURCE_ONLY=1`, `BOOTSTRAP_ONLY=1`)* | Bash `>= 4.0`, **`source` solo a top-level** (mai dentro una funzione sotto `set -u`) | Non altera `set -euo pipefail`, `IFS`, `umask` o `TMPDIR` del chiamante; azzera comunque variabili ad alto rischio (inclusa `BASH4LLM_AUTH_TOKEN`) e imposta `ulimit -c 0`. In modalità interattiva tenta lo sblocco sessione Vault (se presente) e il caricamento verificato di `docs/bash4llm-completion.sh`. |
-| **Interfaccia verso moduli esterni (`extras/` e `local-extras/`)** | `--install-extras [dir]`, `--provider vendor:\|local:<nome>`, `--man`/`--man-it`, `--chat`, `--gui`, `--vault` | `openssl -rawin` *o* `ssh-keygen` (`SSHSIG`) + SHA-256; `comm` per provider esterni; opz. `env`+`less` per manuali | `--install-extras` scrive **solo dentro `BASH4LLM_DIR`**; a runtime `BASH4LLM_EXTRAS_DIR` può essere esterno read-only. Tutti i moduli `vendor` richiedono `manifest.sha256` + firma Ed25519 valida su staging copy (*fail-closed* `rc=17`; `--man`/`--man-it` escono `rc=15` se il file manca). I provider `local:` non richiedono firma ma passano `validate_path_security`, staging copy e whitelist API v1. Eventuali requisiti aggiuntivi degli *extras* non fanno parte di questo documento. |
+| **Interfaccia verso moduli esterni (`extras/` e `local-extras/`)** | `--install-extras [dir]`, `--provider vendor:\|local:<nome>`, `--man`/`--man-it`, `--chat`, `--gui`, `--vault`, `--auth`/`--authentication` | `openssl -rawin` *o* `ssh-keygen` (`SSHSIG`) + SHA-256; `comm` per provider esterni; opz. `env`+`less` per manuali; opz. `python3 >= 3.10` (stdlib) per `--auth oauth` | `--install-extras` scrive **solo dentro `BASH4LLM_DIR`**; a runtime `BASH4LLM_EXTRAS_DIR` può essere esterno read-only. Tutti i moduli `vendor` richiedono `manifest.sha256` + firma Ed25519 valida su staging copy (*fail-closed* `rc=17`; `--man`/`--man-it` e `--auth` senza hub/backend escono `rc=15`). `--auth` esegue `auth/auth-cli.sh` (`0600`) in subshell isolata con `RUN_TMPDIR` rimossa e `BASH4LLM_REQUIRE_VAULT`/`JSON_DIAGNOSTICS` preservate. I provider `local:` non richiedono firma ma passano `validate_path_security`, staging copy e whitelist API v1. Eventuali requisiti aggiuntivi degli *extras* non fanno parte di questo documento. |
 
 #### Regole comuni di esecuzione
 - **Locking:** `flock` (`FD 8`/`FD 200`) su Linux, WSL 2 e Cygwin se disponibile nel `PATH`; **`lockdir`** (`mkdir` + `owner.pid` + `owner.ts`) su Termux/Android, macOS e tutti i BSD (e su Linux/WSL/Cygwin senza `flock`).
@@ -115,7 +116,7 @@ Questa sezione elenca l'esatta **baseline fornita/richiesta dal Core** (utile an
 - **Sicurezza path e hardlink:** `validate_path_security()` impone owner == `id -u`, assenza di bit `00022` (anche con sticky bit sulla directory parent), nessun SUID/SGID sui file, nessun sticky su file regolari e **`nlink == 1` su file regolari** (incompatibile con backup hardlink `cp -l` / `rsync --link-dest`). `BASH4LLM_IGNORE_SEC_CHECKS` è ignorata. Su WSL 2 `tier2` senza `metadata` e Cygwin `noacl`/FAT i controlli owner/write-bit/nlink degradano a `WARN`.
 - **`readonly TMPDIR`:** fallimento esplicito `rc=15` in `_run_clean_env()`, `rotate_history()` e `build_payload_from_vars()` con `DRY_RUN=1`.
 - **Argomenti posizionali:** mai letti come file; usare `-f <percorso>`.
-- **Combinazioni CLI incompatibili (`rc=15`):** `--stream` + `--json`/`--pretty`; `--json-input` + `--thread`; `--json-input` + `--batch`; `--dry-run` + `--validate-*`, comandi persistenti, `--vault` o `--provider` senza prompt.
+- **Combinazioni CLI incompatibili (`rc=15`):** `--stream` + `--json`/`--pretty`; `--json-input` + `--thread`; `--json-input` + `--batch`; `--dry-run` + `--validate-*`, comandi persistenti, `--vault`, `--auth`/`--authentication` o `--provider` senza prompt.
 - **Variabili booleane strict (`rc=15` su valore non valido):** `BASH4LLM_VAULT_ENABLED` (`""|1|0`), `STREAM_MODE` (`1|true|TRUE|True|yes|YES|Yes` / `""|0|false|FALSE|False|no|NO|No`).
 - **Trasporto rete:** header sensibili in file temporaneo `0600` (`-H @"$hdr_file"`, rimosso subito) dentro `_run_clean_env` (FD 3/8 chiusi), `--proto '=https'` e `--max-redirs 0` (`http://` ammesso solo su loopback con `BASH4LLM_ALLOW_INSECURE_LOOPBACK=1`).
 
@@ -166,6 +167,7 @@ Principali novità di `v2.9.0.0` rilevanti per chi aggiorna da una versione prec
 - **Portabilità, sanitizzazione e hook:** `head -c` / `ghead -c` è passato da controllo bloccante al boot a verifica *on-demand* per la sola Modalità B; la sanitizzazione nativa è integrata nel Core (`--sanitize`); gli hook sono eseguiti solo su attivazione esplicita (`BASH4LLM_HOOK_MODULE`).
 - **Pre-parser e `dry-run`:** il pre-parser iniziale salta i valori delle opzioni senza falsi positivi; `build_payload_from_vars()` in `--dry-run` gira in sandbox isolata.
 - **Compatibilità Vault opzionale:** se si utilizza l'extra opzionale per il Key Vault, il Core supporta esclusivamente il formato `B4LV2`.
+- **Hub opzionale `--auth` / `--authentication` (branch di test, verifica `[UNKNOWN]`):** aggiunti `_dispatch_auth_cli()` (totale 55 funzioni `readonly -f`), `break` nei pre-parser e preservazione di `BASH4LLM_REQUIRE_VAULT`/`JSON_DIAGNOSTICS` in `_run_clean_env()` verso `extras/auth/auth-cli.sh` e `oauth_sts.py`. In attesa della nuova suite di test offline.
 
 ---
 
@@ -175,7 +177,7 @@ Principali novità di `v2.9.0.0` rilevanti per chi aggiorna da una versione prec
 
 - **Component:** Core `bash4llm` `v2.9.0.0` (`2026-12-20`, provider API `v1`)
 - **License:** `GPL-3.0-or-later` — Copyright (C) 2026 Cristian Evangelisti
-- **Document updated:** `2026-12-28`
+- **Document updated:** `2026-12-30`
 - **Scope:** this document covers **only the `bash4llm` Core**. Optional modules under `extras/` (Vault, TUI, WebApp GUI, Session Engine, additional providers, hooks) may require additional dependencies beyond the baseline described here.
 - **Document nature:** technical guide for end users. It does **not** constitute a compliance or security certification.
 
@@ -258,6 +260,7 @@ This section lists the exact **baseline provided/required by the Core** (also us
 | **`comm`** *(external provider boundary only)* | Loading `vendor:` / `local:` provider modules | Aborts with `rc=15`. |
 | **`openssl` (`pkeyutl -rawin`) \| `ssh-keygen` (`-Y verify`)** *(`vendor` module boundary only)* | Mandatory `manifest.sha256` signature verification (`--install-extras`, `--man`/`--man-it`, signed `vendor` modules) | Aborts fail-closed (`rc=17`). **OpenSSL `>= 3.0` recommended** (`OpenSSL*` prioritized over `LibreSSL*`); search order: `openssl` (`PATH`) → `eopenssl` (`PATH`) → `/usr/local/bin/eopenssl` → `/usr/local/bin/eopenssl35` → `/opt/homebrew/opt/openssl@3/bin/openssl` → `/usr/local/opt/openssl@3/bin/openssl` → `/usr/local/bin/openssl`. |
 | **`env` + `less`** *(manual boundary only)* | Secure paging (`env LESSSECURE=1 less -- ...`) for `--man` / `--man-it` on a TTY | Automatically falls back to `cat`. |
+| **`python3 >= 3.10`** *(`--auth` `oauth` backend boundary only)* | Running `extras/auth/oauth_sts.py` (`python3 -I -B`, stdlib only, zero `pip`) | `status` and `list-backends` in `auth-cli.sh` remain usable; invoking the `oauth` backend exits `rc=15`. |
 
 ---
 
@@ -265,10 +268,10 @@ This section lists the exact **baseline provided/required by the Core** (also us
 
 | Mode | Activation | Requirements Beyond § 2.1 Baseline | Behavior and Main Limits |
 | :--- | :--- | :--- | :--- |
-| **Standalone Core** | `./bash4llm ...` | None | Built-in `groq` provider, 70 CLI options/aliases (+ 3 `=val` forms: `--print-model-file=*`, `--install-extras=*`, `--install-extra=*`; `--test` neutral placeholder `rc=15`), threads, batch (exit code priority `17>15>10>11>16>12>13>14>0`, logged to `history/batch-errors.log`), `--dry-run`, `--sanitize` (native ECMA-48 / C0 / C1 / Bidi / UTF-8 filter), **Mode A streaming** (`20 MiB` raw cap). |
+| **Standalone Core** | `./bash4llm ...` | None | Built-in `groq` provider, 72 CLI options/aliases (+ 3 `=val` forms: `--print-model-file=*`, `--install-extras=*`, `--install-extra=*`; `--test` neutral placeholder `rc=15`), threads, batch (exit code priority `17>15>10>11>16>12>13>14>0`, logged to `history/batch-errors.log`), `--dry-run`, `--sanitize` (native ECMA-48 / C0 / C1 / Bidi / UTF-8 filter), **Mode A streaming** (`20 MiB` raw cap). |
 | **Mode B Streaming** | `--stream` + `--validate-sml` or `--validate-regex` | `head -c` or `ghead -c` | Buffer capped at **`10 MiB`** before emission. `--validate-sml` validates native SML v2.0 in AWK (`SML_VERSION: 2.0` + 4 delimited sections). Incompatible with `--json`/`--pretty` and `--dry-run` (`rc=15`). |
 | **`source` Mode** | `. ./bash4llm` *(also `BASH4LLM_SOURCE_ONLY=1`, `BOOTSTRAP_ONLY=1`)* | Bash `>= 4.0`, **`source` at top-level only** (never inside a function under `set -u`) | Does not mutate caller's `set -euo pipefail`, `IFS`, `umask`, or `TMPDIR`; still unsets high-risk variables (including `BASH4LLM_AUTH_TOKEN`) and sets `ulimit -c 0`. In interactive mode, attempts Vault session unlock (if present) and verified loading of `docs/bash4llm-completion.sh`. |
-| **Interface to External Modules (`extras/` and `local-extras/`)** | `--install-extras [dir]`, `--provider vendor:\|local:<name>`, `--man`/`--man-it`, `--chat`, `--gui`, `--vault` | `openssl -rawin` *or* `ssh-keygen` (`SSHSIG`) + SHA-256; `comm` for external providers; opt. `env`+`less` for manuals | `--install-extras` writes **strictly inside `BASH4LLM_DIR`**; at runtime `BASH4LLM_EXTRAS_DIR` may be external read-only. All `vendor` modules require `manifest.sha256` + valid Ed25519 signature on a staging copy (fail-closed `rc=17`; `--man`/`--man-it` exit `rc=15` if missing). `local:` providers do not require a signature, but still enforce `validate_path_security`, staging copy, and API v1 whitelist. Additional requirements of individual *extras* are outside this document. |
+| **Interface to External Modules (`extras/` and `local-extras/`)** | `--install-extras [dir]`, `--provider vendor:\|local:<name>`, `--man`/`--man-it`, `--chat`, `--gui`, `--vault`, `--auth`/`--authentication` | `openssl -rawin` *or* `ssh-keygen` (`SSHSIG`) + SHA-256; `comm` for external providers; opt. `env`+`less` for manuals; opt. `python3 >= 3.10` (stdlib) for `--auth oauth` | `--install-extras` writes **strictly inside `BASH4LLM_DIR`**; at runtime `BASH4LLM_EXTRAS_DIR` may be external read-only. All `vendor` modules require `manifest.sha256` + valid Ed25519 signature on a staging copy (fail-closed `rc=17`; `--man`/`--man-it` and `--auth` without hub/backend exit `rc=15`). `--auth` runs `auth/auth-cli.sh` (`0600`) in an isolated subshell with `RUN_TMPDIR` unset and `BASH4LLM_REQUIRE_VAULT`/`JSON_DIAGNOSTICS` preserved. `local:` providers do not require a signature, but still enforce `validate_path_security`, staging copy, and API v1 whitelist. Additional requirements of individual *extras* are outside this document. |
 
 #### Common Execution Rules
 - **Locking:** `flock` (`FD 8`/`FD 200`) on Linux, WSL 2, and Cygwin when available in `PATH`; **`lockdir`** (`mkdir` + `owner.pid` + `owner.ts`) on Termux/Android, macOS, and all BSDs (and on Linux/WSL/Cygwin without `flock`).
@@ -276,7 +279,7 @@ This section lists the exact **baseline provided/required by the Core** (also us
 - **Path security and hard links:** `validate_path_security()` requires owner == `id -u`, no `00022` write bits (even on sticky parent directories), no SUID/SGID on files, no sticky bit on regular files, and **`nlink == 1` on regular files** (incompatible with hard-link backups such as `cp -l` / `rsync --link-dest`). `BASH4LLM_IGNORE_SEC_CHECKS` is ignored. On WSL 2 `tier2` without `metadata` and Cygwin `noacl`/FAT, owner/write-bit/nlink checks degrade to `WARN`.
 - **`readonly TMPDIR`:** explicit failure (`rc=15`) in `_run_clean_env()`, `rotate_history()`, and `build_payload_from_vars()` under `DRY_RUN=1`.
 - **Positional arguments:** never interpreted as file paths; use `-f <path>`.
-- **Incompatible CLI combinations (`rc=15`):** `--stream` + `--json`/`--pretty`; `--json-input` + `--thread`; `--json-input` + `--batch`; `--dry-run` + `--validate-*`, persistent commands, `--vault`, or `--provider` without a prompt.
+- **Incompatible CLI combinations (`rc=15`):** `--stream` + `--json`/`--pretty`; `--json-input` + `--thread`; `--json-input` + `--batch`; `--dry-run` + `--validate-*`, persistent commands, `--vault`, `--auth`/`--authentication`, or `--provider` without a prompt.
 - **Strict boolean environment variables (`rc=15` on invalid value):** `BASH4LLM_VAULT_ENABLED` (`""|1|0`), `STREAM_MODE` (`1|true|TRUE|True|yes|YES|Yes` / `""|0|false|FALSE|False|no|NO|No`).
 - **Network transport:** sensitive headers written to a `0600` temp file (`-H @"$hdr_file"`, removed immediately) inside `_run_clean_env` (FDs 3/8 closed), `--proto '=https'`, and `--max-redirs 0` (`http://` allowed only for loopback with `BASH4LLM_ALLOW_INSECURE_LOOPBACK=1`).
 
@@ -327,5 +330,6 @@ Main changes introduced in `v2.9.0.0` relevant when upgrading from earlier versi
 - **Portability, sanitization, and hooks:** `head -c` / `ghead -c` moved from a fatal boot check to an *on-demand* check for Mode B only; native sanitization is built into the Core (`--sanitize`); hooks execute only when explicitly enabled (`BASH4LLM_HOOK_MODULE`).
 - **Pre-parser and `dry-run`:** the early pre-parser now skips option values to avoid false positives; `build_payload_from_vars()` runs in an isolated sandbox under `--dry-run`.
 - **Optional Vault compatibility:** when using the optional Key Vault extra, the Core supports only the `B4LV2` format.
+- **Optional `--auth` / `--authentication` hub (test branch, verification `[UNKNOWN]`):** added `_dispatch_auth_cli()` (55 `readonly -f` functions total), pre-parser `break` rules, and preservation of `BASH4LLM_REQUIRE_VAULT`/`JSON_DIAGNOSTICS` in `_run_clean_env()` for `extras/auth/auth-cli.sh` and `oauth_sts.py`. Pending execution of the new offline test suite.
 
 ---
