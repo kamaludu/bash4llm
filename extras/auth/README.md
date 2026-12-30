@@ -1,4 +1,6 @@
-# Bash4LLM⁺ Optional Authentication Hub & OAuth 2.0 / STS Backend (`extras/auth/`)
+[![Logo 320](../../docs/img/bash4llm320.png "Logo bash4llm")](../../README.md)
+
+## Bash4LLM⁺ Optional Authentication Hub & OAuth 2.0 / STS Backend (`extras/auth/`)
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](../../LICENSE)
 
@@ -11,12 +13,12 @@ extras/auth/
 
 > **Note:** `auth-cli.sh` + `oauth_sts.py` replace the earlier draft `auth_helper.py` (removed). Remove any leftover `auth_helper.py` before regenerating and signing `extras/manifest.sha256`.
 
-## [🇮🇹 Italiano](#sezione-italiana) / [🇬🇧 English](#english-section)
+### [🇮🇹 Italiano](#sezione-italiana) / [🇬🇧 English](#english-section)
 
 ---
 
 <a id="sezione-italiana"></a>
-## 🇮🇹 Sezione Italiana
+### 🇮🇹 Sezione Italiana
 
 ### 1. Scopo e principi invarianti
 
@@ -156,7 +158,7 @@ python3 -I -B "$HOME/bash4llm.d/extras/auth/oauth_sts.py" self-check \
 ---
 
 <a id="english-section"></a>
-## 🇬🇧 English Section
+### 🇬🇧 English Section
 
 ### 1. Purpose & Core Invariants
 
