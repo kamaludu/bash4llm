@@ -27,6 +27,7 @@ from typing import Dict, Any, List, Optional, Tuple
 from models import Job, JobState, TerminationCause
 from security import (
     MAX_ATTACHMENTS,
+    MAX_REQUEST_BODY_BYTES,
     MAX_RESPONSE_BYTES,
     MAX_UPLOAD_BYTES,
     MODEL_NAME_REGEX,
