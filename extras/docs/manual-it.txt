@@ -43,15 +43,15 @@ REQUISITI DI SISTEMA E INSTALLAZIONE PACCHETTI
         testato sullo specifico sistema operativo host.
 
     Ambienti esclusi:
-        Bash < 4.0 (incluso /bin/bash 3.2 su macOS), shell non-Bash (sh/zsh/
+        Bash < 4.2 (incluso /bin/bash 3.2 su macOS), shell non-Bash (sh/zsh/
         dash/fish) ed ambienti MSYS2 / MinGW / Git Bash su Windows (rifiutati
         esplicitamente con rc=15; usare WSL 2 o Cygwin).
 
     Requisiti Core (verificati al boot):
-        - bash >= 4.0, builtin di shell printf
+        - bash >= 4.2, builtin di shell printf
         - stat (con fallback gnustat/gstat; dialetto GNU o BSD con supporto
           nlink %h/%l; probe lstat sui symlink saltato solo se ln è assente)
-        - 30 utility di base in PATH: bash jq curl mktemp base64 find awk sed
+        - 31 utility di base in PATH: bash jq curl mktemp base64 find awk sed
           grep tr sort head wc tee date mv chmod cp rm cat basename dirname id
           mkdir touch sleep uname cut tail fold
         - jq >= 1.6 con --rawfile (raccomandato >= 1.8.2 per CVE-2026-49839),
@@ -86,7 +86,7 @@ REQUISITI DI SISTEMA E INSTALLAZIONE PACCHETTI
         macOS (Homebrew prima di /bin in PATH):
             brew install bash jq curl openssl@3
             (Assicurarsi che la directory bin di Homebrew preceda /bin in PATH
-             così da risolvere bash >= 4.0 e OpenSSL 3 con -rawin.)
+             così da risolvere bash >= 4.2 e OpenSSL 3 con -rawin.)
 
         Cygwin (Cygwin Setup):
             Installare: bash coreutils findutils gawk sed grep curl jq
@@ -540,7 +540,9 @@ VARIABILI D'AMBIENTE
         $BASH4LLM_DIR/tmp). Deve risiedere strettamente dentro BASH4LLM_DIR e
         non può essere un symlink né trovarsi in root temporanee condivise
         vietate (/tmp, /var/tmp, /dev/shm, /private/tmp, /data/local/tmp,
-        $PREFIX/tmp). Nota: un TMPDIR preimpostato readonly provoca rc=15.
+        $PREFIX/tmp). Nota: un TMPDIR preimpostato readonly provoca rc=15
+        nella sandbox dry-run (build_payload_from_vars); _run_clean_env e
+        rotate_history passano TMPDIR tramite env -i senza modificarlo in Bash.
 
     BASH4LLM_RUN_DIR
         Directory dei file di processo runtime (predefinita:
@@ -648,10 +650,6 @@ VARIABILI D'AMBIENTE
 
     BASH4LLM_LANG
         Lingua attiva dell'interfaccia per il TUI REPL (es. en, it, es, fr, de).
-
-    BASH4LLM_SIG_HASH
-        Controlla l'inclusione del digest SHA-256 in getfile_signature
-        (predefinito: 1).
 
     NO_COLOR
         Disabilita i colori ANSI su standard output e standard error.
