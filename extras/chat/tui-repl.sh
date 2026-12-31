@@ -101,7 +101,7 @@ if [ "${B4L_TUI_SOURCE_ONLY:-0}" -ne 1 ]; then
   trap tui_cleanup EXIT
 fi
 
-# Override core's tac_fallback with a robust, pipe-compatible version
+# Pipe-compatible reverse-line helper (uses tac when available, awk fallback otherwise)
 tac_fallback() {
   local f="${1:-}"
   if command -v tac >/dev/null 2>&1; then
