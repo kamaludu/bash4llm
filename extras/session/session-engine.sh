@@ -557,7 +557,7 @@ session_engine_append() {
       _m_ok=0
       if (
         umask 077
-        _m_ts="$(date +%s)"
+        printf -v _m_ts '%(%s)T' -1 || exit 1
         [[ "$_m_ts" =~ ^[1-9][0-9]*$ ]] || exit 1
         printf '%s\012' "$_m_ts" > "${marker_dir}/owner.ts" || exit 1
         printf '%s\012' "$_m_pid" > "${marker_dir}/owner.pid" || exit 1
@@ -709,7 +709,7 @@ session_engine_build_window() {
 
   if [ "${SESSION_CACHE_ENABLED:-1}" = "1" ] && ! is_truthy "${DRY_RUN:-0}"; then
     stored_ts="${SE_CACHE_STORED_TS[$cache_key]:-}"
-    now="$(date +%s 2>/dev/null || echo 0)"
+    printf -v now '%(%s)T' -1 2>/dev/null || now=0
     if [ "${SE_CACHE_SIG[$cache_key]:-}" = "$_sig_all" ] && [ -n "${SE_CACHE_WINDOW[$cache_key]:-}" ]; then
       if [ "$ttl" -eq 0 ] || { [[ "$stored_ts" =~ ^[1-9][0-9]*$ ]] && [ $((now - stored_ts)) -le "$ttl" ]; }; then
         out_tmp="$( ( umask 077; mktemp "${out_dir%/}/.se-win.XXXXXX" ) 2>/dev/null || true )"
@@ -832,9 +832,11 @@ session_engine_build_window() {
   fi
 
   if [ "${SESSION_CACHE_ENABLED:-1}" = "1" ] && ! is_truthy "${DRY_RUN:-0}"; then
+    local _se_now_ts=0
+    printf -v _se_now_ts '%(%s)T' -1 2>/dev/null || _se_now_ts=0
     SE_CACHE_SIG["$cache_key"]="$_sig_all"
     SE_CACHE_WINDOW["$cache_key"]="$(cat -- "$out" 2>/dev/null || true)"
-    SE_CACHE_STORED_TS["$cache_key"]="$(date +%s 2>/dev/null || echo 0)"
+    SE_CACHE_STORED_TS["$cache_key"]="$_se_now_ts"
   fi
   return 0
 }
