@@ -9,8 +9,9 @@
 # Repository: https://github.com/kamaludu/bash4llm
 # Contact: opensource@cevangel.anonaddy.me
 # =============================================================================
-if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
-  printf 'FAIL: Bash 4.0+ richiesto per tests/smoke.sh (rilevato: %s).\n' "${BASH_VERSION:-non-bash}" >&2
+if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] \
+   || { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -lt 2 ]; }; then
+  printf 'FAIL: Bash 4.2+ required for tests/smoke.sh (detected: %s).\n' "${BASH_VERSION:-non-bash}" >&2
   exit 2
 fi
 
@@ -203,6 +204,7 @@ set +e
         BASH4LLM_RATE_LIMIT BASH4LLM_MAX_INPUT_BYTES \
         BASH4LLM_ROTATE_HISTORY BASH4LLM_LOG BASH4LLM_SOURCE_ONLY \
         BASH4LLM_DECRYPTED_VAULT_JSON BASH4LLM_VAULT_PASS BASH4LLM_DEBUG \
+        BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT BASH4LLM_HEAD_C_BIN BASH4LLM_ENV_BIN \
         PROVIDER PROVIDER_CLI PROVIDER_API_ENV_groq MODELS_FILE \
         MODEL TEMPERATURE TURE MAX_TOKENS MAX_RETRIES MAX_MODELS \
         STREAM_MODE OUTPUT_MODE THRESHOLD FORMAT CONTENT JSON_INPUT \
