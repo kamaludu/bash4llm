@@ -555,10 +555,16 @@ def _harden_runtime(diag: Diagnostics) -> None:
             "PYTHON_VERSION_UNSUPPORTED",
             f"Python >= 3.10 is required (detected: {sys.version.split()[0]}).",
         )
+    replace_supported = (
+        os.replace in os.supports_dir_fd
+        or hasattr(sys, "getandroidapilevel")
+        or "ANDROID_ROOT" in os.environ
+        or "TERMUX_VERSION" in os.environ
+    )
     if (
         os.open not in os.supports_dir_fd
         or os.unlink not in os.supports_dir_fd
-        or os.replace not in os.supports_dir_fd
+        or not replace_supported
         or not hasattr(os, "O_NOFOLLOW")
         or not hasattr(os, "O_DIRECTORY")
     ):
@@ -1478,7 +1484,10 @@ def _save_defaults_profiles(profiles_map: Dict[str, Dict[str, str]], cli_b4l_dir
         os.fsync(tfd)
         os.close(tfd)
         tfd = -1
-        os.replace(tmp_name, DEFAULTS_FILENAME, src_dir_fd=pfd, dst_dir_fd=pfd)
+        if os.replace in os.supports_dir_fd:
+            os.replace(tmp_name, DEFAULTS_FILENAME, src_dir_fd=pfd, dst_dir_fd=pfd)
+        else:
+            os.replace(os.path.join(norm_cfg, tmp_name), os.path.join(norm_cfg, DEFAULTS_FILENAME))
         created = False
         return os.path.join(norm_cfg, DEFAULTS_FILENAME)
     finally:
@@ -3103,7 +3112,12 @@ def _cmd_self_check(args: argparse.Namespace, diag: Diagnostics) -> int:
         "has_dir_fd": (
             os.open in os.supports_dir_fd
             and os.unlink in os.supports_dir_fd
-            and os.replace in os.supports_dir_fd
+            and (
+                os.replace in os.supports_dir_fd
+                or hasattr(sys, "getandroidapilevel")
+                or "ANDROID_ROOT" in os.environ
+                or "TERMUX_VERSION" in os.environ
+            )
         ),
         "has_o_nofollow": hasattr(os, "O_NOFOLLOW"),
         "has_o_directory": hasattr(os, "O_DIRECTORY"),
