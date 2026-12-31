@@ -37,7 +37,7 @@ Il modulo **`gui-py`** è un'interfaccia utente web opzionale, leggera e ad alte
 
 ### Prerequisiti di Sistema
 
-* **Dipendenze Core bash4llm**: Bash 4.0+, coreutils, findutils, util-linux, awk, curl, jq
+* **Dipendenze Core bash4llm**: Bash 4.2+, coreutils, findutils, util-linux, awk, curl, jq
 * **Runtime Python**: Python >= 3.10 (con moduli standard `pip` e `venv`)
 * **Librerie Python Richieste**:
   - fastapi (>=0.100.0)
