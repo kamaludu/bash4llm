@@ -85,7 +85,7 @@ extras/
 <a id="sezione-italiana"></a>
 ### 🇮🇹 Sezione Italiana
 
-La cartella `extras/` ospita l'ecosistema di estensioni modulari e opzionali per **Bash4LLM⁺** (`v2.9.0.0`, dominio di fiducia `vendor`). L'architettura è rigorosamente segregata: il Core `./bash4llm` rimane un componente autonomo basato sulle sole dipendenze di sistema standard (Bash 4.0+, `printf`, `stat`/`gnustat`/`gstat` e 30 utilità POSIX/core quali `jq`, `curl`, `awk`, `sed`), mentre gli *extras* estendono le capacità operative integrando dipendenze opzionali e circoscritte (*soft dependencies* come OpenSSL >= 1.1.1/3+ con `-rawin`/PBKDF2 o Python >= 3.10). I moduli personalizzati non firmati dall'utente risiedono invece nel dominio separato `bash4llm.d/local-extras/` (`--provider local:<nome>`).
+La cartella `extras/` ospita l'ecosistema di estensioni modulari e opzionali per **Bash4LLM⁺** (`v2.9.0.0`, dominio di fiducia `vendor`). L'architettura è rigorosamente segregata: il Core `./bash4llm` rimane un componente autonomo basato sulle sole dipendenze di sistema standard (Bash 4.2+, `printf`, `stat`/`gnustat`/`gstat` e 31 utilità POSIX/core quali `jq`, `curl`, `awk`, `sed`, `env`), mentre gli *extras* estendono le capacità operative integrando dipendenze opzionali e circoscritte (*soft dependencies* come OpenSSL >= 1.1.1/3+ con `-rawin`/PBKDF2 o Python >= 3.10). I moduli personalizzati non firmati dall'utente risiedono invece nel dominio separato `bash4llm.d/local-extras/` (`--provider local:<nome>`).
 
 Tutti i componenti in `extras/` operano in conformità a quattro invarianti architetturali primarie:
 1. **Zero-Eval**: Nessun uso del comando dinamico `eval` sui flussi di input, payload o risposte generate.
@@ -187,7 +187,7 @@ Nel Core `v2.9.0.0`, l'integrità di `extras/` richiede obbligatoriamente **entr
 <a id="english-section"></a>
 ### 🇬🇧 English Section
 
-The `extras/` directory hosts the modular, optional extension ecosystem for **Bash4LLM⁺** (`v2.9.0.0`, `vendor` trust domain). The architecture follows a strict segregation model: the Core `./bash4llm` executable relies strictly on standard system tools (Bash 4.0+, `printf`, `stat`/`gnustat`/`gstat`, and 30 POSIX/core utilities including `jq`, `curl`, `awk`, `sed`), while the *extras* introduce targeted, opt-in enhancements (*soft dependencies* such as OpenSSL >= 1.1.1/3+ with `-rawin`/PBKDF2 or Python >= 3.10). User-managed unsigned modules belong in the separate `bash4llm.d/local-extras/` domain (`--provider local:<name>`).
+The `extras/` directory hosts the modular, optional extension ecosystem for **Bash4LLM⁺** (`v2.9.0.0`, `vendor` trust domain). The architecture follows a strict segregation model: the Core `./bash4llm` executable relies strictly on standard system tools (Bash 4.2+, `printf`, `stat`/`gnustat`/`gstat`, and 31 POSIX/core utilities including `jq`, `curl`, `awk`, `sed`, `env`), while the *extras* introduce targeted, opt-in enhancements (*soft dependencies* such as OpenSSL >= 1.1.1/3+ with `-rawin`/PBKDF2 or Python >= 3.10). User-managed unsigned modules belong in the separate `bash4llm.d/local-extras/` domain (`--provider local:<name>`).
 
 All components residing in `extras/` strictly adhere to four primary architectural invariants:
 1. **Zero-Eval**: Zero usage of dynamic `eval` commands on inputs, payload construction, or generated outputs.
