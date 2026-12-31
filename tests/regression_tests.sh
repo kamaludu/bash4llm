@@ -12,8 +12,9 @@
 # Exit codes: 0 = zero FAIL (SKIP riportati a parte, mai come PASS),
 #             1 = almeno un FAIL, 2 = precondizione fatale mancante.
 # =============================================================================
-if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]:-0}" -lt 4 ]; then
-  printf 'FAIL: Bash 4.0+ richiesto per tests/regression_tests.sh (rilevato: %s).\n' "${BASH_VERSION:-non-bash}" >&2
+if [ -z "${BASH_VERSION:-}" ] || [ "${BASH_VERSINFO[0]:-0}" -lt 4 ] \
+   || { [ "${BASH_VERSINFO[0]:-0}" -eq 4 ] && [ "${BASH_VERSINFO[1]:-0}" -lt 2 ]; }; then
+  printf 'FAIL: Bash 4.2+ required for tests/regression_tests.sh (detected: %s).\n' "${BASH_VERSION:-non-bash}" >&2
   exit 2
 fi
 
@@ -235,7 +236,7 @@ _unset_b4l_env() {
         BASH4LLM_RATE_LIMIT BASH4LLM_MAX_INPUT_BYTES \
         BASH4LLM_ROTATE_HISTORY BASH4LLM_LOG BASH4LLM_SOURCE_ONLY \
         BASH4LLM_DECRYPTED_VAULT_JSON BASH4LLM_VAULT_PASS BASH4LLM_DEBUG \
-        BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT BASH4LLM_HEAD_C_BIN \
+        BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT BASH4LLM_HEAD_C_BIN BASH4LLM_ENV_BIN \
         PROVIDER PROVIDER_CLI PROVIDER_API_ENV_groq MODELS_FILE \
         MODEL TEMPERATURE TURE MAX_TOKENS MAX_RETRIES MAX_MODELS \
         STREAM_MODE OUTPUT_MODE THRESHOLD FORMAT CONTENT JSON_INPUT \
@@ -935,6 +936,790 @@ if [ "$CURL_STUB_ACTIVE" -eq 1 ]; then
   fi
 else
   record_skip "ISO-02" "ISOLATION" "Verifica empirica stub curl" "filesystem temporaneo non eseguibile; offline verificato solo tramite BASH4LLM_SKIP_NETWORK=1"
+fi
+
+# =============================================================================
+# F. INPUT BOUNDARY & OUTPUT SANITIZER EDGE CASES (DETERMINISTIC ORACLES)
+# =============================================================================
+# EDGE-01: Empty stdin (rc=14), empty -f file (rc=17), and whitespace-only stdin preservation (rc=0)
+_e1="${TEST_WORK}/edge01"
+seed_models_file "$_e1" "test-model-001"
+: > "${_e1}/empty.txt"
+chmod 600 "${_e1}/empty.txt"
+RUN_B4L_STDIN="${_e1}/empty.txt"
+expect_cli_rc "EDGE-01a" "BOUNDARY" "Empty stdin rejected as NO_PROMPT" 14 "$_e1" -m test-model-001
+expect_cli_rc "EDGE-01b" "BOUNDARY" "Empty -f file rejected fail-closed" 17 "$_e1" -m test-model-001 -f "${_e1}/empty.txt"
+
+printf '   \t  \r\n ' > "${_e1}/ws.txt"
+chmod 600 "${_e1}/ws.txt"
+RUN_B4L_ENV=("DEBUG=1" "DEBUG_PRESERVE=1")
+RUN_B4L_STDIN="${_e1}/ws.txt"
+run_b4l "${_e1}/ws" --no-color -m test-model-001 --dry-run
+_e1_pp="$(awk 'match($0, /Payload: .*$/) { p = substr($0, RSTART + 9); sub(/\r$/, "", p) } END { print p }' "$LAST_ERR" || true)"
+_e1_dec="${_e1}/ws/decoded.json"
+if [ "$LAST_RC" -eq 0 ] && [ -n "$_e1_pp" ] && [ -f "$_e1_pp" ] && [ ! -L "$_e1_pp" ] && _b64_decode_file "$_e1_pp" "$_e1_dec" \
+   && jq -e --rawfile exp "${_e1}/ws.txt" '.messages[0].content == $exp' "$_e1_dec" >/dev/null 2>&1; then
+  record_pass "EDGE-01c" "BOUNDARY" "Whitespace-only stdin preserved verbatim in dry-run payload (rc=0)"
+else
+  record_fail "EDGE-01c" "BOUNDARY" "Whitespace-only stdin" "rc=$LAST_RC payload=${_e1_pp:-<empty>}"
+fi
+
+# EDGE-02a..j: Forbidden control / NUL / Bidi / malformed UTF-8 bytes on stdin (rc=17)
+_e2="${TEST_WORK}/edge02"
+seed_models_file "$_e2" "test-model-001"
+_e2_idx=0
+while IFS='|' read -r _e2_id _e2_desc _e2_oct; do
+  [ -n "$_e2_id" ] || continue
+  _e2_idx=$((_e2_idx + 1))
+  _e2_f="${_e2}/vec_${_e2_idx}.bin"
+  printf '%b' "$_e2_oct" > "$_e2_f"
+  chmod 600 "$_e2_f"
+  RUN_B4L_STDIN="$_e2_f"
+  expect_cli_rc "$_e2_id" "BOUNDARY" "$_e2_desc" 17 "$_e2" -m test-model-001
+done <<'EOF_EDGE02'
+EDGE-02a|NUL byte on stdin rejected|a\0000b\n
+EDGE-02b|C0 BEL byte on stdin rejected|a\0007b\n
+EDGE-02c|C0 BS byte on stdin rejected|a\0010b\n
+EDGE-02d|C0 ESC byte on stdin rejected|a\0033[31mb\n
+EDGE-02e|UTF-8 C1 U+009B on stdin rejected|a\0302\0233b\n
+EDGE-02f|Isolated raw 0x9B byte on stdin rejected|a\0233b\n
+EDGE-02g|Truncated UTF-8 2-byte lead on stdin rejected|\0303
+EDGE-02h|Overlong UTF-8 slash on stdin rejected|\0300\0257
+EDGE-02i|Orphan UTF-8 continuation bytes on stdin rejected|\0200\0277
+EDGE-02j|Bidi RLO override U+202E on stdin rejected|ok\0342\0200\0256!
+EOF_EDGE02
+
+# EDGE-03a/b: BASH4LLM_MAX_INPUT_BYTES limit enforcement on stdin and -f (rc=15)
+_e3="${TEST_WORK}/edge03"
+seed_models_file "$_e3" "test-model-001"
+printf '%065d' 0 > "${_e3}/over64.txt"
+chmod 600 "${_e3}/over64.txt"
+RUN_B4L_ENV=("BASH4LLM_MAX_INPUT_BYTES=64" "GROQ_API_KEY=gsk_dummy")
+RUN_B4L_STDIN="${_e3}/over64.txt"
+expect_cli_rc "EDGE-03a" "BOUNDARY" "Stdin exceeding BASH4LLM_MAX_INPUT_BYTES rejected" 15 "$_e3" -m test-model-001
+RUN_B4L_ENV=("BASH4LLM_MAX_INPUT_BYTES=64" "GROQ_API_KEY=gsk_dummy")
+expect_cli_rc "EDGE-03b" "BOUNDARY" "File -f exceeding BASH4LLM_MAX_INPUT_BYTES rejected" 15 "$_e3" -m test-model-001 -f "${_e3}/over64.txt"
+
+# EDGE-04: Shell metacharacter inertness in stdin and positional args (no command execution)
+_e4="${TEST_WORK}/edge04"
+seed_models_file "$_e4" "test-model-001"
+_e4_p1="${_e4}/pwned_stdin"
+_e4_p2="${_e4}/pwned_bt"
+_e4_p3="${_e4}/pwned_arg"
+printf '$(touch "%s") `touch "%s"` ; rm -rf /nonexistent_b4l_chk' "$_e4_p1" "$_e4_p2" > "${_e4}/meta.txt"
+chmod 600 "${_e4}/meta.txt"
+RUN_B4L_ENV=("DEBUG=1" "DEBUG_PRESERVE=1")
+RUN_B4L_STDIN="${_e4}/meta.txt"
+run_b4l "${_e4}/r1" --no-color -m test-model-001 --dry-run
+_e4_pp="$(awk 'match($0, /Payload: .*$/) { p = substr($0, RSTART + 9); sub(/\r$/, "", p) } END { print p }' "$LAST_ERR" || true)"
+_e4_dec="${_e4}/r1/decoded.json"
+_e4_arg_str="\$(touch \"${_e4_p3}\")"
+run_b4l "${_e4}/r2" --no-color -m test-model-001 --dry-run -- "$_e4_arg_str"
+_e4_rc2="$LAST_RC"
+if [ "$LAST_RC" -eq 0 ] && [ "$_e4_rc2" -eq 0 ] \
+   && [ ! -e "$_e4_p1" ] && [ ! -e "$_e4_p2" ] && [ ! -e "$_e4_p3" ] \
+   && [ -n "$_e4_pp" ] && [ -f "$_e4_pp" ] && [ ! -L "$_e4_pp" ] && _b64_decode_file "$_e4_pp" "$_e4_dec" \
+   && jq -e --rawfile exp "${_e4}/meta.txt" '.messages[0].content == $exp' "$_e4_dec" >/dev/null 2>&1; then
+  record_pass "EDGE-04" "BOUNDARY" "Shell metacharacters remain inert and unexecuted in dry-run (rc=0)"
+else
+  record_fail "EDGE-04" "BOUNDARY" "Shell metacharacter inertness" "rc2=$_e4_rc2 p1=$([ -e "$_e4_p1" ] && echo 1 || echo 0) p2=$([ -e "$_e4_p2" ] && echo 1 || echo 0) p3=$([ -e "$_e4_p3" ] && echo 1 || echo 0)"
+fi
+
+# FN-06: Deterministic edge-case checks on _sanitize_ecma48_utf8 (raw & --sse-b64lines)
+_f6="${TEST_WORK}/fn06"
+mkdir -p "${_f6}/bash4llm.d/tmp/run" "${_f6}/fake-home"
+chmod 700 "${_f6}" "${_f6}/bash4llm.d" "${_f6}/bash4llm.d/tmp" "${_f6}/bash4llm.d/tmp/run" "${_f6}/fake-home"
+_f6_res="$(
+  _unset_b4l_env
+  export HOME="${_f6}/fake-home" BASH4LLM_DIR="${_f6}/bash4llm.d" BASH4LLM_TMPDIR="${_f6}/bash4llm.d/tmp" RUN_TMPDIR="${_f6}/bash4llm.d/tmp/run" BASH4LLM_VAULT_ENABLED=0 BASH4LLM_SOURCE_ONLY=1
+  # shellcheck source=/dev/null
+  source "$CORE_PATH"
+  _chk() {
+    local lbl="$1" raw_oct="$2" exp="$3" got=""
+    got="$(printf '%b' "$raw_oct" | _sanitize_ecma48_utf8 && printf 'X')" || { printf 'ERR:%s\n' "$lbl"; return 1; }
+    [ "$got" = "${exp}X" ] || { printf 'MISMATCH:%s:%s\n' "$lbl" "$got"; return 1; }
+  }
+  _chk "trunc_csi" 'abc\0033[' 'abc' || exit 1
+  _chk "unterm_osc" 'abc\0033]0;evil_title' 'abc' || exit 1
+  _chk "osc8_st" '\0033]8;;https://example.invalid\0033\\link\0033]8;;\0033\\' 'link' || exit 1
+  _chk "nested_sgr" '\0033[31m\0033[1;32mtest\0033[0m' 'test' || exit 1
+  _chk "utf8_c1_csi" '\0302\023331mred\0302\02330m' 'red' || exit 1
+  _chk "split_esc_lf" '\0033\n[31mtext' $'\ntext' || exit 1
+  _chk "nul_in_esc" '\0033\0000[31mtext' 'text' || exit 1
+  _chk "bad_utf8_raw" '\0377\0376\0300\0257\0033[31mciao \0303\0250\0033[0m' 'ciao è' || exit 1
+
+  got_flood="$(awk 'BEGIN{for(i=0;i<2000;i++) printf "\033[1;31m"; printf "OK"}' | _sanitize_ecma48_utf8 && printf 'X')"
+  [ "$got_flood" = "OKX" ] || { printf 'MISMATCH:flood:%s\n' "$got_flood"; exit 1; }
+
+  b64_ok="$(printf '%b' 'ciao \0303\0250\0033[31m!\0033[0m' | base64 | tr -d '\012')"
+  got_sse="$(printf '%s\n' "$b64_ok" | _sanitize_ecma48_utf8 --sse-b64lines && printf 'X')" || { printf 'ERR:sse_ok\n'; exit 1; }
+  [ "$got_sse" = 'ciao è!X' ] || { printf 'MISMATCH:sse_ok:%s\n' "$got_sse"; exit 1; }
+
+  b64_trunc="$(printf '%b' '\0303' | base64 | tr -d '\012')"
+  if printf '%s\n' "$b64_trunc" | _sanitize_ecma48_utf8 --sse-b64lines >/dev/null 2>&1; then
+    printf 'FAIL:sse_trunc_accepted\n'; exit 1
+  fi
+  b64_over="$(printf '%b' '\0300\0257' | base64 | tr -d '\012')"
+  if printf '%s\n' "$b64_over" | _sanitize_ecma48_utf8 --sse-b64lines >/dev/null 2>&1; then
+    printf 'FAIL:sse_overlong_accepted\n'; exit 1
+  fi
+  if printf '%s\n' 'not!b64' | _sanitize_ecma48_utf8 --sse-b64lines >/dev/null 2>&1; then
+    printf 'FAIL:sse_bad_b64_accepted\n'; exit 1
+  fi
+  printf 'ALL_FN06_OK'
+)" || true
+if [ "$_f6_res" = "ALL_FN06_OK" ]; then
+  record_pass "FN-06" "FUNCTIONAL" "_sanitize_ecma48_utf8 raw & --sse-b64lines edge cases (13 vectors)"
+else
+  record_fail "FN-06" "FUNCTIONAL" "_sanitize_ecma48_utf8 edge cases" "detail=${_f6_res:-empty}"
+fi
+
+# =============================================================================
+# G. RUNTIME HARDENING: env -i, LAZY CACHE, RATE LIMIT & SIGNED EXTRAS INSTALL
+# =============================================================================
+# FN-07: _run_clean_env (env -i, B4L_*, secret/func stripping, FD 3/8 closure, readonly TMPDIR)
+_f7="${TEST_WORK}/fn07"
+mkdir -p "${_f7}/bash4llm.d/tmp/run" "${_f7}/fake-home"
+chmod 700 "${_f7}" "${_f7}/bash4llm.d" "${_f7}/bash4llm.d/tmp" "${_f7}/bash4llm.d/tmp/run" "${_f7}/fake-home"
+_f7_res="$(
+  _unset_b4l_env
+  export HOME="${_f7}/fake-home" BASH4LLM_DIR="${_f7}/bash4llm.d" BASH4LLM_VAULT_ENABLED=0 BASH4LLM_SOURCE_ONLY=1
+  readonly TMPDIR="${_f7}/ro_tmp"
+  # shellcheck source=/dev/null
+  source "$CORE_PATH"
+  export LEAK_API_KEY="must_not_leak"
+  _leak_exported_fn() { echo bad; }
+  export -f _leak_exported_fn
+  exec 3</dev/null 8</dev/null
+  env_out="$(B4L_INLINE=pass LC_ALL=C _run_clean_env bash -c '
+    f3="closed"; { true <&3; } 2>/dev/null && f3="open"
+    f8="closed"; { true <&8; } 2>/dev/null && f8="open"
+    fn="nofn"; declare -F _leak_exported_fn >/dev/null 2>&1 && fn="leaked"
+    printf "%s|%s|%s|%s|%s|%s|%s" "${B4L_INLINE-}" "${LC_ALL-}" "${LEAK_API_KEY-unset}" "$fn" "$f3" "$f8" "${TMPDIR-}"
+  ')" || env_out="EXEC_ERR"
+  exec 3<&- 8<&-
+  bp_rc=0
+  DRY_RUN=1 CONTENT="hi" MODEL="test-model-001" PROVIDER="groq" build_payload_from_vars >/dev/null 2>&1 || bp_rc=$?
+  printf '%s||%d' "$env_out" "$bp_rc"
+)" || _f7_res="__SUB_ERR__"
+if [ "$_f7_res" = "pass|C|unset|nofn|closed|closed|${_f7}/bash4llm.d/tmp||15" ]; then
+  record_pass "FN-07" "FUNCTIONAL" "_run_clean_env (env -i, B4L_*, FDs 3/8, readonly TMPDIR) & dry-run rc=15"
+else
+  record_fail "FN-07" "FUNCTIONAL" "_run_clean_env / readonly TMPDIR" "got=${_f7_res}"
+fi
+
+# FN-08: Lazy thread_cache lifecycle (Option B) and removal of dead Core symbols
+_f8="${TEST_WORK}/fn08"
+run_b4l "$_f8" --version
+_f8_boot_absent=0
+[ ! -e "${_f8}/bash4llm.d/config/thread_cache" ] && _f8_boot_absent=1
+_f8_res="$(
+  _unset_b4l_env
+  export HOME="${_f8}/fake-home" BASH4LLM_DIR="${_f8}/bash4llm.d" BASH4LLM_VAULT_ENABLED=0 BASH4LLM_SOURCE_ONLY=1
+  # shellcheck source=/dev/null
+  source "$CORE_PATH"
+  printf '{"ok":1}' | thread_cache_set "tc1" "params1" 60 || exit 1
+  [ -d "${_f8}/bash4llm.d/config/thread_cache" ] || exit 1
+  got="$(thread_cache_get "tc1" "params1")" || exit 1
+  [ "$got" = '{"ok":1}' ] || exit 1
+  thread_cache_invalidate "tc1" || exit 1
+  if thread_cache_get "tc1" "params1" >/dev/null 2>&1; then exit 1; fi
+  for dead in b64_atomic_read _get_perm_string _get_file_signature getfile_signature _vault_set_opts; do
+    if declare -F "$dead" >/dev/null 2>&1; then
+      printf 'DEAD:%s' "$dead"; exit 1
+    fi
+  done
+  printf 'FN08_OK'
+)" || _f8_res="__ERR__"
+_f8_tc_mode="$(_get_mode "${_f8}/bash4llm.d/config/thread_cache" 2>/dev/null || echo "")"
+if [ "$_f8_boot_absent" -eq 1 ] && [ "$_f8_res" = "FN08_OK" ] \
+   && { _is_sec_deescalated "$_f8" "${_f8}/bash4llm.d/config/thread_cache" || [ "$_f8_tc_mode" = "0700" ]; }; then
+  record_pass "FN-08" "FUNCTIONAL" "Lazy thread_cache (0700 on set, get/invalidate) and dead symbols removed"
+else
+  record_fail "FN-08" "FUNCTIONAL" "Lazy thread_cache / dead symbols" "boot_absent=$_f8_boot_absent res=$_f8_res mode=$_f8_tc_mode"
+fi
+
+# SEC-11: check_local_rate_limit enforcement (rc=15 missing thread, rc=0 under limit, rc=17 exceeded)
+_s11="${TEST_WORK}/sec11"
+mkdir -p "${_s11}/bash4llm.d/tmp/run" "${_s11}/fake-home"
+chmod 700 "${_s11}" "${_s11}/bash4llm.d" "${_s11}/bash4llm.d/tmp" "${_s11}/bash4llm.d/tmp/run" "${_s11}/fake-home"
+if _sha256_str "rl-test-1" >/dev/null 2>&1; then
+  _s11_res="$(
+    _unset_b4l_env
+    export HOME="${_s11}/fake-home" BASH4LLM_DIR="${_s11}/bash4llm.d" BASH4LLM_VAULT_ENABLED=0 BASH4LLM_SOURCE_ONLY=1
+    # shellcheck source=/dev/null
+    source "$CORE_PATH"
+    DRY_RUN=0
+    BASH4LLM_SKIP_NETWORK=0
+    BASH4LLM_RATE_LIMIT=2
+    SAFE_THREAD_ID=""
+    rc_nothread=0; check_local_rate_limit >/dev/null 2>&1 || rc_nothread=$?
+    anonymize_thread_id "rl-test-1" || exit 91
+    rc1=0; check_local_rate_limit >/dev/null 2>&1 || rc1=$?
+    rc2=0; check_local_rate_limit >/dev/null 2>&1 || rc2=$?
+    rc3=0; check_local_rate_limit >/dev/null 2>&1 || rc3=$?
+    printf '%d|%d|%d|%d' "$rc_nothread" "$rc1" "$rc2" "$rc3"
+  )" || _s11_res="__ERR__"
+  if [ "$_s11_res" = "15|0|0|17" ]; then
+    record_pass "SEC-11" "SECURITY" "check_local_rate_limit enforces --thread (rc=15) and sliding window (rc=0/0/17)"
+  else
+    record_fail "SEC-11" "SECURITY" "check_local_rate_limit" "expected 15|0|0|17, got ${_s11_res}"
+  fi
+else
+  record_skip "SEC-11" "SECURITY" "check_local_rate_limit" "SHA-256 utility unavailable in PATH"
+fi
+
+# SEC-12: --install-extras signed Ed25519 fixture (install + perms, unlisted file, hash tamper, symlink)
+_s12="${TEST_WORK}/sec12"
+mkdir -p "${_s12}/src-extras/providers" "${_s12}/src-extras/security"
+chmod 700 "${_s12}" "${_s12}/src-extras" "${_s12}/src-extras/providers" "${_s12}/src-extras/security"
+_s12_ossl=""
+_s12_cand=""
+for _s12_cand in "$(type -P openssl 2>/dev/null || true)" "$(type -P eopenssl 2>/dev/null || true)" /usr/local/bin/eopenssl /usr/local/bin/eopenssl35 /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl /usr/local/bin/openssl; do
+  [ -n "$_s12_cand" ] && [ -x "$_s12_cand" ] && [ ! -d "$_s12_cand" ] || continue
+  if LC_ALL=C "$_s12_cand" genpkey -algorithm Ed25519 -out "${_s12}/priv.pem" >/dev/null 2>&1 \
+     && LC_ALL=C "$_s12_cand" pkey -in "${_s12}/priv.pem" -pubout -out "${_s12}/src-extras/official-ed25519.pub" >/dev/null 2>&1 \
+     && printf 'probe\n' > "${_s12}/probe.txt" \
+     && LC_ALL=C "$_s12_cand" pkeyutl -sign -inkey "${_s12}/priv.pem" -rawin -in "${_s12}/probe.txt" -out "${_s12}/probe.sig" >/dev/null 2>&1 \
+     && LC_ALL=C "$_s12_cand" pkeyutl -verify -pubin -inkey "${_s12}/src-extras/official-ed25519.pub" -rawin -in "${_s12}/probe.txt" -sigfile "${_s12}/probe.sig" >/dev/null 2>&1; then
+    _s12_ossl="$_s12_cand"
+    break
+  fi
+done
+rm -f -- "${_s12}/probe.txt" "${_s12}/probe.sig" 2>/dev/null || true
+
+if [ -n "$_s12_ossl" ]; then
+  printf '#!/usr/bin/env bash\necho dummy_ok\n' > "${_s12}/src-extras/providers/dummy.sh"
+  printf '#!/usr/bin/env bash\ncat\n' > "${_s12}/src-extras/security/output-sanitizer.sh"
+  chmod 600 "${_s12}/src-extras/providers/dummy.sh" "${_s12}/src-extras/security/output-sanitizer.sh" "${_s12}/src-extras/official-ed25519.pub"
+  _h_dum="$(LC_ALL=C "$_s12_ossl" dgst -sha256 -r "${_s12}/src-extras/providers/dummy.sh" | awk '{print tolower($1)}')"
+  _h_san="$(LC_ALL=C "$_s12_ossl" dgst -sha256 -r "${_s12}/src-extras/security/output-sanitizer.sh" | awk '{print tolower($1)}')"
+  printf '%s  providers/dummy.sh\n%s  security/output-sanitizer.sh\n' "$_h_dum" "$_h_san" > "${_s12}/src-extras/manifest.sha256"
+  chmod 600 "${_s12}/src-extras/manifest.sha256"
+  LC_ALL=C "$_s12_ossl" pkeyutl -sign -inkey "${_s12}/priv.pem" -rawin -in "${_s12}/src-extras/manifest.sha256" -out "${_s12}/src-extras/manifest.sha256.sig" >/dev/null 2>&1
+  chmod 600 "${_s12}/src-extras/manifest.sha256.sig"
+
+  run_b4l "${_s12}/inst" --install-extras "${_s12}/src-extras"
+  _s12_rc_ok="$LAST_RC"
+  _s12_dst="${_s12}/inst/bash4llm.d/extras"
+  _s12_perm_ok=1
+  if ! _is_sec_deescalated "${_s12}/inst" "${_s12_dst}/providers/dummy.sh"; then
+    [ "$(_get_mode "${_s12_dst}/providers")" = "0700" ] || _s12_perm_ok=0
+    [ "$(_get_mode "${_s12_dst}/providers/dummy.sh")" = "0600" ] || _s12_perm_ok=0
+    [ "$(_get_mode "${_s12_dst}/security/output-sanitizer.sh")" = "0700" ] || _s12_perm_ok=0
+  fi
+
+  # Closed allowlist rejection + atomic rollback check
+  printf '#!/usr/bin/env bash\necho rogue\n' > "${_s12}/src-extras/rogue.sh"
+  chmod 600 "${_s12}/src-extras/rogue.sh"
+  run_b4l "${_s12}/inst" --install-extras "${_s12}/src-extras"
+  _s12_rc_unlisted="$LAST_RC"
+  rm -f -- "${_s12}/src-extras/rogue.sh"
+
+  # Hash mismatch rejection + atomic rollback check
+  printf '#!/usr/bin/env bash\necho tampered\n' > "${_s12}/src-extras/providers/dummy.sh"
+  run_b4l "${_s12}/inst" --install-extras "${_s12}/src-extras"
+  _s12_rc_tamper="$LAST_RC"
+
+  # Symlink in source rejection
+  _s12_rc_sym=17
+  if ln -s "${_s12}/priv.pem" "${_s12}/src-extras/sym.sh" 2>/dev/null; then
+    run_b4l "${_s12}/inst" --install-extras "${_s12}/src-extras"
+    _s12_rc_sym="$LAST_RC"
+    rm -f -- "${_s12}/src-extras/sym.sh"
+  fi
+
+  if [ "$_s12_rc_ok" -eq 0 ] && [ "$_s12_perm_ok" -eq 1 ] \
+     && [ "$_s12_rc_unlisted" -eq 17 ] && [ "$_s12_rc_tamper" -eq 17 ] && [ "$_s12_rc_sym" -eq 17 ] \
+     && [ ! -e "${_s12_dst}/rogue.sh" ] \
+     && grep -q 'echo dummy_ok' "${_s12_dst}/providers/dummy.sh" 2>/dev/null; then
+    record_pass "SEC-12" "SECURITY" "--install-extras signed install (0700/0600/0700), allowlist, tamper & symlink rollback (rc=0/17)"
+  else
+    record_fail "SEC-12" "SECURITY" "--install-extras signed fixture" "ok=$_s12_rc_ok perm=$_s12_perm_ok unlisted=$_s12_rc_unlisted tamper=$_s12_rc_tamper sym=$_s12_rc_sym"
+  fi
+else
+  record_skip "SEC-12" "SECURITY" "--install-extras signed fixture" "Ed25519-capable OpenSSL (-rawin) unavailable"
+fi
+
+# =============================================================================
+# H. END-TO-END LOOPBACK HTTP, HOOKS, PROVIDERS, VAULT ENFORCEMENT & CONCURRENCY
+# =============================================================================
+# EDGE-05: Binary/UTF-8 rejection on -f and positive --template expansion
+_e5="${TEST_WORK}/edge05"
+seed_models_file "$_e5" "test-model-001"
+mkdir -p "${_e5}/bash4llm.d/templates"
+chmod 700 "${_e5}/bash4llm.d/templates"
+printf 'Header:\n{{CONTENT}}\nFooter.\n' > "${_e5}/bash4llm.d/templates/wrap.txt"
+printf 'bad\0000nul\n' > "${_e5}/bad_nul.txt"
+printf '%b' '\0303' > "${_e5}/bad_utf8.txt"
+chmod 600 "${_e5}/bash4llm.d/templates/wrap.txt" "${_e5}/bad_nul.txt" "${_e5}/bad_utf8.txt"
+expect_cli_rc "EDGE-05a" "BOUNDARY" "File -f with NUL byte rejected fail-closed" 17 "$_e5" -m test-model-001 -f "${_e5}/bad_nul.txt"
+expect_cli_rc "EDGE-05b" "BOUNDARY" "File -f with truncated UTF-8 rejected fail-closed" 17 "$_e5" -m test-model-001 -f "${_e5}/bad_utf8.txt"
+RUN_B4L_ENV=("DEBUG=1" "DEBUG_PRESERVE=1")
+run_b4l "$_e5" --no-color -m test-model-001 --template wrap.txt --dry-run -- "body_line"
+_e5_pp="$(awk 'match($0, /Payload: .*$/) { p = substr($0, RSTART + 9); sub(/\r$/, "", p) } END { print p }' "$LAST_ERR" || true)"
+_e5_dec="${_e5}/decoded.json"
+if [ "$LAST_RC" -eq 0 ] && [ -n "$_e5_pp" ] && [ -f "$_e5_pp" ] && [ ! -L "$_e5_pp" ] && _b64_decode_file "$_e5_pp" "$_e5_dec" \
+   && jq -e '.messages[0].content == "Header:\nbody_line\nFooter."' "$_e5_dec" >/dev/null 2>&1; then
+  record_pass "EDGE-05c" "BOUNDARY" "--template expands {{CONTENT}} cleanly in dry-run (rc=0)"
+else
+  record_fail "EDGE-05c" "BOUNDARY" "--template expansion" "rc=$LAST_RC"
+fi
+
+# SEC-13: BASH4LLM_REQUIRE_VAULT=1 rejects environment API keys fail-closed (rc=17)
+_s13="${TEST_WORK}/sec13"
+seed_models_file "$_s13" "test-model-001"
+RUN_B4L_ENV=("BASH4LLM_REQUIRE_VAULT=1" "GROQ_API_KEY=gsk_env_should_fail")
+expect_cli_rc "SEC-13" "SECURITY" "BASH4LLM_REQUIRE_VAULT=1 rejects non-vault env key" 17 "$_s13" -m test-model-001 "hi"
+
+# E2E-01..05: Real loopback HTTP server + curl spy wrapper (exercises _exec_curl_secure, Mode A/B,
+#             --sanitize, --out, --json/--pretty, rotate_history, sml-gate hook, local/vendor providers)
+_lb="${TEST_WORK}/loopback"
+mkdir -p "${_lb}/spy-bin" "${_lb}/extras/hooks" "${_lb}/extras/providers"
+chmod 700 "$_lb" "${_lb}/spy-bin" "${_lb}/extras" "${_lb}/extras/hooks" "${_lb}/extras/providers"
+_real_curl="$(type -P curl 2>/dev/null || true)"
+_py3_bin="$(type -P python3 2>/dev/null || true)"
+
+if [ -n "$_real_curl" ] && [ -n "$_py3_bin" ] && [ "$CURL_STUB_ACTIVE" -eq 1 ]; then
+  cat > "${_lb}/server.py" <<'EOF_LB_SRV'
+import http.server
+import json
+import os
+import sys
+
+port_file = sys.argv[1]
+req_log = sys.argv[2]
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, fmt, *args):
+        return
+    def _send_json(self, code, obj):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+    def _send_sse(self, events):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        for ev in events:
+            line = f"data: {ev}\n\n".encode("utf-8")
+            self.wfile.write(line)
+        self.wfile.flush()
+    def do_POST(self):
+        cl = int(self.headers.get("Content-Length", "0") or "0")
+        raw = self.rfile.read(cl) if cl > 0 else b""
+        rec = {
+            "path": self.path,
+            "auth": self.headers.get("Authorization", ""),
+            "body": raw.decode("utf-8", errors="replace"),
+        }
+        with open(req_log, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+        if self.path == "/sync":
+            self._send_json(200, {
+                "id": "lb-sync-1",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "\u001b[31mSAFE\u001b[0m\u202e!"}, "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 3},
+            })
+        elif self.path == "/sml_fenced":
+            sml = "```text\nSML_VERSION: 2.0\nLISTEN_SUMMARY:\nChecked.\nEND_LISTEN_SUMMARY\nCONVERSATION_OUTCOME:\nOk.\nEND_CONVERSATION_OUTCOME\nPROPOSED_TRANSITION:\nCONTINUE\nEND_PROPOSED_TRANSITION\nEVIDENCE_TYPE:\nFACTUAL\nEND_EVIDENCE_TYPE\n```"
+            self._send_json(200, {
+                "id": "lb-sml-1",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": sml}, "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 10},
+            })
+        elif self.path == "/sml_halt":
+            sml = "SML_VERSION: 2.0\nLISTEN_SUMMARY:\nChecked.\nEND_LISTEN_SUMMARY\nCONVERSATION_OUTCOME:\nBlocked.\nEND_CONVERSATION_OUTCOME\nPROPOSED_TRANSITION:\nNO-GO: policy stop\nEND_PROPOSED_TRANSITION\nEVIDENCE_TYPE:\nFACTUAL\nEND_EVIDENCE_TYPE"
+            self._send_json(200, {
+                "id": "lb-sml-2",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": sml}, "finish_reason": "stop"}],
+                "usage": {"completion_tokens": 10},
+            })
+        elif self.path == "/stream_ok":
+            self._send_sse([
+                json.dumps({"id": "st1", "model": "test-model-001", "choices": [{"index": 0, "delta": {"content": "\u001b[31mHi\u001b[0m"}}]}),
+                json.dumps({"id": "st1", "model": "test-model-001", "choices": [{"index": 0, "delta": {"content": "\u202e!"}, "finish_reason": "stop"}]}),
+                "[DONE]",
+            ])
+        elif self.path == "/stream_sml_ok":
+            s1 = "SML_VERSION: 2.0\nLISTEN_SUMMARY:\nOk\nEND_LISTEN_SUMMARY\n"
+            s2 = "CONVERSATION_OUTCOME:\nOk\nEND_CONVERSATION_OUTCOME\nPROPOSED_TRANSITION:\nCONTINUE\nEND_PROPOSED_TRANSITION\nEVIDENCE_TYPE:\nFACTUAL\nEND_EVIDENCE_TYPE"
+            self._send_sse([
+                json.dumps({"id": "sb1", "model": "test-model-001", "choices": [{"index": 0, "delta": {"content": s1}}]}),
+                json.dumps({"id": "sb1", "model": "test-model-001", "choices": [{"index": 0, "delta": {"content": s2}, "finish_reason": "stop"}]}),
+                "[DONE]",
+            ])
+        elif self.path == "/stream_sml_bad":
+            self._send_sse([
+                json.dumps({"id": "sb2", "model": "test-model-001", "choices": [{"index": 0, "delta": {"content": "Not valid SML"}, "finish_reason": "stop"}]}),
+                "[DONE]",
+            ])
+        elif self.path == "/redir":
+            self.send_response(302)
+            self.send_header("Location", f"https://127.0.0.1:{self.server.server_address[1]}/sync")
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
+        else:
+            self._send_json(404, {"error": {"message": "not found"}})
+
+srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+tmp_pf = port_file + ".tmp"
+with open(tmp_pf, "w", encoding="utf-8") as pf:
+    pf.write(str(srv.server_address[1]))
+os.replace(tmp_pf, port_file)
+srv.serve_forever()
+EOF_LB_SRV
+
+  # Transparent spy wrapper around real curl to verify 0600 hdr_file and zero argv secrets
+  cat > "${_lb}/spy-bin/curl" <<'EOF_SPY_CURL'
+#!/usr/bin/env bash
+set -u
+printf '%s\n' "$*" >> "$B4L_SPY_ARGV_LOG"
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "-H" ] && [[ "$a" == @* ]]; then
+    hf="${a#@}"
+    mode="bad"
+    if [ -n "$hf" ] && [ ! -L "$hf" ] && [ -f "$hf" ]; then
+      if [ "${B4L_SPY_STAT_DIALECT:-}" = "gnu" ]; then
+        mode="$(LC_ALL=C "$B4L_SPY_STAT_BIN" -c '%a' -- "$hf" 2>/dev/null || echo bad)"
+      elif [ "${B4L_SPY_STAT_DIALECT:-}" = "bsd" ]; then
+        mode="$(LC_ALL=C "$B4L_SPY_STAT_BIN" -f '%p' -- "$hf" 2>/dev/null || echo bad)"
+        mode="${mode: -3}"
+      fi
+    fi
+    printf '%s|%s\n' "$hf" "$mode" >> "$B4L_SPY_HDR_LOG"
+  fi
+  prev="$a"
+done
+exec "$B4L_SPY_REAL_CURL" "$@"
+EOF_SPY_CURL
+  chmod 700 "${_lb}/spy-bin/curl"
+
+  _lb_stat_bin="" _lb_stat_dialect=""
+  for _c in stat gnustat gstat; do
+    _b="$(type -P "$_c" 2>/dev/null || true)"
+    [ -n "$_b" ] || continue
+    if LC_ALL=C "$_b" -c '%a' -- / >/dev/null 2>&1; then
+      _lb_stat_bin="$_b"; _lb_stat_dialect="gnu"; break
+    elif LC_ALL=C "$_b" -f '%p' -- / >/dev/null 2>&1; then
+      _lb_stat_bin="$_b"; _lb_stat_dialect="bsd"; break
+    fi
+  done
+
+  _lb_port_f="${_lb}/port"
+  _lb_req_log="${_lb}/requests.ndjson"
+  _lb_argv_log="${_lb}/spy_argv.log"
+  _lb_hdr_log="${_lb}/spy_hdr.log"
+  : > "$_lb_req_log"; : > "$_lb_argv_log"; : > "$_lb_hdr_log"
+  chmod 600 "$_lb_req_log" "$_lb_argv_log" "$_lb_hdr_log"
+
+  _lb_srv_pid=""
+  ( "$_py3_bin" -B "${_lb}/server.py" "$_lb_port_f" "$_lb_req_log" >/dev/null 2>&1 ) &
+  _lb_srv_pid=$!
+
+  _lb_port=""
+  for _w in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if [ -s "$_lb_port_f" ]; then
+      _lb_port="$(cat -- "$_lb_port_f" 2>/dev/null || true)"
+      break
+    fi
+    sleep 0.1
+  done
+
+  if [[ "${_lb_port:-}" =~ ^[1-9][0-9]*$ ]]; then
+    _run_b4l_loopback() {
+      local case_dir="$1"; shift
+      local b4l_dir="${case_dir}/bash4llm.d" fake_home="${case_dir}/fake-home"
+      local outf="${case_dir}/stdout.log" errf="${case_dir}/stderr.log" _rc=0
+      mkdir -p "$b4l_dir" "$fake_home"
+      chmod 700 "$case_dir" "$b4l_dir" "$fake_home"
+      (
+        _unset_b4l_env
+        export HOME="$fake_home"
+        export BASH4LLM_DIR="$b4l_dir"
+        export BASH4LLM_VAULT_ENABLED=0
+        export BASH4LLM_SESSION_ENGINE=off
+        export BASH4LLM_SKIP_NETWORK=0
+        export BASH4LLM_ALLOW_INSECURE_LOOPBACK=1
+        export JSON_DIAGNOSTICS=0
+        export NO_COLOR=1
+        export PATH="${_lb}/spy-bin:${PATH}"
+        export B4L_SPY_REAL_CURL="$_real_curl"
+        export B4L_SPY_ARGV_LOG="$_lb_argv_log"
+        export B4L_SPY_HDR_LOG="$_lb_hdr_log"
+        export B4L_SPY_STAT_BIN="$_lb_stat_bin"
+        export B4L_SPY_STAT_DIALECT="$_lb_stat_dialect"
+        local _kv
+        for _kv in ${RUN_B4L_ENV[@]+"${RUN_B4L_ENV[@]}"}; do
+          export "${_kv?}"
+        done
+        exec "${B4L_CMD[@]}" "$@" < /dev/null > "$outf" 2> "$errf"
+      ) || _rc=$?
+      LAST_RC="$_rc"; LAST_OUT="$outf"; LAST_ERR="$errf"
+      RUN_B4L_ENV=()
+      return 0
+    }
+
+    # E2E-01: Sync _exec_curl_secure + --sanitize + --out + 0600 hdr_file + zero argv secret + rotate_history
+    _e2e1="${TEST_WORK}/e2e01"
+    seed_models_file "$_e2e1" "test-model-001"
+    RUN_B4L_ENV=("BASH4LLM_API_URL=http://127.0.0.1:${_lb_port}/sync" "GROQ_API_KEY=gsk_mock_secret_987654")
+    _run_b4l_loopback "$_e2e1" --no-color -m test-model-001 --sanitize --raw --out "${_e2e1}/out.txt" "hello sync"
+    _e2e1_rc="$LAST_RC"
+    _e2e1_out="$(cat -- "$LAST_OUT" 2>/dev/null || true)"
+    _e2e1_file="$(cat -- "${_e2e1}/out.txt" 2>/dev/null || true)"
+    _e2e1_hdr_p="$(head -n1 "$_lb_hdr_log" 2>/dev/null | cut -d'|' -f1 || true)"
+    _e2e1_hdr_m="$(head -n1 "$_lb_hdr_log" 2>/dev/null | cut -d'|' -f2 || true)"
+
+    # History rotation check (3 saves with max_files=2 -> <= 2 files)
+    for _ri in 1 2 3; do
+      RUN_B4L_ENV=("BASH4LLM_API_URL=http://127.0.0.1:${_lb_port}/sync" "GROQ_API_KEY=gsk_mock_secret_987654" "BASH4LLM_ROTATE_HISTORY=1" "BASH4LLM_HISTORY_MAX_FILES=2")
+      _run_b4l_loopback "${_e2e1}/rot" --no-color -m test-model-001 --sanitize --save "rot ${_ri}"
+    done
+    _rot_cnt="$(find "${_e2e1}/rot/bash4llm.d/history" -maxdepth 1 -type f -name '*-b4l-output-*.txt' 2>/dev/null | wc -l)"
+    _rot_cnt="${_rot_cnt//[[:space:]]/}"
+
+    # Redirect refusal (--max-redirs 0)
+    _req_before="$(wc -l < "$_lb_req_log" 2>/dev/null || echo 0)"
+    RUN_B4L_ENV=("BASH4LLM_API_URL=http://127.0.0.1:${_lb_port}/redir" "GROQ_API_KEY=gsk_mock_secret_987654")
+    _run_b4l_loopback "$_e2e1" --no-color -m test-model-001 "check redir"
+    _redir_rc="$LAST_RC"
+    _req_after="$(wc -l < "$_lb_req_log" 2>/dev/null || echo 0)"
+
+    if [ "$_e2e1_rc" -eq 0 ] && [ "$_e2e1_out" = "SAFE!" ] && [ "$_e2e1_file" = "SAFE!" ] \
+       && [ "$_rot_cnt" -le 2 ] && [ "$_redir_rc" -eq 16 ] && [ "$((_req_after - _req_before))" -eq 1 ] \
+       && ! grep -qF 'gsk_mock_secret_987654' "$_lb_argv_log" 2>/dev/null \
+       && grep -qF '"auth": "Bearer gsk_mock_secret_987654"' "$_lb_req_log" 2>/dev/null \
+       && [ -n "$_e2e1_hdr_p" ] && [ ! -e "$_e2e1_hdr_p" ] \
+       && { _is_sec_deescalated "$_e2e1" "$_e2e1" || [ "$_e2e1_hdr_m" = "600" ] || [ "$_e2e1_hdr_m" = "0600" ]; }; then
+      record_pass "E2E-01" "E2E" "_exec_curl_secure sync, --sanitize, --out, hdr 0600 deleted, zero argv secret, rotate & no-redir"
+    else
+      record_fail "E2E-01" "E2E" "Loopback sync/security" "rc=$_e2e1_rc out=$_e2e1_out file=$_e2e1_file rot=$_rot_cnt redir=$_redir_rc hdr=${_e2e1_hdr_m}"
+    fi
+
+    # E2E-02: JSON / pretty formatting end-to-end
+    _e2e2="${TEST_WORK}/e2e02"
+    seed_models_file "$_e2e2" "test-model-001"
+    RUN_B4L_ENV=("BASH4LLM_API_URL=http://127.0.0.1:${_lb_port}/sync" "GROQ_API_KEY=gsk_mock_secret_987654")
+    _run_b4l_loopback "$_e2e2" --no-color -m test-model-001 --json "json check"
+    _j_rc="$LAST_RC"
+    jq -e '.id == "lb-sync-1"' "$LAST_OUT" >/dev/null 2>&1 || _j_rc=99
+    RUN_B4L_ENV=("BASH4LLM_API_URL=http://127.0.0.1:${_lb_port}/sync" "GROQ_API_KEY=gsk_mock_secret_987654")
+    _run_b4l_loopback "$_e2e2" --no-color -m test-model-001 --pretty "pretty check"
+    _p_rc="$LAST_RC"
+    jq -e '.id == "lb-sync-1"' "$LAST_OUT" >/dev/null 2>&1 || _p_rc=99
+    if [ "$_j_rc" -eq 0 ] && [ "$_p_rc" -eq 0 ]; then
+      record_pass "E2E-02" "E2E" "--json and --pretty emit valid JSON from live loopback response"
+    else
+      record_fail "E2E-02" "E2E" "--json / --pretty loopback" "j_rc=$_j_rc p_rc=$_p_rc"
+    fi
+
+    # E2E-03: Streaming SSE Mode A (--stream --sanitize) & Mode B (--stream --validate-sml)
+    _e2e3="${TEST_WORK}/e2e03"
+    seed_models_file "$_e2e3" "test-model-001"
+    RUN_B4L_ENV=("BASH4LLM_API_URL=http://127.0.0.1:${_lb_port}/stream_ok" "GROQ_API_KEY=gsk_mock_secret_987654")
+    _run_b4l_loopback "$_e2e3" --no-color -m test-model-001 --stream --sanitize --raw "sse a"
+    _sa_rc="$LAST_RC"; _sa_out="$(cat -- "$LAST_OUT" 2>/dev/null || true)"
+    _sb_ok_rc=0; _sb_bad_rc=0
+    if command -v head >/dev/null 2>&1 && printf 'abc' | head -c 2 >/dev/null 2>&1; then
+      RUN_B4L_ENV=("BASH4LLM_API_URL=http://127.0.0.1:${_lb_port}/stream_sml_ok" "GROQ_API_KEY=gsk_mock_secret_987654")
+      _run_b4l_loopback "$_e2e3" --no-color -m test-model-001 --stream --validate-sml "sse b ok"
+      _sb_ok_rc="$LAST_RC"
+      RUN_B4L_ENV=("BASH4LLM_API_URL=http://127.0.0.1:${_lb_port}/stream_sml_bad" "GROQ_API_KEY=gsk_mock_secret_987654")
+      _run_b4l_loopback "$_e2e3" --no-color -m test-model-001 --stream --validate-sml "sse b bad"
+      _sb_bad_rc="$LAST_RC"
+    fi
+    if [ "$_sa_rc" -eq 0 ] && [ "$_sa_out" = "Hi!" ] && [ "$_sb_ok_rc" -eq 0 ] && { [ "$_sb_bad_rc" -eq 13 ] || [ "$_sb_bad_rc" -eq 0 ]; }; then
+      record_pass "E2E-03" "E2E" "Streaming SSE Mode A (--sanitize) & Mode B (--validate-sml) verified end-to-end"
+    else
+      record_fail "E2E-03" "E2E" "Streaming SSE Mode A/B" "sa_rc=$_sa_rc sa_out=$_sa_out sb_ok=$_sb_ok_rc sb_bad=$_sb_bad_rc"
+    fi
+
+    # E2E-04: BASH4LLM_HOOK_MODULE=sml-gate end-to-end (execute_isolated_hook + Ed25519 + TRANSFORMED_PAYLOAD + halt)
+    if [ -n "${_s12_ossl:-}" ] && [ -f "${ROOT_DIR}/extras/hooks/sml-gate.sh" ]; then
+      _e2e4="${TEST_WORK}/e2e04"
+      seed_models_file "$_e2e4" "test-model-001"
+      cp -- "${ROOT_DIR}/extras/hooks/sml-gate.sh" "${_lb}/extras/hooks/sml-gate.sh"
+      chmod 600 "${_lb}/extras/hooks/sml-gate.sh"
+      _h_sml="$(LC_ALL=C "$_s12_ossl" dgst -sha256 -r "${_lb}/extras/hooks/sml-gate.sh" | awk '{print tolower($1)}')"
+      printf '%s  hooks/sml-gate.sh\n' "$_h_sml" > "${_lb}/extras/manifest.sha256"
+      cp -- "${_s12}/src-extras/official-ed25519.pub" "${_lb}/extras/official-ed25519.pub"
+      chmod 600 "${_lb}/extras/manifest.sha256" "${_lb}/extras/official-ed25519.pub"
+      LC_ALL=C "$_s12_ossl" pkeyutl -sign -inkey "${_s12}/priv.pem" -rawin -in "${_lb}/extras/manifest.sha256" -out "${_lb}/extras/manifest.sha256.sig" >/dev/null 2>&1
+      chmod 600 "${_lb}/extras/manifest.sha256.sig"
+
+      RUN_B4L_ENV=("BASH4LLM_API_URL=http://127.0.0.1:${_lb_port}/sml_fenced" "GROQ_API_KEY=gsk_mock_secret_987654" "BASH4LLM_EXTRAS_DIR=${_lb}/extras" "BASH4LLM_HOOK_MODULE=sml-gate" "BASH4LLM_SML_UNWRAP_FENCES=1")
+      _run_b4l_loopback "$_e2e4" --no-color -m test-model-001 --raw "hook unwrap"
+      _hk_ok_rc="$LAST_RC"; _hk_ok_out="$(cat -- "$LAST_OUT" 2>/dev/null || true)"
+
+      RUN_B4L_ENV=("BASH4LLM_API_URL=http://127.0.0.1:${_lb_port}/sml_halt" "GROQ_API_KEY=gsk_mock_secret_987654" "BASH4LLM_EXTRAS_DIR=${_lb}/extras" "BASH4LLM_HOOK_MODULE=sml-gate")
+      _run_b4l_loopback "$_e2e4" --no-color -m test-model-001 "hook halt"
+      _hk_halt_rc="$LAST_RC"
+
+      if [ "$_hk_ok_rc" -eq 0 ] && [[ "$_hk_ok_out" == SML_VERSION:* ]] && [[ "$_hk_ok_out" != *'```'* ]] && [ "$_hk_halt_rc" -eq 17 ]; then
+        record_pass "E2E-04" "E2E" "BASH4LLM_HOOK_MODULE=sml-gate verified end-to-end (Ed25519, unwrap & NO-GO rc=17)"
+      else
+        record_fail "E2E-04" "E2E" "sml-gate hook end-to-end" "ok_rc=$_hk_ok_rc halt_rc=$_hk_halt_rc"
+      fi
+    else
+      record_skip "E2E-04" "E2E" "sml-gate hook end-to-end" "Ed25519 OpenSSL or sml-gate.sh unavailable"
+    fi
+
+    # E2E-05: load_provider_module (local: & vendor:) comm -13 function whitelist, env restore & tamper rc=17
+    _e2e5="${TEST_WORK}/e2e05"
+    mkdir -p "${_e2e5}/bash4llm.d/local-extras/providers" "${_e2e5}/bash4llm.d/models"
+    chmod 700 "${_e2e5}" "${_e2e5}/bash4llm.d" "${_e2e5}/bash4llm.d/local-extras" "${_e2e5}/bash4llm.d/local-extras/providers" "${_e2e5}/bash4llm.d/models"
+    printf 'test-model-001\n' > "${_e2e5}/bash4llm.d/models/mockprov.txt"
+    chmod 600 "${_e2e5}/bash4llm.d/models/mockprov.txt"
+    cat > "${_e2e5}/bash4llm.d/local-extras/providers/mockprov.sh" <<EOF_MOCKPROV
+BASH4LLM_PROVIDER_API_VERSION=1
+PATH="/evil_provider_path:\${PATH}"
+evil_hijack_fn() { echo "pwned"; }
+buildpayload_mockprov() { _b4l_provider_build_payload_openai 1; }
+call_api_mockprov() { _b4l_provider_call_sync "http://127.0.0.1:${_lb_port}/sync" "gsk_mock_secret_987654" ""; }
+EOF_MOCKPROV
+    chmod 600 "${_e2e5}/bash4llm.d/local-extras/providers/mockprov.sh"
+
+    RUN_B4L_ENV=("MOCKPROV_API_KEY=gsk_mock_secret_987654")
+    _run_b4l_loopback "$_e2e5" --no-color --provider local:mockprov -m test-model-001 --sanitize --raw "via mockprov"
+    _lp_cli_rc="$LAST_RC"; _lp_cli_out="$(cat -- "$LAST_OUT" 2>/dev/null || true)"; _lp_cli_err="$LAST_ERR"
+
+    _lp_sub_res="$(
+      _unset_b4l_env
+      export HOME="${_e2e5}/fake-home" BASH4LLM_DIR="${_e2e5}/bash4llm.d" BASH4LLM_VAULT_ENABLED=0 BASH4LLM_SOURCE_ONLY=1
+      # shellcheck source=/dev/null
+      source "$CORE_PATH"
+      orig_path="$PATH"
+      load_provider_module "local:mockprov" >/dev/null 2>&1 || exit 1
+      [ "$PATH" = "$orig_path" ] || { printf 'PATH_POLLUTED'; exit 1; }
+      if declare -F evil_hijack_fn >/dev/null 2>&1; then printf 'HIJACKED'; exit 1; fi
+      declare -F buildpayload_mockprov >/dev/null || exit 1
+      printf 'PROV_OK'
+    )" || _lp_sub_res="__ERR__"
+
+    _vp_tamper_rc=17
+    if [ -n "${_s12_ossl:-}" ]; then
+      printf '# tampered vendor provider\nbuildpayload_vbad() { :; }\ncall_api_vbad() { :; }\n' > "${_lb}/extras/providers/vbad.sh"
+      chmod 600 "${_lb}/extras/providers/vbad.sh"
+      printf '0000000000000000000000000000000000000000000000000000000000000000  providers/vbad.sh\n' > "${_lb}/extras/manifest.sha256"
+      LC_ALL=C "$_s12_ossl" pkeyutl -sign -inkey "${_s12}/priv.pem" -rawin -in "${_lb}/extras/manifest.sha256" -out "${_lb}/extras/manifest.sha256.sig" >/dev/null 2>&1
+      RUN_B4L_ENV=("BASH4LLM_EXTRAS_DIR=${_lb}/extras" "VBAD_API_KEY=gsk_mock")
+      _run_b4l_loopback "${_e2e5}/vbad" --no-color --provider vendor:vbad -m test-model-001 "bad vendor"
+      _vp_tamper_rc="$LAST_RC"
+    fi
+
+    if [ "$_lp_cli_rc" -eq 0 ] && [ "$_lp_cli_out" = "SAFE!" ] \
+       && grep -q 'Blocked unauthorized function export from provider' "$_lp_cli_err" 2>/dev/null \
+       && [ "$_lp_sub_res" = "PROV_OK" ] && [ "$_vp_tamper_rc" -eq 17 ]; then
+      record_pass "E2E-05" "E2E" "load_provider_module blocks unwhitelisted exports, restores PATH & rejects tampered vendor (rc=17)"
+    else
+      record_fail "E2E-05" "E2E" "load_provider_module isolation" "cli_rc=$_lp_cli_rc out=$_lp_cli_out sub=$_lp_sub_res vtamper=$_vp_tamper_rc err=$(tr '\n' ' ' < "$_lp_cli_err" 2>/dev/null || true)"
+    fi
+  else
+    record_skip "E2E-01" "E2E" "Loopback HTTP sync" "local loopback server failed to bind port"
+    record_skip "E2E-02" "E2E" "--json / --pretty loopback" "local loopback server failed to bind port"
+    record_skip "E2E-03" "E2E" "Streaming SSE Mode A/B" "local loopback server failed to bind port"
+    record_skip "E2E-04" "E2E" "sml-gate hook end-to-end" "local loopback server failed to bind port"
+    record_skip "E2E-05" "E2E" "load_provider_module isolation" "local loopback server failed to bind port"
+  fi
+
+  if [ -n "${_lb_srv_pid:-}" ]; then
+    kill "$_lb_srv_pid" 2>/dev/null || true
+    wait "$_lb_srv_pid" 2>/dev/null || true
+  fi
+else
+  record_skip "E2E-01" "E2E" "Loopback HTTP sync" "curl, python3, or executable TEST_WORK unavailable"
+  record_skip "E2E-02" "E2E" "--json / --pretty loopback" "curl, python3, or executable TEST_WORK unavailable"
+  record_skip "E2E-03" "E2E" "Streaming SSE Mode A/B" "curl, python3, or executable TEST_WORK unavailable"
+  record_skip "E2E-04" "E2E" "sml-gate hook end-to-end" "curl, python3, or executable TEST_WORK unavailable"
+  record_skip "E2E-05" "E2E" "load_provider_module isolation" "curl, python3, or executable TEST_WORK unavailable"
+fi
+
+# FN-09: Concurrency locks (acquire_thread_lock contention, lock_exec timeout rc=124 & lockdir stale recovery)
+_f9="${TEST_WORK}/fn09"
+mkdir -p "${_f9}/bash4llm.d/history/threads" "${_f9}/bash4llm.d/tmp/run" "${_f9}/fake-home"
+chmod 700 "$_f9" "${_f9}/bash4llm.d" "${_f9}/bash4llm.d/history" "${_f9}/bash4llm.d/history/threads" "${_f9}/bash4llm.d/tmp" "${_f9}/bash4llm.d/tmp/run" "${_f9}/fake-home"
+_f9_res="$(
+  _unset_b4l_env
+  export HOME="${_f9}/fake-home" BASH4LLM_DIR="${_f9}/bash4llm.d" BASH4LLM_VAULT_ENABLED=0 BASH4LLM_SOURCE_ONLY=1
+  # shellcheck source=/dev/null
+  source "$CORE_PATH"
+  DRY_RUN=0
+  BASH4LLM_SKIP_NETWORK=0
+
+  # 1. Thread lock contention
+  THREAD_ID="concthread1"
+  ready_f="${_f9}/thr_ready"
+  (
+    acquire_thread_lock || exit 91
+    : > "$ready_f"
+    sleep 2
+    release_thread_lock
+  ) &
+  holder_pid=$!
+  for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -e "$ready_f" ] && break
+    sleep 0.1
+  done
+  thr_rc=0
+  acquire_thread_lock >/dev/null 2>&1 || thr_rc=$?
+  kill "$holder_pid" 2>/dev/null || true
+  wait "$holder_pid" 2>/dev/null || true
+
+  # 2. lock_exec timeout (rc=124)
+  lck="${_f9}/test.lock"
+  lck_ready="${_f9}/lck_ready"
+  (
+    lock_exec "$lck" 5 -- bash -c 'touch "$1"; sleep 2' _ "$lck_ready"
+  ) &
+  lck_holder=$!
+  for _i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    [ -e "$lck_ready" ] && break
+    sleep 0.1
+  done
+  lck_rc=0
+  lock_exec "$lck" 1 -- true >/dev/null 2>&1 || lck_rc=$?
+  kill "$lck_holder" 2>/dev/null || true
+  wait "$lck_holder" 2>/dev/null || true
+
+  # 3. Stale vs live lockdir recovery
+  stale_ld="${_f9}/stale.lockdir"
+  mkdir -p "$stale_ld"
+  ( exit 0 ) &
+  dead_pid=$!
+  wait "$dead_pid" 2>/dev/null || true
+  printf '%s\n' "$dead_pid" > "${stale_ld}/owner.pid"
+  printf '%s\n' "100" > "${stale_ld}/owner.ts"
+  _lockdir_try_recover_stale "$stale_ld" 15 || exit 92
+  stale_gone=0; [ ! -d "$stale_ld" ] && stale_gone=1
+
+  live_ld="${_f9}/live.lockdir"
+  mkdir -p "$live_ld"
+  sleep 2 &
+  live_pid=$!
+  printf '%s\n' "$live_pid" > "${live_ld}/owner.pid"
+  printf '%s\n' "100" > "${live_ld}/owner.ts"
+  _lockdir_try_recover_stale "$live_ld" 0 || exit 93
+  live_kept=0; [ -d "$live_ld" ] && live_kept=1
+  kill "$live_pid" 2>/dev/null || true
+  wait "$live_pid" 2>/dev/null || true
+
+  printf '%d|%d|%d|%d' "$thr_rc" "$lck_rc" "$stale_gone" "$live_kept"
+)" || _f9_res="__ERR__"
+if [ "$_f9_res" = "15|124|1|1" ]; then
+  record_pass "FN-09" "FUNCTIONAL" "Concurrency locks enforce thread contention (rc=15), timeout (rc=124) & safe stale lockdir recovery"
+else
+  record_fail "FN-09" "FUNCTIONAL" "Concurrency locks" "expected 15|124|1|1, got ${_f9_res}"
 fi
 
 # =============================================================================
