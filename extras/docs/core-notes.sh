@@ -73,7 +73,7 @@ Key primitives (documented)
 - _normalize_model_name(name)
   Normalize model names natively (removing provider prefixes/spaces) and cache results
   in the associative array BASH4LLM_MODEL_CACHE to bypass expensive subshell parsing.
-- _get_mode_octal(path) / _get_perm_string(path) / _get_owner_uid(path) / _get_nlink(path)
+- _get_mode_octal(path) / _get_owner_uid(path) / _get_nlink(path)
   Unified lstat helpers (no dereference) via probed stat/gnustat/gstat (GNU or BSD dialect).
 - _verify_path_no_symlinks(path, [allow_nonexistent])
   Segment-by-segment lstat symlink validator (macOS /var -> private/var 5-condition exception;
@@ -163,8 +163,6 @@ Key primitives (documented)
   and recursively remove RUN_TMPDIR directory when safe.
 - b64_atomic_write(dest, [timeout])
   Encode stdin to Base64 and write atomically to dest under lock with permissions 600.
-- b64_atomic_read(path)
-  Perform safe, atomic read and real-time Base64 decoding of a file.
 - ui_state_write(filename, json_content)
   Atomically write state files to the UI state directory under lock with permissions 600.
 - _resolve_provider_module_path(raw_prov)
@@ -188,12 +186,14 @@ Key primitives (documented)
   (curl -q ... -H @"$hdr_file", zero secrets in argv), enforces --max-redirs 0 and --proto/--proto-redir,
   executes inside _run_clean_env, and deletes the header file immediately.
 - _run_clean_env(cmd...) / _strip_secret_vars()
-  Execute external binaries with exported functions and secret/ambient env variables stripped
-  (preserves non-secret policy/format flags BASH4LLM_REQUIRE_VAULT and JSON_DIAGNOSTICS).
+  Execute resolved external binaries via POSIX env -i built on-call (no compgen -v/declare -Fx,
+  no env -S; drops exported functions and ambient secrets; forwards B4L_*/BASH4LLM_PLAT_* and
+  non-secret policy/format flags including BASH4LLM_REQUIRE_VAULT and JSON_DIAGNOSTICS; closes
+  FDs 3 and 8; passes TMPDIR directly without mutating a readonly TMPDIR in Bash).
 - _lock_security_guards()
-  Mark 55 critical security, stat, mount, copy, provider-neutral, mediation, and dispatch functions
-  (including _dispatch_auth_cli, plus BASH4LLM_STAT_BIN, BASH4LLM_STAT_DIALECT, BASH4LLM_HEAD_C_BIN)
-  as read-only before request dispatch.
+  Mark 53 critical security, stat, mount, copy, provider-neutral, mediation, and dispatch functions
+  (including _dispatch_auth_cli, plus BASH4LLM_STAT_BIN, BASH4LLM_STAT_DIALECT, BASH4LLM_HEAD_C_BIN,
+  and BASH4LLM_ENV_BIN) as read-only before request dispatch.
 
 Blocks of Code / Flows
 - PRECORE_BOOT_SETUP_SHELL: Set restrictive options (`set -euo pipefail`) only when executed directly.
@@ -226,9 +226,9 @@ Key primitives (documented)
   and imports only whitelisted keys (BASH4LLM_RATE_LIMIT, RFC 4648 FALLBACK_PAYLOAD/TRANSFORMED_PAYLOAD).
 - check_local_rate_limit()
   Enforce 30-second sliding-window rate limiting per thread ID under lock (requires --thread).
-- getfile_signature(path)
-  Single-lstat metadata tuple (dev|ino|size|ctime|mtime|uid|gid|oct_perm) plus SHA-256 hash
-  when BASH4LLM_SIG_HASH != 0.
+- _get_file_signature_tuple(path)
+  Single-lstat metadata tuple (dev|ino|size|ctime|mtime|uid|gid|oct_perm) used for local
+  same-host mutation/lockdir checks (cryptographic integrity relies on SHA-256 content hashes).
 - _tmpf(mode, base_dir, [prefix])
   Strict temp file (600) or directory (700) generator verifying containment inside BASH4LLM_DIR/BASH4LLM_TMPDIR.
 - thread_validate_id(tid)
@@ -259,7 +259,8 @@ Key primitives (documented)
 - thread_cache_get(tid, params, [out_file])
   Retrieve cached response; delete and return 1 if expired based on Unix epoch TTL first-line header.
 - thread_cache_set(tid, params, [ttl], [src_file])
-  Write cache atomically with TTL expiration Unix timestamp as first line under thread_cache (perms 600).
+  Lazily create thread_cache (mode 700) and write cache atomically with TTL expiration Unix timestamp
+  as first line (perms 600).
 - thread_cache_invalidate(tid, [params])
   Selectively or completely purge cache files for a given thread.
 - _normalize_bool_env()
@@ -283,9 +284,9 @@ cryptographic host diagnostics.
 Key primitives (documented)
 - _vault_read_password(var_name, [prompt], [min_len], [allow_verify], [preserve_ws])
   Wrapper over read_secure_input defaulting to preserve_ws=1 (strictly blind, $4 ignored).
-- _vault_set_opts([mode], [role])
-  Configure B4LV2 parameters (zero env:, no legacy CBC fallback, -pass fd:3):
-  enc/rec use aes-256-cbc -md sha512 -pbkdf2 -iter 220000; dat uses -md sha256 -pbkdf2 -iter 1.
+- _b4lv2_hmac(openssl_bin, key_hex, message)
+  Shared RFC 2104 HMAC-SHA256 helper used by _vault_encrypt_to_file and _vault_decrypt_file
+  (zero temp files, zero key in argv).
 - _vault_encrypt_to_file(payload, dest, key, [role])
   Write single-line B4LV2 Encrypt-then-MAC record (8 pipe fields: B4LV2|role|cipher|kdf|iter|salt_mac|b64|hmac_sha256)
   atomically (0600 pre-mv; zero credentials in argv/env). dat derives K_mac/K_enc via RFC 2104 HMAC-SHA256.
@@ -580,9 +581,9 @@ CURL_BASE_OPTS, FORMAT, BASH4LLM_API_KEY, BASH4LLM_API_URL, BASH4LLM_PROVIDER_UR
 B64_DECODE_OPT, GROQ_API_KEY, PROVIDER_API_ENV_groq, SCRIPT_NAME, SCRIPT_VERSION, SCRIPT_DATE, SCRIPTDIR,
 BASH4LLM_CORE_SCRIPT, CANONICAL_EXTRAS_DIR, LEGACY_EXTRAS_DIR, BASH4LLM_MODELS_DIR, BASH4LLM_TEMPLATES_DIR,
 THREAD_DIR, HISTORY_LOCK, TMP_LOCK, BASH4LLM_LOCK_TIMEOUT_TMP, BASH4LLM_LOCK_TIMEOUT_MODELS, BASH4LLM_LOCK_TIMEOUT_HISTORY,
-LAST_CHECK_LINES, BOOTSTRAP_ONLY, _engine_path, _engine_available, BASH4LLM_SESSION_ENGINE,
+BOOTSTRAP_ONLY, _engine_path, _engine_available, BASH4LLM_SESSION_ENGINE,
 BASH4LLM_SESSION_TARGET_BYTES, BASH4LLM_ROOT, BASH4LLM_SKIP_NETWORK, BASH4LLM_ENFORCE_NO_NETWORK_IF_QUIET,
-ALLOW_API_CALLS, BASH4LLM_LOG, BASH4LLM_IGNORE_SEC_CHECKS, BASH4LLM_SIG_HASH, BASH4LLM_REQUIRE_MANIFEST_SIG,
+ALLOW_API_CALLS, BASH4LLM_LOG, BASH4LLM_IGNORE_SEC_CHECKS, BASH4LLM_REQUIRE_MANIFEST_SIG,
 BASH4LLM_SUPPORTED_PROVIDER_API, BASH4LLM_PROVIDER_API_VERSION, BASH4LLM_SOURCE_ONLY, BASH4LLM_PLAT_ANDROID,
 BASH4LLM_PLAT_MACOS, BASH4LLM_PLAT_WSL, BASH4LLM_PLAT_CYGWIN, BASH4LLM_PLAT_BSD, BASH4LLM_PLAT_LINUX,
 BASH4LLM_EDGE_EMPTY, BASH4LLM_EDGE_REQ_ID, BASH4LLM_EDGE_FINISH_REASON, BASH4LLM_EDGE_COMPLETION_TOKENS,
@@ -597,17 +598,17 @@ C_UNDERLINE, C_NOUNDERLINE, BASH4LLM_KEY_MANUAL_PROMPT, DELETE_THREAD, DELETE_TH
 RENAME_THREAD_ID, RENAME_TITLE, INIT_THREAD, VALIDATE_SML, VALIDATE_REGEX, SANITIZE_OUTPUT,
 JSON_DIAGNOSTICS, TRANSFORMED_PAYLOAD, BASH4LLM_STAT_BIN, BASH4LLM_STAT_DIALECT, BASH4LLM_HEAD_C_BIN,
 BASH4LLM_HOOK_MODULE, BASH4LLM_MAX_INPUT_BYTES, BASH4LLM_MAX_STREAM_RAW_BYTES,
-BASH4LLM_ALLOW_INSECURE_LOOPBACK, LOADED_PROVIDER_DOMAIN.
+BASH4LLM_ALLOW_INSECURE_LOOPBACK, LOADED_PROVIDER_DOMAIN, BASH4LLM_ENV_BIN.
 
 Error Code Constants & Direct Alias Mappings:
-- BASH4LLM_ERR_NO_API_KEY (10) / BASH4LLMERR_NO_API_KEY
-- BASH4LLM_ERR_BAD_MODEL (11) / BASH4LLMERR_BAD_MODEL
-- BASH4LLM_ERR_CURL_FAILED (12) / BASH4LLMERR_CURL_FAILED
-- BASH4LLM_ERR_PARSE (13) / BASH4LLMERR_PARSE
-- BASH4LLM_ERR_NO_PROMPT (14) / BASH4LLMERR_NO_PROMPT
-- BASH4LLM_ERR_TMP (15) / BASH4LLMERR_TMP
-- BASH4LLM_ERR_API (16) / BASH4LLMERR_API
-- BASH4LLM_ERR_SEC (17) / BASH4LLMERR_SEC
+- BASH4LLM_ERR_NO_API_KEY (10)
+- BASH4LLM_ERR_BAD_MODEL (11)
+- BASH4LLM_ERR_CURL_FAILED (12)
+- BASH4LLM_ERR_PARSE (13)
+- BASH4LLM_ERR_NO_PROMPT (14)
+- BASH4LLM_ERR_TMP (15)
+- BASH4LLM_ERR_API (16)
+- BASH4LLM_ERR_SEC (17)
 
 Notes
 - TURE is retained for backward compatibility; document TEMPERATURE as alias in user-facing docs.
