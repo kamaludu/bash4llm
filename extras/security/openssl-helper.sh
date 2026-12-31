@@ -159,9 +159,6 @@ _VAULT_FILE="${_B4L_CFG_DIR%/}/keys.enc"       # Encrypted Vault Key (using Mast
 _VAULT_REC_FILE="${_B4L_CFG_DIR%/}/keys.rec"   # Encrypted Vault Key (using Recovery Key)
 _VAULT_DAT_FILE="${_B4L_CFG_DIR%/}/keys.dat"   # Encrypted JSON API Keys Payload (using Vault Key)
 
-# Explicitly declare global array to prevent nounset (set -u) warnings
-declare -a _VAULT_OPTS=()
-
 # -----------------------------------------------------------------------------
 # Fail-safe fallbacks for core shell helpers to ensure independent solidity
 # -----------------------------------------------------------------------------
@@ -371,31 +368,61 @@ _vault_read_password() {
   read_secure_input "$_var_name" "$_prompt" "$_min_len" "$_allow_verify" "$_preserve_ws"
 }
 
-# Populate global array _VAULT_OPTS for B4LV2 (zero env:, zero legacy CBC fallback, fd:3)
-_vault_set_opts() {
-  local mode="${1:-encrypt}"
-  local role="${2:-enc}"
-
-  if [ "${_BASH4LLM_VAULT_PBKDF2:-0}" -ne 1 ]; then
-    _VAULT_OPTS=()
-    return 1
-  fi
-
-  _VAULT_OPTS=( -aes-256-cbc )
-  if [ "$mode" = "decrypt" ]; then
-    _VAULT_OPTS+=( -d )
-  fi
-
-  case "$role" in
-    enc|rec) _VAULT_OPTS+=( -md sha512 -pbkdf2 -iter 220000 ) ;;
-    dat)     _VAULT_OPTS+=( -md sha256 -pbkdf2 -iter 1 ) ;;
-    *)
-      _VAULT_OPTS=()
-      return 1
-      ;;
-  esac
-
-  _VAULT_OPTS+=( -salt -pass fd:3 )
+# RFC 2104 HMAC-SHA256 in pure Bash/OpenSSL (zero temp files, zero key in argv)
+# Usage: _b4lv2_hmac <openssl_bin> <64_hex_key> <message>
+_b4lv2_hmac() {
+  local _ossl="${1:-}" _khex="${2:-}" _msg="${3-}"
+  local _ipad="" _opad="" _in_oct="" _t="" _i=0 _b=0 _ib=0 _ob=0
+  local _in_raw="" _in_hex="" _out_raw="" _out_hex=""
+  local -a _ps=()
+  _khex="${_khex,,}"
+  [ -n "$_ossl" ] && [ -x "$_ossl" ] && [ ! -d "$_ossl" ] || return 1
+  [[ "$_khex" =~ ^[0-9a-f]{64}$ ]] || return 1
+  for ((_i = 0; _i < 32; _i++)); do
+    _b=$((16#${_khex:$((_i * 2)):2}))
+    _ib=$((_b ^ 0x36))
+    _ob=$((_b ^ 0x5c))
+    printf -v _t '\\0%03o' "$_ib"
+    _ipad+="$_t"
+    printf -v _t '\\0%03o' "$_ob"
+    _opad+="$_t"
+  done
+  for ((_i = 32; _i < 64; _i++)); do
+    _ipad+='\0066'
+    _opad+='\0134'
+  done
+  _in_raw="$(
+    if { printf '%b' "$_ipad" && printf '%s' "$_msg"; } | LC_ALL=C "$_ossl" dgst -sha256 -r 2>/dev/null; then
+      _ps=("${PIPESTATUS[@]}")
+    else
+      _ps=("${PIPESTATUS[@]}")
+    fi
+    [ "${#_ps[@]}" -eq 2 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ]
+  )" || return 1
+  _in_raw="${_in_raw%%$'\n'*}"
+  _in_raw="${_in_raw%$'\r'}"
+  _in_hex="${_in_raw%%[[:space:]]*}"
+  _in_hex="${_in_hex,,}"
+  [[ "$_in_hex" =~ ^[0-9a-f]{64}$ ]] || return 1
+  for ((_i = 0; _i < 32; _i++)); do
+    _b=$((16#${_in_hex:$((_i * 2)):2}))
+    printf -v _t '\\0%03o' "$_b"
+    _in_oct+="$_t"
+  done
+  _out_raw="$(
+    if { printf '%b' "$_opad" && printf '%b' "$_in_oct"; } | LC_ALL=C "$_ossl" dgst -sha256 -r 2>/dev/null; then
+      _ps=("${PIPESTATUS[@]}")
+    else
+      _ps=("${PIPESTATUS[@]}")
+    fi
+    [ "${#_ps[@]}" -eq 2 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ]
+  )" || return 1
+  _out_raw="${_out_raw%%$'\n'*}"
+  _out_raw="${_out_raw%$'\r'}"
+  _out_hex="${_out_raw%%[[:space:]]*}"
+  _out_hex="${_out_hex,,}"
+  [[ "$_out_hex" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "$_out_hex"
   return 0
 }
 
@@ -488,60 +515,6 @@ _vault_encrypt_to_file() {
     fi
     unset BASH4LLM_VAULT_PASS 2>/dev/null || true
 
-    # RFC 2104 HMAC-SHA256 in pure Bash/OpenSSL (zero temp files, zero key in argv)
-    _b4lv2_hmac() {
-      local _khex="${1,,}" _msg="${2-}" _ipad="" _opad="" _in_oct="" _t="" _i=0 _b=0 _ib=0 _ob=0
-      local _in_raw="" _in_hex="" _out_raw="" _out_hex=""
-      local -a _ps=()
-      [[ "$_khex" =~ ^[0-9a-f]{64}$ ]] || return 1
-      for ((_i = 0; _i < 32; _i++)); do
-        _b=$((16#${_khex:$((_i * 2)):2}))
-        _ib=$((_b ^ 0x36))
-        _ob=$((_b ^ 0x5c))
-        printf -v _t '\\0%03o' "$_ib"
-        _ipad+="$_t"
-        printf -v _t '\\0%03o' "$_ob"
-        _opad+="$_t"
-      done
-      for ((_i = 32; _i < 64; _i++)); do
-        _ipad+='\0066'
-        _opad+='\0134'
-      done
-      _in_raw="$(
-        if { printf '%b' "$_ipad" && printf '%s' "$_msg"; } | LC_ALL=C "$_v_ossl" dgst -sha256 -r 2>/dev/null; then
-          _ps=("${PIPESTATUS[@]}")
-        else
-          _ps=("${PIPESTATUS[@]}")
-        fi
-        [ "${#_ps[@]}" -eq 2 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ]
-      )" || return 1
-      _in_raw="${_in_raw%%$'\n'*}"
-      _in_raw="${_in_raw%$'\r'}"
-      _in_hex="${_in_raw%%[[:space:]]*}"
-      _in_hex="${_in_hex,,}"
-      [[ "$_in_hex" =~ ^[0-9a-f]{64}$ ]] || return 1
-      for ((_i = 0; _i < 32; _i++)); do
-        _b=$((16#${_in_hex:$((_i * 2)):2}))
-        printf -v _t '\\0%03o' "$_b"
-        _in_oct+="$_t"
-      done
-      _out_raw="$(
-        if { printf '%b' "$_opad" && printf '%b' "$_in_oct"; } | LC_ALL=C "$_v_ossl" dgst -sha256 -r 2>/dev/null; then
-          _ps=("${PIPESTATUS[@]}")
-        else
-          _ps=("${PIPESTATUS[@]}")
-        fi
-        [ "${#_ps[@]}" -eq 2 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ]
-      )" || return 1
-      _out_raw="${_out_raw%%$'\n'*}"
-      _out_raw="${_out_raw%$'\r'}"
-      _out_hex="${_out_raw%%[[:space:]]*}"
-      _out_hex="${_out_hex,,}"
-      [[ "$_out_hex" =~ ^[0-9a-f]{64}$ ]] || return 1
-      printf '%s' "$_out_hex"
-      return 0
-    }
-
     _cipher="aes-256-cbc"
     _kdf=""
     _iter=""
@@ -557,8 +530,8 @@ _vault_encrypt_to_file() {
       _salt_mac="$(LC_ALL=C "$_v_ossl" rand -hex 16 2>/dev/null || true)"
       _salt_mac="${_salt_mac,,}"
       [[ "$_salt_mac" =~ ^[0-9a-f]{32}$ ]] || exit 1
-      _kmac="$(_b4lv2_hmac "$_v_sec" "B4LV2-DAT-MAC:${_salt_mac}")" || exit 1
-      _kenc="$(_b4lv2_hmac "$_v_sec" "B4LV2-DAT-ENC:${_salt_mac}")" || exit 1
+      _kmac="$(_b4lv2_hmac "$_v_ossl" "$_v_sec" "B4LV2-DAT-MAC:${_salt_mac}")" || exit 1
+      _kenc="$(_b4lv2_hmac "$_v_ossl" "$_v_sec" "B4LV2-DAT-ENC:${_salt_mac}")" || exit 1
       [[ "$_kmac" =~ ^[0-9a-f]{64}$ ]] && [[ "$_kenc" =~ ^[0-9a-f]{64}$ ]] || exit 1
       _enc_md="sha256"
       _enc_in="B4LV2-ENC:dat:${_kenc}"
@@ -590,7 +563,7 @@ _vault_encrypt_to_file() {
     [[ -n "$_b64_ct" && "$_b64_ct" =~ ^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)$ ]] || exit 1
 
     _hdr="B4LV2|${_v_role}|${_cipher}|${_kdf}|${_iter}|${_salt_mac}|${_b64_ct}"
-    _mac_hex="$(_b4lv2_hmac "$_kmac" "$_hdr")" || exit 1
+    _mac_hex="$(_b4lv2_hmac "$_v_ossl" "$_kmac" "$_hdr")" || exit 1
     [[ "$_mac_hex" =~ ^[0-9a-f]{64}$ ]] || exit 1
 
     printf '%s|%s' "$_hdr" "$_mac_hex"
@@ -777,66 +750,13 @@ _vault_decrypt_file() {
     fi
     unset BASH4LLM_VAULT_PASS 2>/dev/null || true
 
-    _b4lv2_hmac() {
-      local _khex="${1,,}" _msg="${2-}" _ipad="" _opad="" _in_oct="" _t="" _i=0 _b=0 _ib=0 _ob=0
-      local _in_raw="" _in_hex="" _out_raw="" _out_hex=""
-      local -a _ps=()
-      [[ "$_khex" =~ ^[0-9a-f]{64}$ ]] || return 1
-      for ((_i = 0; _i < 32; _i++)); do
-        _b=$((16#${_khex:$((_i * 2)):2}))
-        _ib=$((_b ^ 0x36))
-        _ob=$((_b ^ 0x5c))
-        printf -v _t '\\0%03o' "$_ib"
-        _ipad+="$_t"
-        printf -v _t '\\0%03o' "$_ob"
-        _opad+="$_t"
-      done
-      for ((_i = 32; _i < 64; _i++)); do
-        _ipad+='\0066'
-        _opad+='\0134'
-      done
-      _in_raw="$(
-        if { printf '%b' "$_ipad" && printf '%s' "$_msg"; } | LC_ALL=C "$_v_ossl" dgst -sha256 -r 2>/dev/null; then
-          _ps=("${PIPESTATUS[@]}")
-        else
-          _ps=("${PIPESTATUS[@]}")
-        fi
-        [ "${#_ps[@]}" -eq 2 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ]
-      )" || return 1
-      _in_raw="${_in_raw%%$'\n'*}"
-      _in_raw="${_in_raw%$'\r'}"
-      _in_hex="${_in_raw%%[[:space:]]*}"
-      _in_hex="${_in_hex,,}"
-      [[ "$_in_hex" =~ ^[0-9a-f]{64}$ ]] || return 1
-      for ((_i = 0; _i < 32; _i++)); do
-        _b=$((16#${_in_hex:$((_i * 2)):2}))
-        printf -v _t '\\0%03o' "$_b"
-        _in_oct+="$_t"
-      done
-      _out_raw="$(
-        if { printf '%b' "$_opad" && printf '%b' "$_in_oct"; } | LC_ALL=C "$_v_ossl" dgst -sha256 -r 2>/dev/null; then
-          _ps=("${PIPESTATUS[@]}")
-        else
-          _ps=("${PIPESTATUS[@]}")
-        fi
-        [ "${#_ps[@]}" -eq 2 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ]
-      )" || return 1
-      _out_raw="${_out_raw%%$'\n'*}"
-      _out_raw="${_out_raw%$'\r'}"
-      _out_hex="${_out_raw%%[[:space:]]*}"
-      _out_hex="${_out_hex,,}"
-      [[ "$_out_hex" =~ ^[0-9a-f]{64}$ ]] || return 1
-      printf '%s' "$_out_hex"
-      return 0
-    }
-
     _kmac=""
     _kenc=""
     _enc_md=""
     _enc_in=""
     if [ "$_v_role" = "dat" ]; then
-      _kmac="$(_b4lv2_hmac "$_v_sec" "B4LV2-DAT-MAC:${_v_salt}")" || exit 1
-      _kenc="$(_b4lv2_hmac "$_v_sec" "B4LV2-DAT-ENC:${_v_salt}")" || exit 1
+      _kmac="$(_b4lv2_hmac "$_v_ossl" "$_v_sec" "B4LV2-DAT-MAC:${_v_salt}")" || exit 1
+      _kenc="$(_b4lv2_hmac "$_v_ossl" "$_v_sec" "B4LV2-DAT-ENC:${_v_salt}")" || exit 1
       [[ "$_kmac" =~ ^[0-9a-f]{64}$ ]] && [[ "$_kenc" =~ ^[0-9a-f]{64}$ ]] || exit 1
       _enc_md="sha256"
       _enc_in="B4LV2-ENC:dat:${_kenc}"
@@ -849,7 +769,7 @@ _vault_decrypt_file() {
     fi
 
     _hdr="B4LV2|${_v_role}|${_v_cipher}|${_v_kdf}|${_v_iter}|${_v_salt}|${_v_b64}"
-    _calc_mac="$(_b4lv2_hmac "$_kmac" "$_hdr")" || exit 1
+    _calc_mac="$(_b4lv2_hmac "$_v_ossl" "$_kmac" "$_hdr")" || exit 1
     [[ "$_calc_mac" =~ ^[0-9a-f]{64}$ ]] || exit 1
 
     # Constant-length comparison over all 64 hex chars before any enc -d attempt
