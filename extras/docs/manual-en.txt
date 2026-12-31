@@ -1,173 +1,827 @@
-### 1. File da allegare nella nuova chat
+================================================================================
+BASH4LLM(1)                      Bash4LLM Manual                    BASH4LLM(1)
+================================================================================
 
-**Obbligatori (fin dal primo messaggio):**
-1. **`bin/bash4llm`** (`v2.9.0.0`, `11483` righe, SHA-256 `19f1882f81078fb504ef16177c45064c43daec1b9c6f33dfe70e9a8bd804c2b4`) — indispensabile affinché il modello estragga verbatim il blocco *Codice attuale* senza errori.
-2. **Knowledge Base V5** (`text/markdown`, Sezioni 1–7 fino a § 7.8).
-3. **Il file/testo del Piano Handoff qui sotto** (puoi salvarlo come `PLAN-CORE-KBV5.md`).
+NAME
+    bash4llm - Resilient and secure Bash-first wrapper for querying external
+    LLM providers (v2.9.0.0, 2026-12-20)
 
-**Consigliati subito (per completare Fase 0, WP-1 e oracoli):**
-4. `.github/workflows/shellcheck.yml` (per `WP-1`).
-5. `tests/smoke.sh`, `tests/regression_tests.sh`, `tests/extras_tests.sh`, `tests/good.json` (per non duplicare test esistenti).
-6. Output salvato su Termux di: `shellcheck -x -S style bin/bash4llm > ~/sc_baseline.txt 2>&1; echo "rc=$?" >> ~/sc_baseline.txt` (e, se vuoi chiarire lo stato Git, `git rev-parse --is-shallow-repository`).
-7. `extras/README.md` (riferimento architetturale e naming segmenti `session-engine`).
+SYNOPSIS
+    bash4llm [OPTIONS] [PROMPT]
+    bash4llm -f FILE [OPTIONS]
+    echo "prompt" | bash4llm [OPTIONS]
+    bash4llm --batch BATCH_FILE [OPTIONS]
+    bash4llm --chat [OPTIONS]
+    bash4llm --gui [OPTIONS]
+    bash4llm --vault
+    bash4llm --auth [COMMAND] [OPTIONS]
+    bash4llm --man | --man-it
 
-**Da allegare solo al momento del relativo WP o della verifica Extra (uno per volta, per non saturare il contesto):**
-* Prima di **`WP-6.3`**: `extras/providers/*.sh`.
-* Prima di **`WP-9.4`**: `extras/chat/tui-repl.sh`, `extras/gui-py/ipc.py`, `extras/docs/core-notes.sh`.
-* Prima di **`WP-10`**: `README.md`, `SECURITY.md`, `.github/workflows/section-integrity.yml`.
-* Per audit successivo Extra: `extras/session/session-engine.sh`, `extras/gui-py/main.py` (con `config.py`/`security.py`), `extras/security/openssl-helper.sh`, `extras/security/output-sanitizer.sh`, `extras/auth/{auth-cli.sh,oauth_sts.py}`, `extras/hooks/sml-gate.sh`, `extras/docs/{bash4llm-completion.sh,help.txt,manual-en.txt,manual-it.txt}`, `tools/generate-manifest.sh`.
+DESCRIPTION
+    bash4llm is a native shell-environment command-line utility designed for
+    flexible integration, automation, and orchestration of interactions with
+    large language models (LLMs) provided by external services such as Groq,
+    Gemini, HuggingFace, Mistral, and OpenRouter, as well as user-managed
+    local providers.
 
-*(Non serve riallegare `b4l_audit.txt`: tutti i dati accertati sono già inclusi nel documento sotto.)*
+    The runtime operates under restrictive execution constraints (set -euo
+    pipefail when executed directly) to ensure immediate failure on invalid
+    commands or unset variables. The architecture enforces a strict zero-eval
+    policy, excludes shared temp directories such as /tmp for runtime data,
+    enforces segment-by-segment symlink rejection and single-link regular-file
+    checks (nlink == 1; incompatible with cp -l / hardlink backups), verifies
+    mandatory Ed25519 manifest signatures on vendor extras, and protects API
+    credentials via a B4LV2 Encrypt-then-MAC OpenSSL Key Vault.
 
----
+SYSTEM REQUIREMENTS & PACKAGE INSTALLATION
+    Runtime Verification Status:
+        Only Termux (Android aarch64, bash 5.3.20, OpenSSL 4.1.1, lockdir) is
+        currently runtime-verified. Support for other platforms listed below is
+        implemented by design in Core boot probes and remains unverified at
+        runtime ([UNKNOWN]) until tested on each host OS.
 
-### 2. Piano di Intervento Migliorativo — Handoff Completo (copia e incolla o salva come `PLAN-CORE-KBV5.md`)
+    Excluded Environments:
+        Bash < 4.2 (including macOS /bin/bash 3.2), non-Bash shells (sh/zsh/
+        dash/fish), and MSYS2 / MinGW / Git Bash on Windows (explicitly
+        rejected with rc=15; use WSL 2 or Cygwin instead).
 
-````markdown
-# HANDOFF & PIANO DI INTERVENTO MIGLIORATIVO — `bash4llm` Core v2.9.0.0 (conforme a KB V5)
+    Core Requirements (verified at boot):
+        - bash >= 4.2, shell builtin printf
+        - stat (with gnustat/gstat fallback; GNU or BSD dialect with nlink
+          %h/%l support; lstat symlink probe skipped only if ln is absent)
+        - 31 core PATH utilities: bash jq curl mktemp base64 find awk sed grep
+          tr sort head wc tee date mv chmod cp rm cat basename dirname id mkdir
+          touch sleep uname cut tail fold
+        - jq >= 1.6 with --rawfile (>= 1.8.2 recommended for CVE-2026-49839),
+          sed -E, fold -w 64, atomic mktemp -d
 
-## 0. Regole Operative Tassative (Vincoli dell'Utente)
-1. **Solo modifiche manuali dell'utente:** l'assistente non assume patching automatico.
-2. **Lingua nel codice:** **tutti** i commenti e i messaggi (log, errori, usage, diagnostica) dentro il codice devono essere **in inglese**. (Conversazione in italiano.)
-3. **Formato obbligatorio delle proposte di modifica:** **niente `diff` né patch unificate**. Ogni intervento va consegnato esclusivamente come coppie di blocchi di codice: **Codice attuale** (esatto verbatim dal file allegato) → **Codice sostitutivo**.
-4. **Ambiente di esecuzione e test:** tutti i comandi e i test vengono eseguiti **in locale su Termux** (`aarch64`, Bash 5.3.20, `lockdir`). Nessun comando deve presupporre root, container, `flock` attivo o path di `/tmp` condiviso.
-5. **Vincoli assoluti di qualità:** zero regressioni, zero rottura di funzionalità esistenti, zero nuove vulnerabilità. **La falsa sicurezza è peggiore della consapevolezza del rischio.**
-6. **Extra senza codice allegato:** non proporre patch né refactoring speculativi sugli extra di cui non è presente il sorgente; limitarsi all'elenco di verifica finché l'utente non li allega.
+    On-Demand Tools:
+        - head / ghead -c: Mode B streaming validation (--stream combined with
+          --validate-sml or --validate-regex); OpenBSD requires coreutils.
+        - stty: hidden TTY input (read_secure_input).
+        - comm: external provider symbol diffing (load_provider_module).
+        - readlink: macOS /var -> private/var verification.
+        - sha256sum | openssl | shasum: SHA-256 hashing and thread anonymization.
+        - ssh-keygen: optional SSHSIG manifest verification.
+        - flock: Linux/WSL 2/Cygwin; Termux/macOS/BSD use atomic lockdir.
+        - OpenSSL: Ed25519 manifest verification requires `pkeyutl -rawin`
+          (OpenSSL >= 1.1.1 / 3.x or eopenssl); B4LV2 Vault requires PBKDF2
+          (`enc -aes-256-cbc -pbkdf2`) and HMAC-SHA256 primitives.
+        - Python >= 3.10 (stdlib only): optional OAuth 2.0 / STS backend
+          (extras/auth/oauth_sts.py) invoked via --auth / --authentication.
 
----
+    Per-OS Core Package Installation:
+        Debian / Ubuntu (incl. WSL 2 ext4):
+            sudo apt install bash coreutils findutils mawk sed grep curl jq \
+              util-linux openssl ca-certificates
+            (Ubuntu 26.04 note: ensure GNU coreutils/stat compatibility if
+             uutils-coreutils behaves unexpectedly: coreutils-from-gnu.)
 
-## 1. Stato di Base Accertato (`FACT` da ispezione + `b4l_audit.txt` su Termux)
+        Fedora (incl. WSL 2 ext4):
+            sudo dnf install bash coreutils findutils gawk sed grep curl jq \
+              util-linux openssl ca-certificates
 
-* **File target:** `bin/bash4llm` (header: `File: bash4llm`, `Component: Core`, `Copyright (C) 2026 Cristian Evangelisti`, `GPL-3.0-or-later`).
-* **Versione / Data:** `SCRIPT_VERSION="2.9.0.0"`, `SCRIPT_DATE="2026-12-20"`.
-* **Dimensione:** `11483` righe (`wc -l bin/bash4llm`).
-* **SHA-256 baseline:** `19f1882f81078fb504ef16177c45064c43daec1b9c6f33dfe70e9a8bd804c2b4`.
-* **Runtime testato:** Termux `aarch64` (`GNU bash, version 5.3.20(1)-release (aarch64-unknown-linux-android)`), modalità lock **`lockdir`** (`BASH4LLM_PLAT_ANDROID=1`, `flock` disabilitato).
-* **ShellCheck su Termux:** `0.12.0`.
-* **Piattaforme non verificate (`[UNKNOWN]`):** Linux (Debian/Ubuntu/Fedora), macOS, WSL 2, Cygwin, OpenBSD, FreeBSD, NetBSD, DragonFly BSD; `stat %h/%l` (`nlink`) fuori da Termux GNU stat; **`flock`** su Linux/WSL 2/Cygwin/Termux (header + `SECURITY.md:92,260`).
-* **Git osservato localmente:** `1` autore (`K⁺ <118133338+kamaludu@users.noreply.github.com>`), `1` commit (`a218289 Fix license badge color and rephrase provider approach`), `0` tag — **`UNKNOWN`** se clone shallow (`--depth 1`).
-* **Directory `tests/`:** `extras_tests.sh`, `good.json`, `regression_tests.sh`, `smoke.sh`.
-* **Directory `.github/workflows/`:** `api-mock-chaos.yml`, `bash-compatibility.yml`, `bash4llm-gap-diagnostics-v3.yml`, `bash4llm-gap-diagnostics.yml`, `bash4llm-multios-diagnostic.yml`, `cross-platform.yml` (`ubuntu-latest`, `macos-latest`, `windows-latest`), `extras-integrity-manifest.yml`, `section-integrity.yml`, `security-hardening.yml`, `shellcheck.yml`, `smoke.yml`, `sourcing-isolation.yml`.
-* **Conteggi soppressioni in `bin/bash4llm`:**
-  * `2>/dev/null`: **793 righe** (**840 occorrenze**).
-  * `|| true`: **557 righe** (**559 occorrenze**).
-* **Top 10 funzioni più lunghe in `bin/bash4llm`:**
-  1. `_b4l_provider_call_streaming`: **349 righe** (`L6531-6879`)
-  2. `perform_request_once`: **342 righe** (`L8530-8871`)
-  3. `load_provider_module`: **210 righe** (`L4206-4415`)
-  4. `verify_module_integrity`: **178 righe** (`L2001-2178`)
-  5. `thread_append`: **161 righe** (`L5552-5712`)
-  6. `build_payload_from_vars`: **155 righe** (`L7902-8056`)
-  7. `_verify_path_no_symlinks`: **138 righe** (`L1393-1530`)
-  8. `_b4l_provider_collect_messages`: **138 righe** (`L6190-6327`)
-  9. `resolve_model`: **135 righe** (`L7733-7867`)
-  10. `assemble_content`: **134 righe** (`L10878-11011`)
-* **Conteggi citati da terzi ancora `NOT_VERIFIABLE`:** `40` righe con `rm -f` e `30` con lista `resp_raw` nello streaming, `165` righe con `[ -L`, `46` avvisi `SC2034` su `bin/bash4llm`.
-* **Evidenze esatte confermate (`FACT`):**
-  * `bin/bash4llm:145`: `SANITIZE_OUTPUT=0` (hard reset a boot; CLI `--sanitize` a `L9589`). Da `b4l_audit.txt`: `extras/chat/tui-repl.sh:1633` imposta `: "${SANITIZE_OUTPUT:=1}"` + `export` e `extras/gui-py/ipc.py:379` imposta `env["SANITIZE_OUTPUT"] = "1" if job.sanitize_output else "0"` (se passino anche `--sanitize` via argv è `UNKNOWN`).
-  * `bin/bash4llm:628`: `chmod "$perm" "$dir" 2>/dev/null || true` in `safe_mkdir`.
-  * `bin/bash4llm:2057,2084-2085,2221`: `official-ed25519.pub` co-locata in `${extras_base}/` senza pinning nel Core; limitazione documentata esplicitamente in `SECURITY.md:93,261` e stampata da `--install-extras`.
-  * `bin/bash4llm:2959`: `[ -L "$file" ] || chmod 600 "$file" 2>/dev/null || true` (`write_provider_url_if_missing`).
-  * `bin/bash4llm:3663,3702,3719,3804`: `trap cleanup_run_tmp_on_exit EXIT INT TERM` in `ensure_run_tmpdir`; `cleanup_run_tmp_on_exit` termina con `return "$rc_in"`. Test empirico su Termux Bash 5.3.20: `DOPO SIGTERM: lo script ha proseguito! exit_code_test=0`. (Al contrario `--install-extras` a `L10207-10209` separa correttamente `EXIT`, `INT` `exit 130`, `TERM` `exit 143`.)
-  * `bin/bash4llm:3741,3754,3756,3798,3800`: `chmod ... 2>/dev/null || true` in `ensure_run_tmpdir`.
-  * `bin/bash4llm:4493,4615`: `lock_exec ... -- rm -f -- "$f" || true` (`rotate_history`) e `rotate_history ... || true` (`save_to_history`).
-  * `bin/bash4llm:4888`: `chmod 600 "$tx_file" 2>/dev/null || true` (`_check_local_rate_limit_locked`).
-  * `bin/bash4llm:4964,4994,5003`: `chmod ... 2>/dev/null || true` (`_tmpf`).
-  * `bin/bash4llm:5025,9169,11074`: `thread_sanitize_cmd` chiamata in `_save_thread_turn` su `"$0 ${ARGS[*]:-}"` (e in `extras/chat/tui-repl.sh:2175` su `"$0"`). Output verificato per `'--api-key sk-abc123 Bearer tok_xyz monkey'`: `--api-[REDACTED] sk-abc123 Bearer tok_xyz mon[REDACTED]`. Nota: `CONTENT` viene salvato in chiaro in `.ndjson`.
-  * `bin/bash4llm:5493`: `chmod 600 "$out_tmp" 2>/dev/null || true` (`thread_read_window`).
-  * Pattern `safe_mkdir ... || { rm -f ... 2>/dev/null || true; return $?; }` (restituisce `0` se sourced) presente in **3 punti**: `thread_read_window` (`safe_mkdir "$(dirname "$out")"`) e **entrambi i rami Mode A e Mode B** di `_b4l_provider_call_streaming` (`safe_mkdir "$(dirname "$RESP")"`).
-  * `README.md:39`: `curl -fsSL https://raw.githubusercontent.com/kamaludu/bash4llm/main/bin/bash4llm -o bash4llm` (branch mobile `main`, no tag/checksum; `curl -o` permette ispezione preventiva rispetto a `curl | bash`).
-  * `.github/workflows/shellcheck.yml:22`: `run: shellcheck -x -S style -S warning -S error bin/bash4llm`. Verificato su ShellCheck `0.12.0`: `-S style -S warning -S error` restituisce `rc=0` vuoto, mentre `-S style` restituisce `rc=1` con `SC2034`, `SC2154`, `SC2086`.
-  * `extras/gui-py/main.py:92,612,617-630,1453-1455,1471,1487,1493`: `one_time_token` confermato in `argv` di `xdg-open` e stampato su stdout (`print(f" {auth_url}\n")`).
-  * Altri difetti Core confermati: `perform_request_once` e loop `--batch` controllano `rc=130` ma non `143`; `_thread_delete_locked` non rimuove `${tfile}.lock`/`.lockdir` né segmenti `<tid>.NNN.ndjson(.gz)` né chiama hook `session_engine_*`, e `CORE_SETUP_ACTIONS` forza `exit 0` dopo `thread_delete_core` e `thread_rename_core`; `acquire_thread_lock` (`type -P flock`) vs `release_thread_lock` (`command -v flock`); `_run_clean_env` chiude FD `3` e `8` ma non `200`; `rm -f` su `.concurrency.lock` vivo (race inode `flock`); lock solo attorno alla HTTP call (non `read_window → build_payload → call → _save_thread_turn`); `assemble_content` scarta `CONTENT` se manca `{{CONTENT}}`; streaming Mode A vuoto HTTP 2xx ritorna `0` senza chiamare `detect_empty_edge_case` (Mode B controllato da `_validate_response_syntax_file`); fallback `[..|scalars|select(type=="string")]` in `extract_text_from_resp`; `--out` ignorato su `--json`/`--pretty`; `--out`, `--save` e auto-save ignorati su `--stream`; in Mode A con `SANITIZE_OUTPUT=1`, stdout è sanitizzato ma `resp_raw`/`$RESP` contiene testo grezzo; `THRESHOLD=1000` e `BASH4LLM_ROTATE_HISTORY=0` di default (documentato, opt-out `--nosave`); `collect_input_from_files` omette `--- FILE: ${f} ---` sul primo file con `-f` multipli ed espone `${f}` grezzo; `_lock_security_guards` maschera errori con `readonly -f ... 2>/dev/null || true`.
+        macOS (Homebrew before /bin in PATH):
+            brew install bash jq curl openssl@3
+            (Ensure Homebrew's bin directory precedes /bin so bash >= 4.2 and
+             OpenSSL 3 with -rawin are resolved.)
 
----
+        Cygwin (Cygwin Setup):
+            Install: bash coreutils findutils gawk sed grep curl jq util-linux \
+              openssl ca-certificates
+            (Note: UNC paths //server/share are rejected; acl mounts enforce
+             strict checks, noacl/FAT mounts de-escalate ownership/mode to WARN.)
 
-## 2. Quadro Epistemico e Gate (KB V5)
+        Termux (Android):
+            pkg install bash coreutils findutils gawk sed grep curl jq \
+              util-linux openssl-tool ca-certificates
 
-* **Stato attuale Decision Gate:** **`BLOCK`** (`FAIL` accertati su segnali, CI statica, fail-silent CLI e `delete-thread`; `UNKNOWN` fuori da Termux e `NOT_VERIFIABLE` sugli extra senza codice).
-* **Profilo di Rischio euristico Core** (`[FORMALIZED]`, scala interna KB V5 § 4.6, non calibrata universalmente): `S=2`, `E=1`, `A=0`, `R=1` (`2` su percorsi credenziali), `D=2`, `C=1`, `γ=1–2` → `IR=12` (`14` con `R=2`), `Score_AL=13–16` → **`AL-2`** *(se usato in contesti `S=3` con `R=2` o `A=2`, scala ad `AL-3` con isolamento hypervisor obbligatorio)*.
-* **Perimetro `ADMIT` realistico in locale su Termux:** lavorando e testando **solo** su Termux (`lockdir`), un futuro `ADMIT` può coprire esclusivamente il **perimetro Termux**; `flock` e tutti gli altri OS restano esplicitamente **`[UNKNOWN]`** (quindi `BLOCK` per dichiarazioni di supporto cross-platform verificato finché mancano run empirici verdi).
-* **Regola `Author != Reviewer`:** la modifica manuale da parte dell'utente elimina il rischio di patch agentiche non supervisionate, ma chi applica le modifiche non è revisore indipendente (`Valid_SignOff` KB V5 § 4.2C / § 4.24). Pianificare *Blind Code Review* finale (Template 4, modello di famiglia diversa) sui blocchi modificati.
-* **Vincoli anti-errore già accertati (NON reintrodurre!):**
-  * Non copiare `_is_safe_file() { [ ! -L "$1" ] && { [ ! -e "$1" ] || [ -f "$1" ]; }; }`: su stringa vuota `""` ritorna `0` e il nome è fuorviante (ammette assenza e non controlla parent/UID/permessi/`nlink`).
-  * Non usare `mktemp -d` nudo in `_stream_run`: usare `_tmpf dir "$RUN_TMPDIR" stream`, verificare `[ ! -L "$d" ] && [ -d "$d" ]`, rispettare `DEBUG_PRESERVE=1`, controllare esplicitamente ogni `rc` (perché `|| rc=$?` disabilita `set -e`).
-  * Non chiamare `finalize_and_output` direttamente dallo streaming (duplicherebbe stdout): estrarre `_persist_output` senza stampa né `exit`.
-  * Non inserire una chiave Ed25519 "pinned" dentro `bin/bash4llm` modificabile localmente (falsa sicurezza, `SECURITY.md:93,261`).
-  * Non cancellare `SC2034` alla cieca (verificare `extras/`, `tests/`, `${!var}`, `printf -v`, stringhe `trap`).
-  * Non bloccare di default IP privati/loopback HTTPS in `_validate_provider_url` (romperebbe server TLS locali/LAN self-hosted).
-  * Non cambiare silenziosamente `THRESHOLD=1000`/`BASH4LLM_ROTATE_HISTORY=0` in una patch release.
+        OpenBSD 7.9 / 8.0 (amd64):
+            pkg_add bash jq curl base64 coreutils openssl
+            (coreutils provides ghead for Mode B; security/openssl provides
+             eopenssl with -rawin.)
 
----
+        FreeBSD >= 14:
+            pkg install bash jq curl openssl
+            (Add base64 if < 14; OpenSSL 3 package if base lacks -rawin.)
 
-## 3. Fase 0 — Pre-condizioni Su Termux (prima del primo edit a `bin/bash4llm`)
+        NetBSD >= 10:
+            pkgin install bash jq curl base64 mozilla-rootcerts
 
-1. **Discrepancy Record (`DISC-*.json`):** aprire una scheda per ogni difetto confermato (`WP-1`…`WP-9`).
-2. **Baseline & backup locale:** verificare SHA-256 di `bin/bash4llm` (`19f1882f...`), creare branch Git dedicato (o copia di backup `0600` fuori dal percorso attivo), e annotare gli hash SHA-256 di `tests/*` **prima** delle modifiche. *(Limite dichiarato su Termux: assenza di mount `:ro` / UID separato; la verifica hash a fine WP sostituisce `freeze_guard` ma non impedisce modifiche accidentali.)*
-3. **Oracoli indipendenti congelati prima delle patch (Livello 3):** derivare test nominali, limite, negativi, segnali e concorrenza dal contratto (non dal codice della patch), verificando che falliscano prima del fix (test mutazionale equivalente per Bash).
-4. **Budget atomico:** ≤ **150–200 righe** modificate per step/commit.
-5. **Regola 3-Strike:** se un WP non passa gli oracoli dopo 3 iterazioni mirate → `Scrap & Drop` e riprogettazione dalla specifica.
-6. **Invarianti di compatibilità (Zero Regressioni):** preservare esecuzione diretta (`$0`) e `source` (`BASH4LLM_SOURCE_ONLY=1` / `BOOTSTRAP_ONLY=1`), Bash `>= 4.2`, `stat` GNU/BSD, `lockdir`/`flock`, `DRY_RUN=1`, `DEBUG_PRESERVE=1`, `NO_COLOR`, `JSON_DIAGNOSTICS=1`, `BASH4LLM_REQUIRE_VAULT=1`, domini `builtin:groq`/`vendor:`/`local:`.
+        DragonFly BSD:
+            pkg install bash jq curl openssl
 
----
+    WebApp GUI (--gui / --webapp) Python Dependencies:
+        bash4llm enforces a strict Zero-Automatisms policy (no pip auto-install).
+        Python >= 3.10 is required with these four packages:
+            fastapi uvicorn pydantic python-multipart
 
-## 4. Pacchetti di Intervento sul Core (`WP-1` … `WP-10`, ordine DAG)
+        Recommended installation inside an isolated virtual environment (avoids
+        PEP 668 externally-managed-environment errors and Termux system conflicts):
+            python3 -m venv ~/.venv
+            ~/.venv/bin/python3 -m pip install fastapi uvicorn pydantic python-multipart
 
-* **WP-1 [P0] — CI `shellcheck.yml`:** eliminare `-S style -S warning -S error`. Usare gate bloccante esplicito `shellcheck -x -S error bin/bash4llm` + step diagnostico non bloccante `shellcheck -x -S style bin/bash4llm` (artifact completo). Eseguire subito il triage base su Termux (`shellcheck -x -S style bin/bash4llm > ~/sc_baseline.txt`). Promozione a `-S warning` / `-S style` solo dopo WP-9; verifica finale del YAML al push su GitHub.
-* **WP-2 [P0] — Segnali `INT`/`TERM` (`ensure_run_tmpdir`, `cleanup_run_tmp_on_exit`, `perform_request_once`, `--batch`):** solo quando `${BASH_SOURCE[0]} = $0` (mai in `source`), separare `EXIT` (solo cleanup idempotente preservando `$?`), `INT` (`trap - EXIT; cleanup_run_tmp_on_exit; exit 130`), `TERM` (`trap - EXIT; cleanup_run_tmp_on_exit; exit 143`). Propagare `rc=143` (oltre a `130`) in `perform_request_once` e `--batch` senza retry; verificare propagazione da `lock_exec`. *Oracolo Termux:* `mock curl` lento + `kill -TERM`/`kill -INT` in varie fasi (`call_api`, `build_payload`, `batch`, retry): verificare exit code `143`/`130`, zero retry, `RUN_TMPDIR` rimosso (salvo `DEBUG_PRESERVE=1`), lock rilasciato.
-* **WP-3 [P0] — `--delete-thread` e `--rename-thread` (`_thread_delete_locked`, `thread_delete_core`, `CORE_SETUP_ACTIONS`):** rimuovere `exit 0` forzato dopo `thread_delete_core` e `thread_rename_core`; eliminare anche `${tfile}.lock`/`.lockdir` e i segmenti con regex strettamente ancorata `^${tid}\.[0-9]+\.ndjson(\.gz)?$` (mai glob larghi `${tid}*`), rifiutando symlink/non-regolari (`rc=17`). Dichiarare il limite finché `session-engine.sh` non è ispezionato. *Oracolo Termux:* thread `alpha` vs `alpha-2`, segmenti `alpha.001.ndjson` e `alpha.002.ndjson.gz`, symlink `alpha.003.ndjson` (`rc=17`, target intatto), errori permessi (`rc != 0`), delete thread inesistente (idempotente).
-* **WP-4 [P1] — Concorrenza thread (`_use_flock`, `_run_clean_env`, `acquire_thread_lock`/`release_thread_lock`, `_thread_delete_locked`):** helper unico `_use_flock()` con `type -P flock` (bloccato in `_lock_security_guards`); chiudere `200>&-` in `_run_clean_env` (verifica Bash 4.2); non eseguire `rm -f` sul `.concurrency.lock` vivo nel ramo `flock` (mantenere inode stabile; documentare file vuoto 0B); aggiungere guard di rientranza (`_B4L_HELD_THREAD_LOCK_ID`) ed estendere `acquire_thread_lock`/`release_thread_lock` all'intero ciclo `read_window → build_payload → call → _save_thread_turn` (streaming, non-streaming, per iterazione `--batch`). *Oracolo Termux:* test paralleli con `lockdir` su stesso `THREAD_ID`, shadow function `flock()`, delete durante turno attivo (`rc=15`), verifica FD chiusi nei figli di `_run_clean_env`. (`flock` resta `[UNKNOWN]` su Linux/WSL2/Cygwin.)
-* **WP-5 [P1] — `_stream_run` + fix dei 3 `return $?` mascherati:** salvare `local _sm_rc=$?` prima di `rm -f` in `thread_read_window` e nei rami Mode A e Mode B di `_b4l_provider_call_streaming` (scansione di tutto il file per eventuali altri `|| { ... || true; return $?; }`). Estrarre `_stream_run`/`_stream_body` con dir privata creata tramite `_tmpf dir "$RUN_TMPDIR" stream`, `$RESP` fuori, pulizia `[ ! -L "$d" ] && [ -d "$d" ]` rispettando `DEBUG_PRESERVE=1`, controllo esplicito di ogni ritorno dentro `_stream_body`. *Oracolo Termux:* fault-injection `safe_mkdir` fallita in modalità `source` (`rc != 0`), errori in Mode A/B con verifica cleanup e `DEBUG_PRESERVE=1`.
-* **WP-6 [P1] — Fail-loud su template, streaming Mode A vuoto e fallback JSON:**
-  * `6a` (`assemble_content`): errore `rc=15` se `CONTENT` non vuoto e `{{CONTENT}}` assente dal template (template statico con `CONTENT=""` resta ammesso).
-  * `6b` (`_b4l_provider_call_streaming` Mode A): su HTTP 2xx senza chunk testuali validi, chiamare `detect_empty_edge_case` e ritornare `BASH4LLM_ERR_API` (`16`, compatibile `JSON_DIAGNOSTICS=1`).
-  * `6c` (`extract_text_from_resp`): rimuovere fallback permissivo `[..|scalars|select(type=="string")]` fallendo chiuso (`rc=13`/`PARSE`). **Prerequisito:** verificare prima tutti gli `extras/providers/*.sh` per accertare assenza di dipendenza da quel fallback!
-* **WP-7 [P1] — Persistenza unificata `_persist_output`:** separare stdout da persistenza (`--out`, `--save`, `THRESHOLD`, con `--nosave` prioritario, senza `exit` interni). Estendere `--out`/`--save` a `json`, `pretty` e `--stream` (auto-save su `THRESHOLD` solo per `text`/`raw`). In Mode A con `SANITIZE_OUTPUT=1`, sanitizzare **una sola volta** il testo da `$RESP` prima del salvataggio (`_persist_output` / `_save_thread_turn`). Con `--batch` + `--out`: directory ammessa, file singolo rifiutato (`rc=15`, no overwrite silenzioso). *Oracolo Termux:* matrice `(text|raw|json|pretty) × (sync|stream) × (--out file|--out dir|--save|--nosave|default)` + `SANITIZE_OUTPUT=1` Mode A + symlink/FIFO (`rc=17`).
-* **WP-8 [P2] — Redaction `thread_sanitize_cmd` + intestazioni `collect_input_from_files`:**
-  * `thread_sanitize_cmd`: parsing token-aware in `LC_ALL=C _run_clean_env awk` (redige `VAR=val`, token successivo a flag/parole intere `api[-_]?key|token|secret|pass(word)?|auth|cred(ential)?|bearer|basic`, header `Authorization:`/`x-api-key:`, prefissi `gsk_`, `sk-`, `hf_`, `AIza`; non corrompe `monkey`/`tokenizer`). Dichiarare che `CONTENT` resta in chiaro in `.ndjson`. Verificare compatibilità con `tui-repl.sh:2175`.
-  * `collect_input_from_files`: `$# -eq 1` invariato; `$# -gt 1` intestazione su **tutti** i file incluso il primo con `basename -- "$f"` (disambiguazione relativa minima su omonimie, evitando path assoluti/username).
-* **WP-9 [P2] — Helper sicuri, soppressioni critiche, `SC2034` e politica `SANITIZE_OUTPUT`:**
-  * Aggiungere `_is_absent_or_regular_no_symlink` e `_is_existing_dir_no_symlink` (con `[ -n "${1:-}" ] || return 1`, registrati in `_lock_security_guards` e `_cleanup_sourced_env`), adottati solo nelle funzioni modificate.
-  * Eliminare soppressioni silenziose su `chmod 600`/`700` (`safe_mkdir:628`, `ensure_run_tmpdir:3741,3754,3756,3798,3800`, `_tmpf:4964,4994,5003`, `_check_local_rate_limit_locked:4888`, `write_provider_url_if_missing:2959`, de-escalando a `WARN` solo via `_should_ignore_sec_for_path`), su `_lock_security_guards` (`readonly -f`, verifica esplicita `_is_readonly_func`), e aggiungere `log_warn` su `rotate_history:4493,4615`.
-  * Triage individuale `SC2034` dal report `~/sc_baseline.txt` (solo dopo WP-1).
-  * `SANITIZE_OUTPUT`: aggiungere `--no-sanitize`, opzione validata `0`/`1` in `config` (coordinata con `core-notes.sh`), chiarire prima il contratto IPC con `tui-repl.sh:1633` e `ipc.py:379` prima di toccare il reset `L145`; valutare default `1` solo su TTY (`[ -t 1 ]`), lasciando pipe/`--raw` byte-exact.
-* **WP-10 [P2/P3] — Supply Chain, URL Hygiene, Navigazione e `[UNKNOWN]`:**
-  * `README.md:39`: installazione via tag immutabile + checksum SHA-256 (mantenere `main` solo come *dev/unpinned*).
-  * Ed25519: nessun pinning fittizio nel Core; eventuale supporto opzionale a **`BASH4LLM_PINNED_PUBKEY`** esterna + verifica *out-of-band* su Release.
-  * `_validate_provider_url`: irrigidire solo sintassi DNS/IPv6 (senza bloccare HTTPS privati/loopback di default).
-  * `THRESHOLD=1000` / `BASH4LLM_ROTATE_HISTORY=0`: documentare chiaramente; eventuale cambio default solo in major release (`v3.0`).
-  * Navigazione: generare/verificare la mappa delle sezioni `#--N<---[ SECTION: ... ]--->N--` dentro `section-integrity.yml` (niente numeri di riga manuali) + contratti 3 righe (`Inputs / Exit codes / Globals mutated`) sulle sole funzioni modificate.
-  * Dichiarare esplicitamente `[UNKNOWN]` ogni OS/feature (`flock`, `stat %h/%l` fuori da Termux) non testato empiricamente.
+        Launching the WebApp with the virtual environment:
+            source ~/.venv/bin/activate && ./bash4llm --gui
+          or without activating globally:
+            PATH="$HOME/.venv/bin:$PATH" ./bash4llm --gui
 
----
+OPTIONS
+    Script options are grouped by functional category. Parameters can be passed 
+    in any arbitrary order, except for the end-of-options marker.
 
-## 5. Registro dei Rischi Residui (Anti-Falsa Sicurezza)
-Anche dopo `WP-1`…`WP-10`:
-1. TOCTOU pure Bash senza `openat2`/`O_NOFOLLOW`/`fstat` (stesso UID / `root`).
-2. `lockdir` su Termux/macOS/BSD resta best-effort (riutilizzo PID, `kill -0` `EPERM`, finestra `sig_now → mv`).
-3. `hdr_file` `0600` su disco durante `curl`, variabili in RAM, `CONTENT` in chiaro in `.ndjson`, impossibile garantire cancellazione fisica su flash/F2FS/COW/swap.
-4. Root-of-trust dipendente da verifica *out-of-band* (o chiave esterna read-only) contro sostituzione congiunta Core + `extras/`.
-5. Teorema di Rice: `shellcheck -S style` verde non dimostra assenza di bug semantici/concorrenza.
-6. Monolite `11483` righe + singolo maintainer / assenza IV&V indipendente.
-7. `_sanitize_ecma48_utf8` non difende da prompt injection o allucinazioni LLM.
-8. Copertura empirica solo su Termux (altri OS e `flock` restano `[UNKNOWN]`).
+  Section 1: Input and Prompt Management
+    -f FILE
+        Adds the specified file as a context source for processing. Can be 
+        specified multiple times to concatenate multiple input files 
+        sequentially. Individual files are separated by structured visual 
+        demarcators to allow the model to clearly distinguish sources.
 
----
+    --json-input JSON
+        Sends a structured JSON object string (never treated as a file path),
+        or '-' to read a JSON object from non-interactive stdin (bounded by
+        BASH4LLM_MAX_INPUT_BYTES). Top-level "api_key" fields are rejected
+        (rc=17). Cannot be combined with --thread or --batch (rc=15). Using
+        this option clears generic prompt assembly.
 
-## 6. Extra e Artefatti da Verificare Successivamente (`NOT_VERIFIABLE` — Nessuna Patch Finché Non Allegati)
-1. `extras/session/session-engine.sh` (`README.md`, `struttura.md`) — deduplica (`_se_dedupe_check`, finestra 20, `mark_ignored`, `.meta?.ignored`), naming/riuso segmenti `<sid>.NNN.ndjson(.gz)` dopo `--delete-thread`, cache e lock di turno.
-2. `extras/gui-py/` (`gui-py.sh`, `main.py`, `config.py`, `models.py`, `security.py`, `ipc.py`, `static/*`, `langs/*`) — esposizione `one_time_token` (`main.py:1455,1471,1487,1493`), retention/pulizia `gui_uploads/`, race async `_vault_unlock_failures`, passaggio `SANITIZE_OUTPUT` (`ipc.py:379`).
-3. `extras/security/openssl-helper.sh` (`OPENSSL-HELPER.md`) — passaggio chiave HMAC-SHA256 (zero `argv`/`env`), MAC a tempo costante, `-pass fd:3`, PBKDF2, cleanup temp.
-4. `extras/security/output-sanitizer.sh` — allineamento con `_sanitize_ecma48_utf8`.
-5. `extras/chat/tui-repl.sh` (`SPEC-TUI.md`, `langs/*`) — `SANITIZE_OUTPUT` (`L1633` vs reset Core `L145` e `--sanitize`), `thread_sanitize_cmd` (`L2175`), `SIGTERM`, `--delete-thread` / `session-engine.sh`.
-6. `extras/auth/` (`auth-cli.sh`, `oauth_sts.py`, `README.md`) — policy Vault, `b4l-cred-*.tmp`, DNS rebinding `generic-*`, token in `argv`/log, cleanup segnali.
-7. `extras/hooks/sml-gate.sh` (`sml-readme.md`, `extras/templates/sml.txt`) — Zero-Eval, fence/errori, compatibilità con `--validate-sml` e `_persist_output`.
-8. `extras/providers/` (`gemini.sh`, `huggingface.sh`, `huggingface.md`, `mistral.sh`, `openrouter.sh`) — assenza dipendenza da `[..|scalars|...]` (prerequisito `WP-6.3`), `resp_transform_jq`, API v1, streaming vuoto.
-9. `extras/docs/` (`bash4llm-completion.sh`, `core-notes.sh`, `help.txt`, `manual-en.txt`, `manual-it.txt`) — whitelist variabili (`run_static_config_check`), opzioni CLI e docs dopo `WP-6`…`WP-9`.
-10. File repo extra-Core: `tools/generate-manifest.sh`, `tests/{smoke,regression_tests,extras_tests}.sh`, `tests/good.json`, workflow completi in `.github/workflows/*.yml`, verifica storia Git (`--depth 1`).
+    --template NAME
+        Indicates the relative template filename inside BASH4LLM_TEMPLATES_DIR
+        (path traversal, backslashes, and symlinks are rejected with rc=17).
+        Occurrences of "{{CONTENT}}" are replaced at runtime with the
+        assembled prompt text (output capped at BASH4LLM_MAX_INPUT_BYTES).
 
----
+    --batch FILE
+        Activates batch processing mode. Reads a validated UTF-8 text file
+        line-by-line (ignoring blank lines and '#' comments) and runs one API
+        call per line; returns the highest-severity exit code encountered and
+        records errors in $BASH4LLM_HISTORY_DIR/batch-errors.log. Cannot be
+        combined with --json-input (rc=15).
 
-## 7. Prompt Iniziale Consigliato per la Nuova Chat
-Inizia con: *"Riprendiamo il piano di intervento sul Core `bash4llm` v2.9.0.0 dal documento `PLAN-CORE-KBV5.md` allegato, nel rispetto di KB V5 e delle regole in Sezione 0 (edit manuali, inglese nel codice, solo blocchi `Codice attuale` → `Codice sostitutivo`, niente diff, test locali su Termux). Partiamo da Fase 0 e WP-1."*
-````
+    --
+        End-of-options marker. All subsequent arguments are treated strictly
+        as literal prompt strings.
+
+    PROMPT (Positional Arguments)
+        All positional arguments not captured by options are concatenated as
+        literal text strings (separated by blank lines) and appended to the
+        prompt. Positional arguments are never read as file paths; use -f FILE
+        to include file contents.
+
+  Section 2: Model and Generation Parameters
+    -m, --model MODEL
+        Specifies the name of the LLM model to query. This setting takes 
+        absolute precedence over locally saved default models.
+
+    --system TEXT
+        Defines or overrides the system prompt, which instructs or conditions 
+        the behavior, tone, and operational context of the language model.
+
+    --temperature VALUE, --ture VALUE
+        Sets the decimal sampling temperature (usually between 0.0 and 2.0). 
+        Both flags link and synchronize bidirectionally to the internal 
+        variables "TURE" and "TEMPERATURE", unifying their internal resolution 
+        before transmission.
+
+    --max NUMBER
+        Sets the maximum limit of tokens to generate in the model's response 
+        (internal variable "MAX_TOKENS").
+
+  Section 3: Thread and Conversation Management
+    --thread THREAD_ID
+        Enables multi-turn chat context persistence by associating the history
+        with a unique identifier. The ID is validated (matching
+        ^[A-Za-z0-9._-]{1,128}$, rejecting ".", "..", CR, LF, and leading "-"
+        on the CLI) and hashed with SHA-256 ($SAFE_THREAD_ID; MD5 fallback
+        removed) before any disk access to prevent PII leakage. Concurrent
+        access to the same thread is blocked by an exclusive thread lock.
+
+    --thread-window [WINDOW]
+        Specifies the maximum number of previous historical messages to retrieve 
+        from the thread history file to compose the context window. If the 
+        flag is specified without arguments, the default value is set to 10. 
+        To optimize performance and avoid saturating the model's context, 
+        values less than or equal to 20 are recommended; setting values greater 
+        than 20 causes the runtime to emit a diagnostic warning.
+
+    --init-thread (Requires --thread <id>)
+        Allows external components (such as a CGI graphical interface) or 
+        automation scripts to pre-register a new thread in the system before 
+        sending the first prompt. This option performs local thread registration 
+        and terminates execution immediately (exit 0) without making API calls.
+
+    --delete-thread THREAD_ID
+        Permanently wipes active thread history files (.ndjson), lock files, 
+        metadata files (.json), and removes the thread ID entry from the global 
+        thread index under an exclusive lock.
+
+    --rename-thread THREAD_ID
+        Updates the user-facing title of the specified thread inside its 
+        metadata file. Must be used in conjunction with --title <text>.
+
+    --title TEXT
+        Specifies the new user-facing title string when executing thread 
+        renaming via --rename-thread.
+
+  Section 4: Output and Formatting
+    --json
+        Disables text extraction and displays the raw JSON response payload 
+        from the provider exactly as received from the external API.
+
+    --no-color
+        Disables the use of ANSI colors and text styles on both standard output 
+        and standard error, ensuring clean logs in non-interactive sessions.
+
+    --pretty
+        Performs structured formatting (pretty-print) on the JSON response 
+        before displaying it on standard output.
+
+    --text
+        Selects standard text display mode (default). The script extracts only 
+        the textual message body produced by the model.
+
+    --raw
+        Returns only the response text, excluding any additional trailing 
+        newline characters.
+
+    --out PATH
+        Saves the final response to the specified path. If the path points to 
+        an existing directory, the script generates a unique file named with 
+        a chronological timestamp inside it; if it points to a file, it 
+        overwrites it transactionally and securely.
+
+    --threshold NUMBER
+        Sets the threshold limit, expressed in bytes (default 1000 bytes),
+        above which the response produced by the LLM is
+        automatically and permanently saved in the interaction history directory.
+
+    --save
+        Forces unconditional saving of the textual result to the history 
+        directory, ignoring the threshold limit check (FORCE_SAVE_MODE="save").
+
+    --nosave
+        Absolutely disables automatic archiving of the result in the 
+        interaction history (FORCE_SAVE_MODE="nosave").
+
+    --validate-sml
+        Enforces Core structural SML v2.0 FSM validation on response text
+        (checks the 5 mandatory sections with non-empty bodies, normalizes
+        CRLF, rejects lone/mid-line CR; fails closed with rc=13 SYNTAX_VAL).
+        Full epistemic EVIDENCE_TYPE enum and blocking PROPOSED_TRANSITION
+        semantics are enforced when optional hook extras/hooks/sml-gate.sh is
+        enabled via BASH4LLM_HOOK_MODULE=sml-gate (rc=13/17). Incompatible
+        with --dry-run (rc=15).
+
+    --validate-regex PATTERN
+        Validates response text against the specified POSIX Extended Regular
+        Expression (grep -qE, rc=13 on mismatch). Incompatible with --dry-run.
+
+    --sanitize
+        Enables the native stateful ECMA-48 / C0 / C1 / RFC 3629 UTF-8 /
+        Bidi control sanitizer (_sanitize_ecma48_utf8). Optional extended
+        invisibles/smuggling stripping and deterministic secret redaction are
+        provided by extras/security/output-sanitizer.sh.
+
+  Section 5: Connection Flows and Network
+    --stream
+        Enables real-time SSE token streaming. Incompatible with --json and
+        --pretty (via CLI, env, or config FORMAT; rc=15). Mode A caps raw SSE
+        bytes at BASH4LLM_MAX_STREAM_RAW_BYTES (default 20 MiB); Mode B
+        (--stream with --validate-sml or --validate-regex) buffers up to
+        10 MiB via head/ghead -c before emitting validated output (fail-fast
+        with rc=15 if no head -c compatible binary exists).
+
+    --no-stream
+        Explicitly inhibits and disables token streaming mode, restoring
+        synchronous, blocking reception of the entire response.
+
+    --dry-run
+        Builds and validates the payload inside an isolated sandbox without
+        making network calls or mutating persistent config/history. When
+        DEBUG=1, logs a redacted payload summary (_redact_payload_summary;
+        never logs raw prompt text or secrets). Cannot be combined with
+        --validate-sml, --validate-regex, persistent commands (--set-default,
+        --init-thread, --delete-thread, --rename-thread, --install-extras),
+        --vault, --auth/--authentication, or interactive --provider (rc=15).
+
+  Section 6: Module Selection, Security and Installation
+    --provider [NAME], --providers [NAME]
+        Selects and persists the active provider only after verifying and
+        loading its module. Supports explicit trust-domain prefixes:
+        builtin:groq, vendor:<name>, local:<name>, or bare <name> (resolution
+        order: vendor -> local -> builtin). Passing "list" or omitting NAME
+        opens an interactive selection menu. Note: "--provider=NAME" is NOT
+        supported.
+
+    --vault
+        Launches the interactive B4LV2 Encrypt-then-MAC Key Vault console
+        (keys.enc, keys.rec, keys.dat) supporting key initialization, API key
+        management, master password changes with rollback, emergency recovery,
+        and best-effort wipe. Fails closed (rc=17) if OpenSSL PBKDF2 is missing.
+
+    --auth [COMMAND], --authentication [COMMAND]
+        Stages and verifies (mandatory Ed25519 + SHA-256) the optional
+        authentication hub extras/auth/auth-cli.sh (mode 0600, sourced inside
+        an isolated Core subshell with RUN_TMPDIR unset so output files stay
+        in BASH4LLM_TMPDIR). API Key (B4LV2 Vault > env > blind TTY prompt)
+        remains the Core default. With zero arguments opens an interactive
+        selector on a TTY. Forwards status, list-backends, oauth <cmd>, and
+        shortcuts (wizard, defaults, login, exchange, revoke, list-profiles,
+        describe, self-check) to extras/auth/oauth_sts.py (Python >= 3.10
+        stdlib only; ephemeral tokens excluded from Vault, refresh_token
+        discarded; config/auth-defaults.json stores public metadata only).
+        Cannot be combined with --dry-run (rc=15).
+
+    --install-extras [SOURCE], --install-extra [SOURCE]
+    --install-extras=SOURCE, --install-extra=SOURCE
+        Verifies mandatory Ed25519 manifest signature, closed file allowlist,
+        and SHA-256 digests in a staging directory before atomically installing
+        extras into BASH4LLM_EXTRAS_DIR (which must reside strictly inside
+        BASH4LLM_DIR). Applies 0700 to directories, 0600 to files, and 0700
+        to output-sanitizer.sh, tui-repl.sh, and gui-py/gui-py.sh.
+
+  Section 7: Model Management and Quick Configuration
+    --refresh-models, --refresh-model
+        Forces an immediate connection with the active provider's API to 
+        synchronize the local list of available models, saving it atomically 
+        and securely under an exclusive lock in the models file.
+
+    --list-models, --list-model
+        Displays a formatted, readable list of text models currently available 
+        and ready for use in the local system.
+
+    --list-models-raw, --list-model-raw
+        Returns the raw list of local models in machine format (one normalized
+        identifier per line) for automation purposes.
+
+    --list-providers, --list-provider
+        Displays the list of available providers and trust domains (builtin,
+        vendor, local, and shadowing notes).
+
+    --list-providers-raw, --list-provider-raw
+        Returns the list of available providers in machine format, without
+        formatting or text headers.
+
+    --set-default MODEL
+        Sets and permanently archives the specified model as the default choice 
+        for the currently active provider in the system.
+
+  Section 8: Interactive UI, Diagnostics and Inspection
+    --chat, --tui
+        Launches the full-screen TUI interactive REPL session for continuous 
+        conversations.
+
+    --gui, --webapp
+        Launches the local WebApp GUI adapter via verified extras/gui-py/gui-py.sh
+        (requires Python >= 3.10 with fastapi, uvicorn, pydantic, and
+        python-multipart; no automatic pip installation; use a virtualenv on
+        Termux/PEP 668 systems). Binds strictly to 127.0.0.1 (ports
+        19970-20069), enforces single-instance kernel locking, strict CSP and
+        loopback Host/Origin/Fetch-Metadata/CSRF guards, UTF-8/10 MiB upload
+        validation, attachment confinement, B4LV2 Vault IPC, and single-use
+        authentication URL with HttpOnly SameSite=Strict session cookies.
+
+    --quiet
+        Runtime silencer. Inhibits all informational prints and non-critical 
+        warnings on standard error.
+
+    --debug
+        Enables advanced diagnostics mode for developers. Writes detailed log
+        messages to standard error (set DEBUG_PRESERVE=1 to keep RUN_TMPDIR on exit).
+
+    --show-config
+        Generates a structured tabular view of current runtime parameters 
+        (software versions, selected provider, active model, operational paths, 
+        and synchronization file states).
+
+    --check-config
+        Executes a static security audit on the user configuration file, 
+        checking file system permissions for group/world write vulnerabilities 
+        and linting variable keys against canonical specifications.
+
+    --diagnostics, --diagnostic
+        Starts a complete self-check inspection cycle verifying physical folders, 
+        write access, provider module integrity, API keys, and testing TLS 
+        connection handshakes via OpenSSL.
+
+    --explain-error CODE_OR_ALIAS
+        Explains numerical error exit codes (e.g. 15, 17) or string aliases 
+        (e.g. BASH4LLM_ERR_SEC) using documented definitions and operational 
+        mitigation tips.
+
+    --print-config-dir
+        Prints the canonical configuration directory path to standard output.
+
+    --print-provider-file
+        Prints the canonical active provider persistence file path to standard output.
+
+    --print-model-file PROVIDER, --print-model-file=PROVIDER
+        Prints the canonical default model file path for the specified provider
+        to standard output.
+
+    --json-diagnostics
+        Emits single-line structured JSON diagnostics on standard error.
+
+    --test
+        Reserved placeholder for future use. Prints a neutral notice and exits
+        with code 15 (BASH4LLM_ERR_TMP). Automated repository tests reside in
+        tests/ (smoke.sh and regression_tests.sh).
+
+    --bootstrap-only
+        Executes environment bootstrap and exit without making API calls.
+
+    --version
+        Prints script identifier name, software version, release date, and exits.
+
+    -h, --help
+        Displays the quick start interface guide and terminates.
+
+    --man
+        Stages and cryptographically verifies extras/docs/manual-en.txt via
+        verify_module_integrity (mandatory Ed25519 signature + SHA-256; rc=17
+        on failure, rc=15 if missing) and displays it via less (LESSSECURE=1 in
+        _run_clean_env on TTY) with automatic fallback to cat.
+
+    --man-it
+        Same cryptographic verification and safe paging behavior as --man for
+        the Italian manual (extras/docs/manual-it.txt), with no silent fallback
+        if the file is missing.
+
+    --
+        End-of-options marker. Any argument positioned after this delimiter is 
+        interpreted as input prompt text.
+
+ENVIRONMENT VARIABLES
+    The behavior of the bash4llm runtime is governed and can be conditioned by 
+    the following environment variables.
+
+  Section 1: API Credentials and Vault Security
+    GROQ_API_KEY
+        Default API key for authenticating network calls to the built-in Groq 
+        provider.
+
+    PROVIDER_API_ENV_[PROVIDER]
+        Indirect mapping for external providers. Defines the name of an 
+        alternative environment variable containing the API key for a given 
+        custom provider.
+
+    BASH4LLM_VAULT_ENABLED
+        Boolean flag (1 or 0) to control the cryptographic key vault system. 
+        Set to 0 to permanently or temporarily disable vault lookups (default: 1).
+
+    BASH4LLM_REQUIRE_VAULT
+        Set to 1 to enforce mandatory Vault authentication policy, rejecting
+        any API key not retrieved directly from the encrypted Vault. Preserved
+        across _run_clean_env() into --auth/--authentication, where it blocks
+        non-vault ephemeral tokens fail-closed (rc=17) with no env bypass.
+
+    BASH4LLM_API_URL / BASH4LLM_PROVIDER_URL
+        Override active provider API endpoint URL (otherwise read from
+        config/provider-url.<provider>). Must use HTTPS; HTTP is permitted
+        strictly on loopback (127.0.0.1, localhost, [::1]) when
+        BASH4LLM_ALLOW_INSECURE_LOOPBACK=1.
+
+    BASH4LLM_ALLOW_INSECURE_LOOPBACK
+        Set to 1 to allow plain HTTP exclusively to loopback endpoints.
+
+    _B4L_RT_CTX
+        Obfuscated session context token held in active shell memory to unlock 
+        the Master Vault Key and bypass password prompts across multiple runs.
+
+    BASH4LLM_OPENSSL_ACTIVE
+        Internal state flag (1 or 0) indicating whether the OpenSSL security 
+        helper extension is loaded and active.
+
+  Section 2: Paths and Isolated File System Directories
+    BASH4LLM_DIR
+        Persistent root directory for bash4llm resources and data. Defaults to 
+        "bash4llm.d" relative to the script location.
+
+    BASH4LLM_ROOT
+        Alternative path used to derive the root directory if BASH4LLM_DIR is 
+        not explicitly declared.
+
+    BASH4LLM_CORE_SCRIPT
+        Authoritative canonical path to the bash4llm core script, used by wrappers 
+        and the GUI adapter for deterministic, fail-fast resolution.
+
+    BASH4LLM_CONFIG_DIR
+        Directory storing persistent user settings (default: $BASH4LLM_DIR/config).
+
+    BASH4LLM_MODELS_DIR
+        Directory containing configured and cached models (default: $BASH4LLM_DIR/models).
+
+    BASH4LLM_TEMPLATES_DIR
+        Directory containing user template files (default: $BASH4LLM_DIR/templates).
+
+    BASH4LLM_HISTORY_DIR
+        Directory containing response history and thread logs (default: $BASH4LLM_DIR/history).
+
+    BASH4LLM_TMPDIR
+        Protected root directory for temporary script data (default:
+        $BASH4LLM_DIR/tmp). Must reside strictly inside BASH4LLM_DIR and must
+        not be a symlink or reside in forbidden shared temp roots (/tmp,
+        /var/tmp, /dev/shm, /private/tmp, /data/local/tmp, $PREFIX/tmp).
+        Note: pre-setting a readonly TMPDIR causes Core exit code 15 in the
+        dry-run sandbox (build_payload_from_vars); _run_clean_env and
+        rotate_history pass TMPDIR via env -i without mutating it in Bash.
+
+    BASH4LLM_RUN_DIR
+        Directory hosting runtime process files (default: $BASH4LLM_DIR/var/run).
+
+    BASH4LLM_LOCKS_DIR
+        Isolated directory storing lock files (default: $BASH4LLM_RUN_DIR/locks).
+
+    BASH4LLM_RATES_DIR
+        Isolated directory tracking rate-limiting transaction timestamps 
+        (default: $BASH4LLM_TMPDIR/rates).
+
+    BASH4LLM_EXTRAS_DIR
+        Active directory for accessing user extensions (default: $BASH4LLM_DIR/extras).
+
+    PROVIDERS_DIR
+        Directory containing external provider modules (default: $BASH4LLM_EXTRAS_DIR/providers).
+
+    BASH4LLM_LOCAL_EXTRAS_DIR
+        Active directory for user-managed local extensions (default: $BASH4LLM_DIR/local-extras).
+
+    LOCAL_PROVIDERS_DIR
+        Directory containing user-managed local provider modules (default: $BASH4LLM_LOCAL_EXTRAS_DIR/providers).
+
+    THREAD_CACHE_DIR
+        Directory hosting temporary thread message caches (default: $BASH4LLM_CONFIG_DIR/thread_cache).
+
+  Section 3: Resource Configuration and Synchronization
+    MODELS_FILE
+        Path of local file storing retrieved models (default: $BASH4LLM_MODELS_DIR/<provider>.txt).
+
+    MAX_MODELS
+        Numeric limit of models manageable locally (default: 200).
+
+    PROVIDER_FILE
+        Path of file persisting the active provider name.
+
+    MODELS_LOCK
+        Exclusive lock regulating updates to models files (default: $BASH4LLM_LOCKS_DIR/models.lock).
+
+    HISTORY_LOCK
+        Exclusive lock preventing corruption during history and thread operations 
+        (default: $BASH4LLM_HISTORY_DIR/history.lock).
+
+    TMP_LOCK
+        Exclusive lock regulating temporary directory allocation (default: $BASH4LLM_LOCKS_DIR/tmp.lock).
+
+    BASH4LLM_LOCK_TIMEOUT_TMP
+        Timeout in seconds to acquire temporary directory locks (default: 10).
+
+    BASH4LLM_LOCK_TIMEOUT_MODELS
+        Timeout in seconds to acquire models file locks (default: 10).
+
+    BASH4LLM_LOCK_TIMEOUT_HISTORY
+        Timeout in seconds to acquire history and thread locks (default: 10).
+
+  Section 4: History Maintenance (Rotation)
+    BASH4LLM_ROTATE_HISTORY
+        Boolean flag (1 or 0) enabling periodic history log rotation (default: 0).
+
+    BASH4LLM_HISTORY_MAX_FILES
+        Maximum threshold of files in history directory (default: 100).
+
+    BASH4LLM_HISTORY_MAX_BYTES
+        Cumulative byte limit for history files (default: 104857600, 100MB).
+
+    BASH4LLM_HISTORY_KEEP_DAYS
+        Retention limit in days for history files (default: 90 days).
+
+  Section 5: Parameters, Rate Limiting and Security Policy
+    BASH4LLM_RATE_LIMIT
+        Positive integer limit of allowed API requests per thread within a
+        sliding 30-second window (default: unlimited). Requires --thread.
+
+    BASH4LLM_HOOK_MODULE
+        Explicit opt-in vendor hook module name under extras/hooks/<name>.sh
+        executed on perform_request_once (e.g. sml-gate). No implicit hook
+        loading is ever performed.
+
+    BASH4LLM_SESSION_ENGINE / BASH4LLM_SESSION_TARGET_BYTES
+        Set BASH4LLM_SESSION_ENGINE=off to disable optional session-engine.sh;
+        set BASH4LLM_SESSION_TARGET_BYTES=<bytes> to enable byte-budget windowing.
+
+    BASH4LLM_GUI_NO_BROWSER
+        Boolean flag (1, true, yes) inhibiting automatic browser launch when
+        starting the WebApp GUI server.
+
+    BASH4LLM_MAX_INPUT_BYTES
+        Maximum allowed total byte size for -f files, stdin, JSON_INPUT, and
+        expanded templates (default: 10485760, 10 MiB).
+
+    BASH4LLM_MAX_STREAM_RAW_BYTES
+        Maximum raw SSE stream byte cap in Mode A (default: 20971520, 20 MiB).
+
+    FALLBACK_PAYLOAD / TRANSFORMED_PAYLOAD
+        Strict RFC 4648 Base64 payloads imported only from opt-in hooks
+        registered via BASH4LLM_HOOK_MODULE.
+
+    BASH4LLM_LANG
+        Active interface language setting for TUI REPL (e.g. en, it, es, fr, de).
+
+    NO_COLOR
+        Disables ANSI color output across standard output and standard error.
+
+    Note on Removed / Unset Variables:
+        - BASH4LLM_AUTH_TOKEN is explicitly unset at bootstrap (never bypasses rate limits).
+        - BASH4LLM_REQUIRE_MANIFEST_SIG is obsolete (Ed25519 verification is mandatory).
+        - BASH4LLM_IGNORE_SEC_CHECKS is intentionally ignored by validate_path_security;
+          WARN de-escalation is scoped automatically to WSL 2 Tier-2 without metadata
+          and Cygwin noacl/FAT/exFAT mounts (WSL 2 managed dirs require Tier-1 ext4/tmpfs).
+
+    ALLOW_API_CALLS
+        External transaction gate flag. If set to 0, blocks network calls.
+
+    BASH4LLM_SKIP_NETWORK
+        Inhibits network calls and forces dry-run simulated execution.
+
+    BASH4LLM_ENFORCE_NO_NETWORK_IF_QUIET
+        If set to 1, blocks external connections whenever QUIET=1 is active.
+
+    MAX_STAGE_BYTES
+        Maximum byte limit for Base64 staging (default: 10485760, 10MB).
+
+    DEBUG
+        Diagnostic flag. Set to 1 to enable verbose debugging to stderr.
+
+    BASH4LLM_LOG
+        File path for structured chronological logging.
+
+    BASH4LLM_SOURCE_ONLY
+        Development guard. Set to 1 to exit immediately after bootstrap for testing.
+
+EXIT CODES
+    The runtime adopts a set of fixed numeric exit codes:
+
+    10 (BASH4LLM_ERR_NO_API_KEY)
+        Required API key is missing from environment and Vault in non-interactive session.
+
+    11 (BASH4LLM_ERR_BAD_MODEL)
+        Selected model is invalid, unsupported, or non-textual multimodal.
+
+    12 (BASH4LLM_ERR_CURL_FAILED)
+        Network request via curl failed due to connection issues or timeouts.
+
+    13 (BASH4LLM_ERR_PARSE)
+        Response payload or configuration failed syntax parsing or validation checks.
+
+    14 (BASH4LLM_ERR_NO_PROMPT)
+        No prompt text or JSON payload was provided.
+
+    15 (BASH4LLM_ERR_TMP)
+        Unable to allocate secure temporary directory or lock acquisition failure.
+
+    16 (BASH4LLM_ERR_API)
+        Provider API rejected the request, returned HTTP error status, or yielded empty completion.
+
+    17 (BASH4LLM_ERR_SEC)
+        Security policy violation: insecure group/world writable file permissions,
+        symbolic link or multiple hard-links (nlink != 1) detected on critical
+        path, or mandatory Ed25519 signature / SHA-256 manifest verification failure.
+
+OPERATIONAL MODES
+    bash4llm implements eight main operational modes:
+
+  1. Single Request (Default)
+    Acquires prompt, resolves provider and model, validates API keys, enforces rate 
+    limiting and pre-execution hooks, executes query, and outputs response.
+
+  2. Token Streaming (--stream)
+    Establishes unbuffered connection, parses SSE line-by-line, outputs text 
+    deltas immediately, and saves aggregated JSON response.
+
+  3. Batch Processing (--batch)
+    Scans prompt file line-by-line, executing isolated API calls per prompt.
+
+  4. Interactive Chat (--chat, --tui)
+    Launches full-screen interactive TUI REPL for multi-turn conversations.
+
+  5. Interactive Provider Selection (--provider)
+    Opens interactive selection menu to choose and persist active provider.
+
+  6. Sourced Session & Shell Autocompletion (. ./bash4llm)
+    Sourcing bash4llm in an active interactive shell unlocks the Vault session 
+    in RAM ($_B4L_RT_CTX) and automatically loads bash4llm-completion.sh.
+
+  7. WebApp Graphical User Interface (--gui, --webapp)
+    Spawns the local asynchronous FastAPI/Uvicorn server via the 
+    extras/gui-py/gui-py.sh wrapper. Serves a Single Page Application (SPA) 
+    supporting persistent multi-turn thread management, file attachments (-f), 
+    real-time token streaming via Server-Sent Events (SSE), in-memory OpenSSL 
+    Vault unlocking and API key management (_B4L_RT_CTX), dynamic runtime 
+    parameter configuration, and SML Gate semantic schema validation.
+
+  8. Optional Authentication Hub (--auth, --authentication)
+    Dispatches through verified extras/auth/auth-cli.sh (mode 0600, sourced in
+    an isolated subshell with RUN_TMPDIR unset) to optional non-API-key
+    backends such as extras/auth/oauth_sts.py (OAuth 2.0 PKCE/Device and STS
+    RFC 8693/7523, stdlib only). API Key and B4LV2 Vault remain the default.
+
+INTERNAL IMPLEMENTATION DETAILS
+    This section describes core algorithms and security logics.
+
+  1. Centralized Secure Network Mediation & Secret Redaction in argv
+    All HTTP calls (synchronous, streaming, model-refresh, key-validation)
+    are routed through _exec_curl_secure inside _run_clean_env. URLs are
+    validated by _validate_provider_url (--max-redirs 0, --proto/--proto-redir
+    enforced). Authentication headers are written strictly to private 0600 temp
+    header files in RUN_TMPDIR, passed to curl via -H @"$hdr_file" (zero
+    secrets in argv / ps), and deleted immediately upon return.
+
+  2. Cryptographic Module Integrity, Manifest Verification and Read-Only Guards
+    Vendor extras are validated via validate_path_security (no symlinks, EUID
+    match, no group/world write, nlink == 1 on regular files) and verified
+    fail-closed (rc=17) against a snapshot of manifest.sha256, its mandatory
+    Ed25519 signature (.sig), and official-ed25519.pub. Sourced/read assets
+    (providers, hooks, openssl-helper.sh, session-engine.sh,
+    bash4llm-completion.sh, manual-*.txt, auth/auth-cli.sh, auth/oauth_sts.py)
+    are copied to private staging files via _safe_copy_regular_file first; exec-delegated entrypoints (tui-repl.sh,
+    gui-py.sh) are verified in-place prior to exec bash. At bootstrap end,
+    _lock_security_guards marks security/stat/P-NEUTRAL functions and probed
+    tool paths readonly.
+
+  3. Thread PII Anonymization and Locking
+    Raw thread IDs are validated first by thread_validate_id and then hashed to
+    64-hex SHA-256 via anonymize_thread_id ($SAFE_THREAD_ID; SHA-256 only).
+    History resides under $BASH4LLM_HISTORY_DIR/threads/ using flock on
+    Linux/WSL 2/Cygwin or atomic lockdir on Termux/macOS/BSD.
+
+  4. Local Sliding Window Rate Limiting
+    check_local_rate_limit tracks transaction markers per hashed thread ID
+    under $BASH4LLM_RATES_DIR/$SAFE_THREAD_ID (requires --thread). Requests
+    exceeding $BASH4LLM_RATE_LIMIT in 30 seconds fail closed with rc=17.
+
+  5. Cryptographic Key Vault Architecture (B4LV2 Encrypt-then-MAC)
+    Vault files (keys.enc, keys.rec, keys.dat) use the single-line B4LV2
+    Encrypt-then-MAC format with OpenSSL -pass fd:3 (no secrets in env or
+    argv): keys.enc and keys.rec use PBKDF2-SHA512 (220,000 iterations) +
+    AES-256-CBC + HMAC-SHA256; keys.dat derives K_mac/K_enc via RFC 2104
+    HMAC-SHA256 from the 64-hex Vault Key. Constant-length 64-hex MAC
+    verification precedes any decryption; missing PBKDF2 support fails
+    closed (rc=17). Session variable _B4L_RT_CTX holds the unlocked password
+    in shell RAM when sourced.
+
+  6. Prompt Assembly Priority Chain
+    Assembly of $CONTENT: Structured JSON ($JSON_INPUT) -> template expansion
+    ($TEMPLATE with -f/stdin/args as {{CONTENT}}) -> files via -f (+ args) ->
+    standard input ($STDIN_CONTENT + args) -> positional arguments.
+
+  7. Interactive Shell Autocompletion Engine
+    When sourced via . ./bash4llm, the runtime stages and verifies
+    extras/docs/bash4llm-completion.sh (Ed25519 + SHA-256) before sourcing,
+    registering tab-completion for CLI options, providers, models, and error
+    codes (always invoking Core with --dry-run and Vault/network disabled).
+
+  8. Asynchronous WebApp GUI Adapter Architecture and T3 Hardening
+    The Python adapter (extras/gui-py) implements an isolated asynchronous UI:
+    - Process Isolation & T3 Tempdir: validates BASH4LLM_TMPDIR inside
+      BASH4LLM_DIR (rejecting symlinks, /, /tmp, /var/tmp, /dev/shm,
+      /data/local/tmp, $PREFIX/tmp) with 0700 permissions and EUID match.
+    - Single-Instance Advisory Lock: opens gui_adapter.lock with O_NOFOLLOW
+      and fstat checks (S_ISREG, UID, nlink == 1) plus non-blocking flock/msvcrt.
+    - Loopback Auth, CSP & CSRF Protection: binds to 127.0.0.1 (19970-20069),
+      verifies single loopback Host, Origin, Sec-Fetch-Site, and constant-time
+      UTF-8 CSRF tokens, sets strict CSP (default-src 'none'), nosniff, DENY,
+      no-referrer, and Cache-Control: no-store, renders dynamic UI strictly via
+      DOM textContent (zero innerHTML), and rate-limits /api/vault/unlock.
+    - Attachment Confinement & Subprocess IPC: enforces 10 MiB / UTF-8 /
+      C0/C1/Bidi checks on uploads written with O_EXCL | O_NOFOLLOW (0600) in
+      gui_uploads/, confines -f paths strictly to gui_uploads/, validates
+      provider/model/template/thread arguments against option injection,
+      combines attachments + prompt into a private 0600 -f file, runs Core
+      with asyncio.gather (20 MiB response cap), verifies B4LV2 Vault and
+      session-engine.sh via Core Ed25519 checks (NUL-delimited stdin secrets),
+      and maps Core error codes cleanly.
+    - RAM Lifecycle & Graceful Shutdown: evicts completed jobs/queues/keys
+      from memory (TTL 2 hours, max 200 entries) and triggers clean
+      self-termination (SIGINT) after 30 minutes (1800 seconds) of idle state
+      without active clients or jobs.
+
+TROUBLESHOOTING AND DIAGNOSTICS
+    Anomalous Empty Responses (Empty Completion)
+        Detected automatically via detect_empty_edge_case when HTTP 200 is 
+        returned with zero tokens generated. Logs diagnostics and exits with code 16.
+
+    Connection Failures or Lock Timeouts
+        If exit code 15 occurs with timeout messages, verify no background 
+        instances are holding locks, or increase the values of the variables 
+        BASH4LLM_LOCK_TIMEOUT_TMP, BASH4LLM_LOCK_TIMEOUT_MODELS, and BASH4LLM_LOCK_TIMEOUT_HISTORY.
+
+AUTHORS
+    Developed and maintained by Cristian Evangelisti (opensource@cevangel.anonaddy.me).
+    Official repository: https://github.com/kamaludu/bash4llm
+
+COPYRIGHT AND LICENSE
+    Copyright (C) 2026 Cristian Evangelisti.
+    License GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>.
+    This is free software: you are free to change and redistribute it. There is NO WARRANTY.
+
+BUGS AND REPORTING
+    Report bugs and feature requests via the official issue tracker:
+    https://github.com/kamaludu/bash4llm/issues
+    
