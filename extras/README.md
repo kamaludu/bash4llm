@@ -7,6 +7,10 @@
 
 ```text
 extras/
+├── auth/                     # Optional Multi-Backend Auth Hub & OAuth/STS Backend
+│   ├── README.md
+│   ├── auth-cli.sh           # Verified Bash hub (chmod 600; sourced by ./bash4llm --auth)
+│   └── oauth_sts.py          # OAuth 2.0 / STS backend (Python >= 3.10 stdlib, chmod 600)
 ├── chat/                     # Text User Interface (TUI) REPL & Translations
 │   ├── langs/
 │   │   ├── de.properties
@@ -81,7 +85,7 @@ extras/
 <a id="sezione-italiana"></a>
 ### 🇮🇹 Sezione Italiana
 
-La cartella `extras/` ospita l'ecosistema di estensioni modulari e opzionali per **Bash4LLM⁺** (`v2.9.0.0`, dominio di fiducia `vendor`). L'architettura è rigorosamente segregata: il Core `./bash4llm` rimane un componente autonomo basato sulle sole dipendenze di sistema standard (Bash 4.0+, `printf`, `stat`/`gnustat`/`gstat` e 30 utilità POSIX/core quali `jq`, `curl`, `awk`, `sed`), mentre gli *extras* estendono le capacità operative integrando dipendenze opzionali e circoscritte (*soft dependencies* come OpenSSL >= 1.1.1/3+ con `-rawin`/PBKDF2 o Python >= 3.10). I moduli personalizzati non firmati dall'utente risiedono invece nel dominio separato `bash4llm.d/local-extras/` (`--provider local:<nome>`).
+La cartella `extras/` ospita l'ecosistema di estensioni modulari e opzionali per **Bash4LLM⁺** (`v2.9.0.0`, dominio di fiducia `vendor`). L'architettura è rigorosamente segregata: il Core `./bash4llm` rimane un componente autonomo basato sulle sole dipendenze di sistema standard (Bash 4.2+, `printf`, `stat`/`gnustat`/`gstat` e 31 utilità POSIX/core quali `jq`, `curl`, `awk`, `sed`, `env`), mentre gli *extras* estendono le capacità operative integrando dipendenze opzionali e circoscritte (*soft dependencies* come OpenSSL >= 1.1.1/3+ con `-rawin`/PBKDF2 o Python >= 3.10). I moduli personalizzati non firmati dall'utente risiedono invece nel dominio separato `bash4llm.d/local-extras/` (`--provider local:<nome>`).
 
 Tutti i componenti in `extras/` operano in conformità a quattro invarianti architetturali primarie:
 1. **Zero-Eval**: Nessun uso del comando dinamico `eval` sui flussi di input, payload o risposte generate.
@@ -95,6 +99,7 @@ Tutti i componenti in `extras/` operano in conformità a quattro invarianti arch
 
 ```text
 extras/
+├── auth/          # Helper opzionale OAuth/STS multi-provider (Python >= 3.10 solo stdlib)
 ├── chat/          # Interfaccia REPL a schermo intero (TUI nativa Bash)
 ├── docs/          # Autocompletamento shell Bash e documentazione tecnica
 ├── gui-py/        # WebApp GUI locale basata su FastAPI / Python 3.10+
@@ -145,11 +150,16 @@ extras/
 ### 6. Autocompletamento e Documentazione (`extras/docs/`)
 * **Shell Completion Module (`bash4llm-completion.sh`)**
   * **Attivazione:** Sourcing diretto (`source extras/docs/bash4llm-completion.sh`) oppure sourcing del Core (`. ./bash4llm`), che carica lo script solo dopo copia di staging in `BASH4LLM_TMPDIR` e verifica obbligatoria Ed25519 + SHA-256.
-  * **Caratteristiche:** Autocompletamento contestuale nativo per Bash 4.0+ per le 69 opzioni/alias CLI in `opts=()` del Core (escluso `--` e le forme `=`), modelli locali per provider attivo e codici di errore diagnostici.
+  * **Caratteristiche:** Autocompletamento contestuale nativo per Bash 4.0+ per le 71 opzioni/alias CLI in `opts=()` del Core (inclusi `--auth` e `--authentication`, escluso `--` e le forme `=`), modelli locali per provider attivo e codici di errore diagnostici *(previo aggiornamento di `bash4llm-completion.sh`)*.
 * **Guide e Manuali:**
   * `help.txt` (`./bash4llm -h` / `--help`)
   * `manual-en.txt` (`./bash4llm --man`) e `manual-it.txt` (`./bash4llm --man-it`) — verificati via Ed25519 + SHA-256 su staging copy prima della paginazione (`less` con `LESSSECURE=1` in `_run_clean_env` su TTY, fallback a `cat`; `rc=15` se file assente, nessun fallback tra lingue)
   * `core-notes.sh` (consultato in sola lettura tramite AWK Zero-Eval da `--check-config` ed `--explain-error`)
+
+### 7. Hub e Backend di Autenticazione Opzionali (`extras/auth/`)
+* **Invocazione Core:** `./bash4llm --auth` (alias `--authentication`), con `0` argomenti apre il selettore interattivo su TTY.
+* **File:** `auth-cli.sh` (hub Bash `chmod 600`, caricato in subshell isolata dal Core) e `oauth_sts.py` (`chmod 600`, Python >= 3.10 solo *stdlib*, zero pacchetti `pip`; invocabile anche standalone con `python3 -I -B`). Entrambi verificati su copia di staging tramite Ed25519 + SHA-256 ad ogni chiamata via `--auth`.
+* **Caratteristiche:** Meccanismo aggiuntivo e non sostitutivo di API Key e `B4LV2` (che restano il default prioritario del Core). Supporta `status`, `list-backends`, `wizard`, `defaults {show,clear}` (file `config/auth-defaults.json` `0600` per soli metadati pubblici: `client_id`, `scope`, `redirect_uri`), `--out-auto` (`b4l-cred-*.tmp` in `BASH4LLM_TMPDIR`, persistente dopo l'uscita del Core finché non viene rimosso), `--tmpdir`/`--bash4llm-dir`, `openrouter-pkce` (`static_api_key`), `huggingface-pkce`/`huggingface-device` (BYO `client_id`, `ephemeral-only`), `openrouter-wif`/`huggingface-tp` (`RFC 8693`), profili generici separati `generic-rfc8693`/`generic-rfc7523` (`--allow-custom-endpoint` obbligatorio) e revoca `RFC 7009`. Nessun pinning della chiave pubblica nel Core: verificare `official-ed25519.pub` *out-of-band* (vedi `SECURITY.md` § 4).
 
 ---
 
@@ -177,7 +187,7 @@ Nel Core `v2.9.0.0`, l'integrità di `extras/` richiede obbligatoriamente **entr
 <a id="english-section"></a>
 ### 🇬🇧 English Section
 
-The `extras/` directory hosts the modular, optional extension ecosystem for **Bash4LLM⁺** (`v2.9.0.0`, `vendor` trust domain). The architecture follows a strict segregation model: the Core `./bash4llm` executable relies strictly on standard system tools (Bash 4.0+, `printf`, `stat`/`gnustat`/`gstat`, and 30 POSIX/core utilities including `jq`, `curl`, `awk`, `sed`), while the *extras* introduce targeted, opt-in enhancements (*soft dependencies* such as OpenSSL >= 1.1.1/3+ with `-rawin`/PBKDF2 or Python >= 3.10). User-managed unsigned modules belong in the separate `bash4llm.d/local-extras/` domain (`--provider local:<name>`).
+The `extras/` directory hosts the modular, optional extension ecosystem for **Bash4LLM⁺** (`v2.9.0.0`, `vendor` trust domain). The architecture follows a strict segregation model: the Core `./bash4llm` executable relies strictly on standard system tools (Bash 4.2+, `printf`, `stat`/`gnustat`/`gstat`, and 31 POSIX/core utilities including `jq`, `curl`, `awk`, `sed`, `env`), while the *extras* introduce targeted, opt-in enhancements (*soft dependencies* such as OpenSSL >= 1.1.1/3+ with `-rawin`/PBKDF2 or Python >= 3.10). User-managed unsigned modules belong in the separate `bash4llm.d/local-extras/` domain (`--provider local:<name>`).
 
 All components residing in `extras/` strictly adhere to four primary architectural invariants:
 1. **Zero-Eval**: Zero usage of dynamic `eval` commands on inputs, payload construction, or generated outputs.
@@ -191,6 +201,7 @@ All components residing in `extras/` strictly adhere to four primary architectur
 
 ```text
 extras/
+├── auth/          # Optional multi-provider OAuth/STS helper (Python >= 3.10 stdlib only)
 ├── chat/          # Full-screen REPL interface (Native Bash TUI)
 ├── docs/          # Shell completion and core architectural documentation
 ├── gui-py/        # Local WebApp GUI powered by FastAPI / Python 3.10+
@@ -241,11 +252,16 @@ extras/
 ### 6. Autocompletion & Documentation (`extras/docs/`)
 * **Native Shell Completion (`bash4llm-completion.sh`)**
   * **Activation:** Direct source (`source extras/docs/bash4llm-completion.sh`) or core sourcing (`. ./bash4llm`), which stages the script into `BASH4LLM_TMPDIR` and verifies its Ed25519 signature and SHA-256 digest before sourcing.
-  * **Features:** Contextual autocompletion for Bash 4.0+ covering the 69 Core CLI options/aliases in `opts=()` (excluding `--` and `=` forms), cached local provider models, and diagnostic error codes.
+  * **Features:** Contextual autocompletion for Bash 4.0+ covering the 71 Core CLI options/aliases in `opts=()` (including `--auth` and `--authentication`, excluding `--` and `=` forms), cached local provider models, and diagnostic error codes *(after updating `bash4llm-completion.sh`)*.
 * **Technical Manuals:**
   * `help.txt` (`./bash4llm -h` / `--help`)
   * `manual-en.txt` (`./bash4llm --man`) and `manual-it.txt` (`./bash4llm --man-it`) — verified via Ed25519 + SHA-256 on a staging copy before display (`less` with `LESSSECURE=1` inside `_run_clean_env` on TTY, fallback to `cat`; explicit `rc=15` if missing, no cross-language fallback)
   * `core-notes.sh` (parsed read-only via Zero-Eval AWK by `--check-config` and `--explain-error`)
+
+### 7. Optional Authentication Hub & Backend (`extras/auth/`)
+* **Core Invocation:** `./bash4llm --auth` (alias `--authentication`); with zero arguments opens an interactive selector on a TTY.
+* **Files:** `auth-cli.sh` (Bash hub, `chmod 600`, sourced in Core's isolated subshell) and `oauth_sts.py` (`chmod 600`, Python >= 3.10 stdlib only, zero `pip` packages; also runnable standalone via `python3 -I -B`). Both are staged and verified via Ed25519 + SHA-256 on every `--auth` invocation.
+* **Features:** Additive, non-replacement complement to API keys and `B4LV2` (which remain the Core default and take priority). Provides `status`, `list-backends`, `wizard`, `defaults {show,clear}` (`config/auth-defaults.json`, mode `0600`, public metadata only: `client_id`, `scope`, `redirect_uri`), `--out-auto` (`b4l-cred-*.tmp` inside `BASH4LLM_TMPDIR`, preserved after Core exit until removed), `--tmpdir`/`--bash4llm-dir`, `openrouter-pkce` (`static_api_key`), `huggingface-pkce`/`huggingface-device` (BYO `client_id`, ephemeral-only), `openrouter-wif`/`huggingface-tp` (`RFC 8693`), separated `generic-rfc8693`/`generic-rfc7523` profiles (`--allow-custom-endpoint` required), and `RFC 7009` revocation. No public key pinning in Core: verify `official-ed25519.pub` out-of-band (see `SECURITY.md` § 4).
 
 ---
 

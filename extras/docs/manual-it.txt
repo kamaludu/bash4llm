@@ -14,6 +14,7 @@ SINOSSI
     bash4llm --chat [OPZIONI]
     bash4llm --gui [OPZIONI]
     bash4llm --vault
+    bash4llm --auth [COMANDO] [OPZIONI]
     bash4llm --man | --man-it
 
 DESCRIZIONE
@@ -42,15 +43,15 @@ REQUISITI DI SISTEMA E INSTALLAZIONE PACCHETTI
         testato sullo specifico sistema operativo host.
 
     Ambienti esclusi:
-        Bash < 4.0 (incluso /bin/bash 3.2 su macOS), shell non-Bash (sh/zsh/
+        Bash < 4.2 (incluso /bin/bash 3.2 su macOS), shell non-Bash (sh/zsh/
         dash/fish) ed ambienti MSYS2 / MinGW / Git Bash su Windows (rifiutati
         esplicitamente con rc=15; usare WSL 2 o Cygwin).
 
     Requisiti Core (verificati al boot):
-        - bash >= 4.0, builtin di shell printf
+        - bash >= 4.2, builtin di shell printf
         - stat (con fallback gnustat/gstat; dialetto GNU o BSD con supporto
           nlink %h/%l; probe lstat sui symlink saltato solo se ln è assente)
-        - 30 utility di base in PATH: bash jq curl mktemp base64 find awk sed
+        - 31 utility di base in PATH: bash jq curl mktemp base64 find awk sed
           grep tr sort head wc tee date mv chmod cp rm cat basename dirname id
           mkdir touch sleep uname cut tail fold
         - jq >= 1.6 con --rawfile (raccomandato >= 1.8.2 per CVE-2026-49839),
@@ -68,6 +69,8 @@ REQUISITI DI SISTEMA E INSTALLAZIONE PACCHETTI
         - OpenSSL: la verifica Ed25519 del manifest richiede `pkeyutl -rawin`
           (OpenSSL >= 1.1.1 / 3.x o eopenssl); il Vault B4LV2 richiede
           primitive PBKDF2 (`enc -aes-256-cbc -pbkdf2`) e HMAC-SHA256.
+        - Python >= 3.10 (solo stdlib): backend opzionale OAuth 2.0 / STS
+          (extras/auth/oauth_sts.py) invocato tramite --auth / --authentication.
 
     Installazione pacchetti Core per sistema operativo:
         Debian / Ubuntu (incl. WSL 2 ext4):
@@ -83,7 +86,7 @@ REQUISITI DI SISTEMA E INSTALLAZIONE PACCHETTI
         macOS (Homebrew prima di /bin in PATH):
             brew install bash jq curl openssl@3
             (Assicurarsi che la directory bin di Homebrew preceda /bin in PATH
-             così da risolvere bash >= 4.0 e OpenSSL 3 con -rawin.)
+             così da risolvere bash >= 4.2 e OpenSSL 3 con -rawin.)
 
         Cygwin (Cygwin Setup):
             Installare: bash coreutils findutils gawk sed grep curl jq
@@ -308,8 +311,8 @@ OPZIONI
         registra un riepilogo redatto del payload (_redact_payload_summary; mai
         prompt grezzi o segreti). Non può essere combinato con --validate-sml,
         --validate-regex, comandi persistenti (--set-default, --init-thread,
-        --delete-thread, --rename-thread, --install-extras), --vault oppure
-        --provider interattivo (rc=15).
+        --delete-thread, --rename-thread, --install-extras), --vault,
+        --auth/--authentication oppure --provider interattivo (rc=15).
 
   Sezione 6: Selezione Moduli, Sicurezza e Installazione
     --provider [NAME], --providers [NAME]
@@ -326,6 +329,19 @@ OPZIONI
         API, cambio Master Password con rollback, recupero di emergenza e
         cancellazione best-effort. Fallisce in modo chiuso (rc=17) se manca
         OpenSSL PBKDF2.
+
+    --auth [COMANDO], --authentication [COMANDO]
+        Mette in staging e verifica (Ed25519 obbligatoria + SHA-256) l'hub
+        opzionale extras/auth/auth-cli.sh (modo 0600, caricato in subshell
+        isolata del Core con RUN_TMPDIR rimossa così i file di output restano
+        in BASH4LLM_TMPDIR). L'API Key (Vault B4LV2 > env > prompt TTY cieco)
+        resta il default del Core. Senza argomenti apre il selettore interattivo
+        su TTY. Espone status, list-backends, oauth <cmd> e le scorciatoie
+        (wizard, defaults, login, exchange, revoke, list-profiles, describe,
+        self-check) verso extras/auth/oauth_sts.py (Python >= 3.10 solo stdlib;
+        token effimeri esclusi dal Vault, refresh_token scartati;
+        config/auth-defaults.json salva solo metadati pubblici). Incompatibile
+        con --dry-run (rc=15).
 
     --install-extras [SOURCE], --install-extra [SOURCE]
     --install-extras=SOURCE, --install-extra=SOURCE
@@ -467,7 +483,9 @@ VARIABILI D'AMBIENTE
 
     BASH4LLM_REQUIRE_VAULT
         Impostare a 1 per imporre la politica Vault obbligatoria, rifiutando
-        qualsiasi chiave API non caricata dal Vault cifrato.
+        qualsiasi chiave API non caricata dal Vault cifrato. Preservata in
+        _run_clean_env() anche verso --auth/--authentication, dove blocca in
+        modo fail-closed (rc=17) i token effimeri non-Vault senza bypass env.
 
     BASH4LLM_API_URL / BASH4LLM_PROVIDER_URL
         Sovrascrivono l'URL dell'endpoint API del provider attivo (altrimenti
@@ -522,7 +540,9 @@ VARIABILI D'AMBIENTE
         $BASH4LLM_DIR/tmp). Deve risiedere strettamente dentro BASH4LLM_DIR e
         non può essere un symlink né trovarsi in root temporanee condivise
         vietate (/tmp, /var/tmp, /dev/shm, /private/tmp, /data/local/tmp,
-        $PREFIX/tmp). Nota: un TMPDIR preimpostato readonly provoca rc=15.
+        $PREFIX/tmp). Nota: un TMPDIR preimpostato readonly provoca rc=15
+        nella sandbox dry-run (build_payload_from_vars); _run_clean_env e
+        rotate_history passano TMPDIR tramite env -i senza modificarlo in Bash.
 
     BASH4LLM_RUN_DIR
         Directory dei file di processo runtime (predefinita:
@@ -631,10 +651,6 @@ VARIABILI D'AMBIENTE
     BASH4LLM_LANG
         Lingua attiva dell'interfaccia per il TUI REPL (es. en, it, es, fr, de).
 
-    BASH4LLM_SIG_HASH
-        Controlla l'inclusione del digest SHA-256 in getfile_signature
-        (predefinito: 1).
-
     NO_COLOR
         Disabilita i colori ANSI su standard output e standard error.
 
@@ -704,7 +720,7 @@ CODICI DI USCITA
         del manifest fallita.
 
 MODALITÀ OPERATIVE
-    bash4llm implementa sette modalità operative principali:
+    bash4llm implementa otto modalità operative principali:
 
   1. Richiesta Singola (Predefinita)
     Acquisisce il prompt, risolve provider e modello, verifica chiavi API,
@@ -736,6 +752,13 @@ MODALITÀ OPERATIVE
     sblocco e gestione del Vault B4LV2 in memoria (_B4L_RT_CTX), parametri di
     runtime configurabili e validazione SML Gate.
 
+  8. Hub Opzionale di Autenticazione (--auth, --authentication)
+    Inoltra tramite l'hub verificato extras/auth/auth-cli.sh (modo 0600,
+    caricato in subshell isolata con RUN_TMPDIR rimossa) verso backend
+    opzionali oltre alle API Key, come extras/auth/oauth_sts.py (OAuth 2.0
+    PKCE/Device e STS RFC 8693/7523, solo stdlib). API Key e Vault B4LV2
+    restano il default prioritario.
+
 DETTAGLI DI IMPLEMENTAZIONE INTERNI
     Questa sezione descrive gli algoritmi centrali e le logiche di sicurezza.
 
@@ -752,9 +775,10 @@ DETTAGLI DI IMPLEMENTAZIONE INTERNI
     symlink, proprietario EUID, nessuna scrittura gruppo/altri, nlink == 1 su
     file regolari) e verificati in modalità fail-closed (rc=17) contro uno
     snapshot di manifest.sha256, della firma Ed25519 obbligatoria (.sig) e di
-    official-ed25519.pub. I moduli caricati/letti (provider, hook,
-    openssl-helper.sh, session-engine.sh, bash4llm-completion.sh, manual-*.txt)
-    vengono prima copiati in staging privato con _safe_copy_regular_file; gli
+    official-ed25519.pub. I moduli caricati/letti (provider, hook, openssl-helper.sh,
+    session-engine.sh, bash4llm-completion.sh, manual-*.txt, auth/auth-cli.sh,
+    auth/oauth_sts.py) vengono prima copiati in staging privato con
+    _safe_copy_regular_file; gli
     entrypoint delegati via exec bash (tui-repl.sh, gui-py.sh) vengono
     verificati in-place. Al termine del bootstrap, _lock_security_guards blocca
     come readonly le funzioni critiche di sicurezza/stat/P-NEUTRAL e i percorsi

@@ -17,7 +17,11 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
   set -euo pipefail
 fi
 
-# Idempotent declaration of the expected SML schema version
+# Enforce expected SML schema version (refuse ambient overrides)
+if [ -n "${SML_SCHEMA_VERSION:-}" ] && [ "$SML_SCHEMA_VERSION" != "2.0" ]; then
+  printf 'sml-gate: ERROR: unsupported SML_SCHEMA_VERSION override: %s\n' "$SML_SCHEMA_VERSION" >&2
+  if [ "${BASH_SOURCE[0]}" = "$0" ]; then exit 17; else return 17; fi
+fi
 if [ -z "${SML_SCHEMA_VERSION:-}" ]; then
   readonly SML_SCHEMA_VERSION="2.0"
 fi
@@ -31,8 +35,8 @@ _sml_validate_policy_env() {
   local v=""
   if [ -n "${BASH4LLM_SML_GATE_RATE_LIMIT:-}" ]; then
     v="$BASH4LLM_SML_GATE_RATE_LIMIT"
-    if [ "$v" != "unlimited" ] && [[ ! "$v" =~ ^[1-9][0-9]*$ ]]; then
-      _sml_log_err "invalid BASH4LLM_SML_GATE_RATE_LIMIT: $v"
+    if [ "$v" != "unlimited" ] && { [[ ! "$v" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$((10#$v))" -gt 10000 ]; }; then
+      _sml_log_err "invalid BASH4LLM_SML_GATE_RATE_LIMIT (expected 1..10000 or unlimited): $v"
       return 17
     fi
   fi
@@ -69,6 +73,16 @@ _sml_validate_policy_env() {
         return 17
         ;;
     esac
+    local awk_chk=""
+    awk_chk="$(type -P awk 2>/dev/null || true)"
+    if [ -z "$awk_chk" ]; then
+      _sml_log_err "awk unavailable to validate BASH4LLM_SML_BLOCK_TRANSITIONS"
+      return 17
+    fi
+    if ! B4L_SML_BLOCK_TR="$BASH4LLM_SML_BLOCK_TRANSITIONS" LC_ALL=C "$awk_chk" 'BEGIN { if ("" ~ ENVIRON["B4L_SML_BLOCK_TR"]) {} }' >/dev/null 2>&1; then
+      _sml_log_err "invalid regex in BASH4LLM_SML_BLOCK_TRANSITIONS"
+      return 17
+    fi
   fi
   return 0
 }
@@ -248,6 +262,21 @@ function has_bearer(s,   rest, mstart, mlen, bpos, blen, ok) {
   return 0
 }
 
+function has_basic(s,   rest, mstart, mlen, bpos, blen, ok) {
+  rest = s
+  while (match(rest, /[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn][ \t]*:[ \t]*[Bb][Aa][Ss][Ii][Cc][ \t]+/)) {
+    mstart = RSTART; mlen = RLENGTH; ok = 1
+    if (mstart > 1 && is_ident(substr(rest, mstart - 1, 1))) ok = 0
+    bpos = mstart + mlen; blen = 0
+    if (ok && substr(rest, bpos, 9) != "[REDACTED") {
+      while (bpos + blen <= length(rest) && substr(rest, bpos + blen, 1) ~ /^[A-Za-z0-9+\/=_-]$/) blen++
+      if (blen >= 8) return 1
+    }
+    rest = substr(rest, mstart + mlen)
+  }
+  return 0
+}
+
 function has_url_secret(s,   rest, mstart, mlen, apos, n, i, ch, colon_pos, at_pos, user, pass) {
   rest = s
   while (match(rest, /[Hh][Tt][Tt][Pp][Ss]?:\/\//)) {
@@ -263,6 +292,9 @@ function has_url_secret(s,   rest, mstart, mlen, apos, n, i, ch, colon_pos, at_p
       user = substr(rest, apos, colon_pos - apos)
       pass = substr(rest, colon_pos + 1, at_pos - colon_pos - 1)
       if (length(user) > 0 && length(pass) > 0 && substr(pass, 1, 9) != "[REDACTED") return 1
+    } else if (at_pos > apos && colon_pos == 0) {
+      user = substr(rest, apos, at_pos - apos)
+      if (length(user) >= 12 && substr(user, 1, 9) != "[REDACTED") return 1
     }
     rest = substr(rest, mstart + mlen)
   }
@@ -271,14 +303,15 @@ function has_url_secret(s,   rest, mstart, mlen, apos, n, i, ch, colon_pos, at_p
 
 function is_secret_kv_name(name,   low) {
   low = tolower(name)
-  if (low ~ /^(api_key|apikey|secret|secret_key|access_key|auth_token|access_token|refresh_token|bearer_token|client_secret|private_key|password|passwd|token)$/) return 1
-  if (low ~ /_(api_key|apikey|secret_key|access_key|auth_token|access_token|refresh_token|bearer_token|session_token|oauth_token|private_key|password|passwd|secret)$/) return 1
+  gsub(/-/, "_", low)
+  if (low ~ /^(api_key|apikey|secret|secret_key|access_key|auth_token|access_token|refresh_token|bearer_token|client_secret|private_key|password|passwd|token|subject_token|id_token|device_code|code_verifier)$/) return 1
+  if (low ~ /_(api_key|apikey|secret_key|access_key|auth_token|access_token|refresh_token|bearer_token|session_token|oauth_token|private_key|password|passwd|secret|subject_token|id_token|device_code|code_verifier)$/) return 1
   return 0
 }
 
 function has_kv_secret(s,   rest, mstart, mlen, ident, pos, n, qv, vstart, vend, val, ch) {
   rest = s
-  while (match(rest, /[A-Za-z_][A-Za-z0-9_]*/)) {
+  while (match(rest, /[A-Za-z_][A-Za-z0-9_-]*/)) {
     mstart = RSTART; mlen = RLENGTH
     ident = substr(rest, mstart, mlen)
     if (!is_secret_kv_name(ident)) {
@@ -299,8 +332,12 @@ function has_kv_secret(s,   rest, mstart, mlen, ident, pos, n, qv, vstart, vend,
     vstart = pos; vend = pos
     while (vend <= n) {
       ch = substr(rest, vend, 1)
-      if (qv != "") { if (ch == qv) break }
-      else { if (ch == sq || ch == "]" || ch ~ /^[ \t",;)}]$/) break }
+      if (qv != "") {
+        if (ch == "\\" && vend < n) { vend += 2; continue }
+        if (ch == qv) break
+      } else {
+        if (ch == sq || ch == "]" || ch == "\r" || ch ~ /^[ \t",;)}]$/) break
+      }
       vend++
     }
     val = substr(rest, vstart, vend - vstart)
@@ -328,6 +365,7 @@ function line_has_secret(s) {
   if (has_prefixed_secret(s, "[rs]k_(live|test)_", "[0-9A-Za-z]", 16, 0)) return 1
   if (has_jwt(s)) return 1
   if (has_bearer(s)) return 1
+  if (has_basic(s)) return 1
   if (has_url_secret(s)) return 1
   if (has_kv_secret(s)) return 1
   return 0
@@ -351,6 +389,7 @@ function is_extra_invisible(cp) {
 
 function on_cp(cp, s) {
   if (cp == 13) {
+    if (!norm_crlf) { bad_cr = 1; fail_code = 13; fail_msg = "CR rejected when BASH4LLM_SML_NORMALIZE_CRLF=0"; exit 13 }
     if (pending_cr) { bad_cr = 1; fail_code = 13; fail_msg = "duplicate or mid-line CR"; exit 13 }
     pending_cr = 1
     return
@@ -415,6 +454,7 @@ function trim_ws(s) {
 
 BEGIN {
   sq = sprintf("%c", 39)
+  block_tr = ENVIRON["B4L_SML_BLOCK_TR"]
   u_need = 0; u_len = 0; u_b0 = 0; u_cp = 0; u_buf = ""; qlen = 0
   cur_line = ""; pending_cr = 0; num_lines = 0; fail_code = 0; fail_msg = ""
   b64s = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
@@ -570,7 +610,7 @@ END {
   for (i = 1; i <= tr_count; i++) {
     tl = trim_ws(tr_lines[i])
     if (tl == "") continue
-    if (fail_on_halt && tl ~ /^(NO-GO|BLOCK|ESCALATE|ABORT|HALT|UNKNOWN_UNDER_SPECIFIED)([ \t:.!]|$)/) {
+    if (fail_on_halt && tolower(tl) ~ /^(no-go|block|escalate|abort|halt|unknown_under_specified)([ \t:.!]|$)/) {
       printf "sml-gate: ERROR: semantic gate blocked halt/escalation PROPOSED_TRANSITION (%s)\n", ev_val > "/dev/stderr"
       exit 17
     }
@@ -601,15 +641,15 @@ END {
       else
         exit 17
       fi
-    ) | LC_ALL=C "$awk_bin" \
+    ) | B4L_SML_BLOCK_TR="$block_tr" LC_ALL=C "$awk_bin" \
         -v ver="$SML_SCHEMA_VERSION" \
         -v check_secrets="$check_secrets" \
         -v check_invis="$check_invis" \
         -v unwrap_fences="$unwrap_fences" \
+        -v norm_crlf="$norm_crlf" \
         -v fail_on_halt="$fail_on_halt" \
         -v allow_ev="$allow_ev" \
         -v deny_ev="$deny_ev" \
-        -v block_tr="$block_tr" \
         -v gate_log="$gate_log" \
         "$_awk_gate"; then
       ps_out=("${PIPESTATUS[@]}")
@@ -617,6 +657,8 @@ END {
     else
       ps_out=("${PIPESTATUS[@]}")
       [ "${#ps_out[@]}" -eq 2 ] || exit 17
+      # Preserve awk exit 13/17 when early exit triggers SIGPIPE upstream
+      if [ "${ps_out[1]:-1}" -eq 13 ] || [ "${ps_out[1]:-1}" -eq 17 ]; then exit "${ps_out[1]}"; fi
       if [ "${ps_out[0]:-1}" -ne 0 ]; then exit "${ps_out[0]}"; fi
       exit "${ps_out[1]:-17}"
     fi
@@ -628,9 +670,7 @@ END {
 
   norm_text="${norm_out%X}"
   local raw_cmp="$raw_text"
-  if [ "$norm_crlf" = "1" ]; then
-    raw_cmp="${raw_cmp%$'\012'}"
-  fi
+  raw_cmp="${raw_cmp%$'\012'}"
   if [ "$norm_text" != "$raw_cmp" ]; then
     local b64_transformed=""
     if ! b64_transformed="$(printf '%s' "$norm_text" | _sml_encode_b64)"; then

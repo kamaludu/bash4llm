@@ -159,9 +159,6 @@ _VAULT_FILE="${_B4L_CFG_DIR%/}/keys.enc"       # Encrypted Vault Key (using Mast
 _VAULT_REC_FILE="${_B4L_CFG_DIR%/}/keys.rec"   # Encrypted Vault Key (using Recovery Key)
 _VAULT_DAT_FILE="${_B4L_CFG_DIR%/}/keys.dat"   # Encrypted JSON API Keys Payload (using Vault Key)
 
-# Explicitly declare global array to prevent nounset (set -u) warnings
-declare -a _VAULT_OPTS=()
-
 # -----------------------------------------------------------------------------
 # Fail-safe fallbacks for core shell helpers to ensure independent solidity
 # -----------------------------------------------------------------------------
@@ -296,7 +293,8 @@ if ! type read_secure_input >/dev/null 2>&1; then
       unset -f _rsi_cleanup 2>/dev/null || true
     }
 
-    trap '_rsi_cleanup; printf "\012" >&2; return 1' INT TERM
+    trap '_rsi_cleanup; printf "\012" >&2; return 130' INT
+    trap '_rsi_cleanup; printf "\012" >&2; return 143' TERM
 
     # Disable echo ON /dev/tty BEFORE displaying prompt
     if [ "$_is_tty" -eq 1 ]; then
@@ -371,31 +369,61 @@ _vault_read_password() {
   read_secure_input "$_var_name" "$_prompt" "$_min_len" "$_allow_verify" "$_preserve_ws"
 }
 
-# Populate global array _VAULT_OPTS for B4LV2 (zero env:, zero legacy CBC fallback, fd:3)
-_vault_set_opts() {
-  local mode="${1:-encrypt}"
-  local role="${2:-enc}"
-
-  if [ "${_BASH4LLM_VAULT_PBKDF2:-0}" -ne 1 ]; then
-    _VAULT_OPTS=()
-    return 1
-  fi
-
-  _VAULT_OPTS=( -aes-256-cbc )
-  if [ "$mode" = "decrypt" ]; then
-    _VAULT_OPTS+=( -d )
-  fi
-
-  case "$role" in
-    enc|rec) _VAULT_OPTS+=( -md sha512 -pbkdf2 -iter 220000 ) ;;
-    dat)     _VAULT_OPTS+=( -md sha256 -pbkdf2 -iter 1 ) ;;
-    *)
-      _VAULT_OPTS=()
-      return 1
-      ;;
-  esac
-
-  _VAULT_OPTS+=( -salt -pass fd:3 )
+# RFC 2104 HMAC-SHA256 in pure Bash/OpenSSL (zero temp files, zero key in argv)
+# Usage: _b4lv2_hmac <openssl_bin> <64_hex_key> <message>
+_b4lv2_hmac() {
+  local _ossl="${1:-}" _khex="${2:-}" _msg="${3-}"
+  local _ipad="" _opad="" _in_oct="" _t="" _i=0 _b=0 _ib=0 _ob=0
+  local _in_raw="" _in_hex="" _out_raw="" _out_hex=""
+  local -a _ps=()
+  _khex="${_khex,,}"
+  [ -n "$_ossl" ] && [ -x "$_ossl" ] && [ ! -d "$_ossl" ] || return 1
+  [[ "$_khex" =~ ^[0-9a-f]{64}$ ]] || return 1
+  for ((_i = 0; _i < 32; _i++)); do
+    _b=$((16#${_khex:$((_i * 2)):2}))
+    _ib=$((_b ^ 0x36))
+    _ob=$((_b ^ 0x5c))
+    printf -v _t '\\0%03o' "$_ib"
+    _ipad+="$_t"
+    printf -v _t '\\0%03o' "$_ob"
+    _opad+="$_t"
+  done
+  for ((_i = 32; _i < 64; _i++)); do
+    _ipad+='\0066'
+    _opad+='\0134'
+  done
+  _in_raw="$(
+    if { printf '%b' "$_ipad" && printf '%s' "$_msg"; } | LC_ALL=C "$_ossl" dgst -sha256 -r 2>/dev/null; then
+      _ps=("${PIPESTATUS[@]}")
+    else
+      _ps=("${PIPESTATUS[@]}")
+    fi
+    [ "${#_ps[@]}" -eq 2 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ]
+  )" || return 1
+  _in_raw="${_in_raw%%$'\n'*}"
+  _in_raw="${_in_raw%$'\r'}"
+  _in_hex="${_in_raw%%[[:space:]]*}"
+  _in_hex="${_in_hex,,}"
+  [[ "$_in_hex" =~ ^[0-9a-f]{64}$ ]] || return 1
+  for ((_i = 0; _i < 32; _i++)); do
+    _b=$((16#${_in_hex:$((_i * 2)):2}))
+    printf -v _t '\\0%03o' "$_b"
+    _in_oct+="$_t"
+  done
+  _out_raw="$(
+    if { printf '%b' "$_opad" && printf '%b' "$_in_oct"; } | LC_ALL=C "$_ossl" dgst -sha256 -r 2>/dev/null; then
+      _ps=("${PIPESTATUS[@]}")
+    else
+      _ps=("${PIPESTATUS[@]}")
+    fi
+    [ "${#_ps[@]}" -eq 2 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ]
+  )" || return 1
+  _out_raw="${_out_raw%%$'\n'*}"
+  _out_raw="${_out_raw%$'\r'}"
+  _out_hex="${_out_raw%%[[:space:]]*}"
+  _out_hex="${_out_hex,,}"
+  [[ "$_out_hex" =~ ^[0-9a-f]{64}$ ]] || return 1
+  printf '%s' "$_out_hex"
   return 0
 }
 
@@ -464,7 +492,7 @@ _vault_encrypt_to_file() {
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
   if [ ! -d "$dest_dir" ]; then
-    safe_mkdir "$dest_dir" 700 || return 1
+    safe_mkdir "$dest_dir" 700 || return $?
   fi
   [ -w "$dest_dir" ] || return 1
 
@@ -488,60 +516,6 @@ _vault_encrypt_to_file() {
     fi
     unset BASH4LLM_VAULT_PASS 2>/dev/null || true
 
-    # RFC 2104 HMAC-SHA256 in pure Bash/OpenSSL (zero temp files, zero key in argv)
-    _b4lv2_hmac() {
-      local _khex="${1,,}" _msg="${2-}" _ipad="" _opad="" _in_oct="" _t="" _i=0 _b=0 _ib=0 _ob=0
-      local _in_raw="" _in_hex="" _out_raw="" _out_hex=""
-      local -a _ps=()
-      [[ "$_khex" =~ ^[0-9a-f]{64}$ ]] || return 1
-      for ((_i = 0; _i < 32; _i++)); do
-        _b=$((16#${_khex:$((_i * 2)):2}))
-        _ib=$((_b ^ 0x36))
-        _ob=$((_b ^ 0x5c))
-        printf -v _t '\\0%03o' "$_ib"
-        _ipad+="$_t"
-        printf -v _t '\\0%03o' "$_ob"
-        _opad+="$_t"
-      done
-      for ((_i = 32; _i < 64; _i++)); do
-        _ipad+='\0066'
-        _opad+='\0134'
-      done
-      _in_raw="$(
-        if { printf '%b' "$_ipad" && printf '%s' "$_msg"; } | LC_ALL=C "$_v_ossl" dgst -sha256 -r 2>/dev/null; then
-          _ps=("${PIPESTATUS[@]}")
-        else
-          _ps=("${PIPESTATUS[@]}")
-        fi
-        [ "${#_ps[@]}" -eq 2 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ]
-      )" || return 1
-      _in_raw="${_in_raw%%$'\n'*}"
-      _in_raw="${_in_raw%$'\r'}"
-      _in_hex="${_in_raw%%[[:space:]]*}"
-      _in_hex="${_in_hex,,}"
-      [[ "$_in_hex" =~ ^[0-9a-f]{64}$ ]] || return 1
-      for ((_i = 0; _i < 32; _i++)); do
-        _b=$((16#${_in_hex:$((_i * 2)):2}))
-        printf -v _t '\\0%03o' "$_b"
-        _in_oct+="$_t"
-      done
-      _out_raw="$(
-        if { printf '%b' "$_opad" && printf '%b' "$_in_oct"; } | LC_ALL=C "$_v_ossl" dgst -sha256 -r 2>/dev/null; then
-          _ps=("${PIPESTATUS[@]}")
-        else
-          _ps=("${PIPESTATUS[@]}")
-        fi
-        [ "${#_ps[@]}" -eq 2 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ]
-      )" || return 1
-      _out_raw="${_out_raw%%$'\n'*}"
-      _out_raw="${_out_raw%$'\r'}"
-      _out_hex="${_out_raw%%[[:space:]]*}"
-      _out_hex="${_out_hex,,}"
-      [[ "$_out_hex" =~ ^[0-9a-f]{64}$ ]] || return 1
-      printf '%s' "$_out_hex"
-      return 0
-    }
-
     _cipher="aes-256-cbc"
     _kdf=""
     _iter=""
@@ -557,8 +531,8 @@ _vault_encrypt_to_file() {
       _salt_mac="$(LC_ALL=C "$_v_ossl" rand -hex 16 2>/dev/null || true)"
       _salt_mac="${_salt_mac,,}"
       [[ "$_salt_mac" =~ ^[0-9a-f]{32}$ ]] || exit 1
-      _kmac="$(_b4lv2_hmac "$_v_sec" "B4LV2-DAT-MAC:${_salt_mac}")" || exit 1
-      _kenc="$(_b4lv2_hmac "$_v_sec" "B4LV2-DAT-ENC:${_salt_mac}")" || exit 1
+      _kmac="$(_b4lv2_hmac "$_v_ossl" "$_v_sec" "B4LV2-DAT-MAC:${_salt_mac}")" || exit 1
+      _kenc="$(_b4lv2_hmac "$_v_ossl" "$_v_sec" "B4LV2-DAT-ENC:${_salt_mac}")" || exit 1
       [[ "$_kmac" =~ ^[0-9a-f]{64}$ ]] && [[ "$_kenc" =~ ^[0-9a-f]{64}$ ]] || exit 1
       _enc_md="sha256"
       _enc_in="B4LV2-ENC:dat:${_kenc}"
@@ -590,7 +564,7 @@ _vault_encrypt_to_file() {
     [[ -n "$_b64_ct" && "$_b64_ct" =~ ^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)$ ]] || exit 1
 
     _hdr="B4LV2|${_v_role}|${_cipher}|${_kdf}|${_iter}|${_salt_mac}|${_b64_ct}"
-    _mac_hex="$(_b4lv2_hmac "$_kmac" "$_hdr")" || exit 1
+    _mac_hex="$(_b4lv2_hmac "$_v_ossl" "$_kmac" "$_hdr")" || exit 1
     [[ "$_mac_hex" =~ ^[0-9a-f]{64}$ ]] || exit 1
 
     printf '%s|%s' "$_hdr" "$_mac_hex"
@@ -660,6 +634,9 @@ _vault_decrypt_file() {
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
   [ -r "$src_file" ] || return 1
+  if type validate_path_security >/dev/null 2>&1; then
+    validate_path_security "$src_file" || return "${BASH4LLM_ERR_SEC:-17}"
+  fi
 
   src_base="$(basename -- "$src_file")"
   if [ -z "$expected_role" ]; then
@@ -777,66 +754,13 @@ _vault_decrypt_file() {
     fi
     unset BASH4LLM_VAULT_PASS 2>/dev/null || true
 
-    _b4lv2_hmac() {
-      local _khex="${1,,}" _msg="${2-}" _ipad="" _opad="" _in_oct="" _t="" _i=0 _b=0 _ib=0 _ob=0
-      local _in_raw="" _in_hex="" _out_raw="" _out_hex=""
-      local -a _ps=()
-      [[ "$_khex" =~ ^[0-9a-f]{64}$ ]] || return 1
-      for ((_i = 0; _i < 32; _i++)); do
-        _b=$((16#${_khex:$((_i * 2)):2}))
-        _ib=$((_b ^ 0x36))
-        _ob=$((_b ^ 0x5c))
-        printf -v _t '\\0%03o' "$_ib"
-        _ipad+="$_t"
-        printf -v _t '\\0%03o' "$_ob"
-        _opad+="$_t"
-      done
-      for ((_i = 32; _i < 64; _i++)); do
-        _ipad+='\0066'
-        _opad+='\0134'
-      done
-      _in_raw="$(
-        if { printf '%b' "$_ipad" && printf '%s' "$_msg"; } | LC_ALL=C "$_v_ossl" dgst -sha256 -r 2>/dev/null; then
-          _ps=("${PIPESTATUS[@]}")
-        else
-          _ps=("${PIPESTATUS[@]}")
-        fi
-        [ "${#_ps[@]}" -eq 2 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ]
-      )" || return 1
-      _in_raw="${_in_raw%%$'\n'*}"
-      _in_raw="${_in_raw%$'\r'}"
-      _in_hex="${_in_raw%%[[:space:]]*}"
-      _in_hex="${_in_hex,,}"
-      [[ "$_in_hex" =~ ^[0-9a-f]{64}$ ]] || return 1
-      for ((_i = 0; _i < 32; _i++)); do
-        _b=$((16#${_in_hex:$((_i * 2)):2}))
-        printf -v _t '\\0%03o' "$_b"
-        _in_oct+="$_t"
-      done
-      _out_raw="$(
-        if { printf '%b' "$_opad" && printf '%b' "$_in_oct"; } | LC_ALL=C "$_v_ossl" dgst -sha256 -r 2>/dev/null; then
-          _ps=("${PIPESTATUS[@]}")
-        else
-          _ps=("${PIPESTATUS[@]}")
-        fi
-        [ "${#_ps[@]}" -eq 2 ] && [ "${_ps[0]:-1}" -eq 0 ] && [ "${_ps[1]:-1}" -eq 0 ]
-      )" || return 1
-      _out_raw="${_out_raw%%$'\n'*}"
-      _out_raw="${_out_raw%$'\r'}"
-      _out_hex="${_out_raw%%[[:space:]]*}"
-      _out_hex="${_out_hex,,}"
-      [[ "$_out_hex" =~ ^[0-9a-f]{64}$ ]] || return 1
-      printf '%s' "$_out_hex"
-      return 0
-    }
-
     _kmac=""
     _kenc=""
     _enc_md=""
     _enc_in=""
     if [ "$_v_role" = "dat" ]; then
-      _kmac="$(_b4lv2_hmac "$_v_sec" "B4LV2-DAT-MAC:${_v_salt}")" || exit 1
-      _kenc="$(_b4lv2_hmac "$_v_sec" "B4LV2-DAT-ENC:${_v_salt}")" || exit 1
+      _kmac="$(_b4lv2_hmac "$_v_ossl" "$_v_sec" "B4LV2-DAT-MAC:${_v_salt}")" || exit 1
+      _kenc="$(_b4lv2_hmac "$_v_ossl" "$_v_sec" "B4LV2-DAT-ENC:${_v_salt}")" || exit 1
       [[ "$_kmac" =~ ^[0-9a-f]{64}$ ]] && [[ "$_kenc" =~ ^[0-9a-f]{64}$ ]] || exit 1
       _enc_md="sha256"
       _enc_in="B4LV2-ENC:dat:${_kenc}"
@@ -849,7 +773,7 @@ _vault_decrypt_file() {
     fi
 
     _hdr="B4LV2|${_v_role}|${_v_cipher}|${_v_kdf}|${_v_iter}|${_v_salt}|${_v_b64}"
-    _calc_mac="$(_b4lv2_hmac "$_kmac" "$_hdr")" || exit 1
+    _calc_mac="$(_b4lv2_hmac "$_v_ossl" "$_kmac" "$_hdr")" || exit 1
     [[ "$_calc_mac" =~ ^[0-9a-f]{64}$ ]] || exit 1
 
     # Constant-length comparison over all 64 hex chars before any enc -d attempt
@@ -1296,7 +1220,7 @@ vault_recover() {
     printf '  %sError: OpenSSL B4LV2/PBKDF2 support is missing.%s\n' "${C_RED:-}" "${C_RST:-}" >&2
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
-  if [ -L "${_B4L_CFG_DIR%/}" ] || [ -L "$_VAULT_REC_FILE" ] || [ -L "$_VAULT_FILE" ]; then
+  if [ -L "${_B4L_CFG_DIR%/}" ] || [ -L "$_VAULT_REC_FILE" ] || [ -L "$_VAULT_FILE" ] || [ -L "$_VAULT_DAT_FILE" ]; then
     printf '  %sSecurity Error: Symbolic link detected on vault path.%s\n' "${C_RED:-}" "${C_RST:-}" >&2
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
@@ -1488,17 +1412,20 @@ vault_manage_keys() {
             ;;
         esac
 
-        tmp_k="$(_tmpf file "${RUN_TMPDIR:-${BASH4LLM_TMPDIR:-${_B4L_CFG_DIR%/}}}" vault.k 2>/dev/null || true)"
-        if [ -z "$tmp_k" ] || [ -L "$tmp_k" ] || ! printf '%s' "$key_val" > "$tmp_k" 2>/dev/null; then
-          [ -n "$tmp_k" ] && [ ! -L "$tmp_k" ] && rm -f -- "$tmp_k" 2>/dev/null || true
-          key_val=""
-          printf '  %sError: Failed to stage key safely. Operation aborted.%s\n' "${C_BRED:-}" "${C_RST:-}" >&2
-          continue
-        fi
+        updated_payload="$(
+          tmp_k=""
+          trap '[ -n "${tmp_k:-}" ] && [ ! -L "$tmp_k" ] && rm -f -- "$tmp_k" 2>/dev/null || true' EXIT
+          trap '[ -n "${tmp_k:-}" ] && [ ! -L "$tmp_k" ] && rm -f -- "$tmp_k" 2>/dev/null || true; exit 130' INT
+          trap '[ -n "${tmp_k:-}" ] && [ ! -L "$tmp_k" ] && rm -f -- "$tmp_k" 2>/dev/null || true; exit 143' TERM
+          tmp_k="$(_tmpf file "${RUN_TMPDIR:-${BASH4LLM_TMPDIR:-${_B4L_CFG_DIR%/}}}" vault.k 2>/dev/null || true)"
+          [ -n "$tmp_k" ] && [ ! -L "$tmp_k" ] && printf '%s' "$key_val" > "$tmp_k" 2>/dev/null || exit 1
+          if type _run_clean_env >/dev/null 2>&1; then
+            printf '%s' "$current_payload" | _run_clean_env "$jq_bin" -c --arg p "$prov" --rawfile k "$tmp_k" '.[$p] = $k' 2>/dev/null
+          else
+            printf '%s' "$current_payload" | "$jq_bin" -c --arg p "$prov" --rawfile k "$tmp_k" '.[$p] = $k' 2>/dev/null
+          fi
+        )" || updated_payload=""
         key_val=""
-        updated_payload="$(printf '%s' "$current_payload" | "$jq_bin" -c --arg p "$prov" --rawfile k "$tmp_k" '.[$p] = $k' 2>/dev/null || true)"
-        rm -f -- "$tmp_k" 2>/dev/null || true
-        tmp_k=""
 
         if [ -n "$updated_payload" ] && printf '%s' "$updated_payload" | "$jq_bin" -e 'type == "object"' >/dev/null 2>&1; then
           if _vault_encrypt_to_file "$updated_payload" "$_VAULT_DAT_FILE" "$vault_key" "dat"; then
@@ -1675,11 +1602,51 @@ diagnose_tls_connection() {
     *[@%*]*) return 1 ;;
   esac
 
+  if type _validate_provider_url >/dev/null 2>&1; then
+    _validate_provider_url "$url" || return 1
+  fi
+
   if [[ "$authority" == \[* ]]; then
     if [[ "$authority" =~ ^\[([0-9a-fA-F:.]+)\](:([1-9][0-9]{0,4}))?$ ]]; then
       host="${BASH_REMATCH[1]}"
       [ -n "${BASH_REMATCH[3]:-}" ] && port="${BASH_REMATCH[3]}"
       is_ip=1
+      # Validate IPv6 structure when Core _validate_provider_url is unavailable
+      if ! type _validate_provider_url >/dev/null 2>&1; then
+        local _has_dc=0 _left="" _right="" _side="" _grp="" _gcnt=0 _sidx=0 _o=""
+        local -a _garr=()
+        [[ "$host" == *:::* ]] && return 1
+        if [[ "$host" == *::* ]]; then
+          _has_dc=1; _left="${host%%::*}"; _right="${host#*::}"
+          [[ "$_right" == *::* ]] && return 1
+        else
+          [[ "$host" == :* || "$host" == *: ]] && return 1
+          _left="$host"; _right=""
+        fi
+        for _sidx in 0 1; do
+          if [ "$_sidx" -eq 0 ]; then _side="$_left"; else _side="$_right"; fi
+          [ -z "$_side" ] && continue
+          [[ "$_side" == :* || "$_side" == *: ]] && return 1
+          IFS=':' read -r -a _garr <<< "$_side"
+          for _grp in ${_garr[@]+"${_garr[@]}"}; do
+            [ -n "$_grp" ] || return 1
+            if [[ "$_grp" == *.* ]]; then
+              [ "$_sidx" -eq 1 ] || [ "$_has_dc" -eq 0 ] || return 1
+              [ "$_grp" = "${_garr[$((${#_garr[@]} - 1))]}" ] || return 1
+              [[ "$_grp" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+              for _o in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"; do
+                [ "$((10#$_o))" -le 255 ] || return 1
+              done
+              _gcnt=$((_gcnt + 2))
+            elif [[ "$_grp" =~ ^[0-9a-fA-F]{1,4}$ ]]; then
+              _gcnt=$((_gcnt + 1))
+            else
+              return 1
+            fi
+          done
+        done
+        if [ "$_has_dc" -eq 1 ]; then [ "$_gcnt" -lt 8 ] || return 1; else [ "$_gcnt" -eq 8 ] || return 1; fi
+      fi
     else
       return 1
     fi
@@ -1689,6 +1656,14 @@ diagnose_tls_connection() {
     case "$host" in
       ""|-*|*-|*..*|.*|*.) return 1 ;;
     esac
+    [ "${#host}" -le 253 ] || return 1
+    local _lbl=""
+    local -a _lbls=()
+    IFS='.' read -r -a _lbls <<< "$host"
+    for _lbl in ${_lbls[@]+"${_lbls[@]}"}; do
+      [ -n "$_lbl" ] && [ "${#_lbl}" -le 63 ] || return 1
+      [[ "$_lbl" != -* && "$_lbl" != *- ]] || return 1
+    done
     if [[ "$host" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
       if [ "$((10#${BASH_REMATCH[1]}))" -le 255 ] && [ "$((10#${BASH_REMATCH[2]}))" -le 255 ] \
          && [ "$((10#${BASH_REMATCH[3]}))" -le 255 ] && [ "$((10#${BASH_REMATCH[4]}))" -le 255 ]; then
@@ -1708,7 +1683,7 @@ diagnose_tls_connection() {
   ossl_bin="$(_resolve_openssl_bin "any" 2>/dev/null || true)"
   [ -n "$ossl_bin" ] && [ -x "$ossl_bin" ] && [ ! -d "$ossl_bin" ] || return 1
 
-  if timeout_bin="$(type -P timeout 2>/dev/null || true)" && [ -n "$timeout_bin" ]; then
+  if timeout_bin="$(type -P timeout 2>/dev/null || type -P gtimeout 2>/dev/null || true)" && [ -n "$timeout_bin" ]; then
     t_cmd=("$timeout_bin" 5)
   fi
 

@@ -8,6 +8,7 @@ Usage:
   bash4llm --batch batch.txt
   bash4llm --chat
   bash4llm --gui
+  bash4llm --auth
 
 Options:
 `----------------------------------------`
@@ -76,6 +77,11 @@ User Interfaces:
 Security Vault & Shell Integration:
   --vault                  Open interactive B4LV2 Encrypt-then-MAC Key Vault console
                            (AES-256-CBC + HMAC-SHA256, PBKDF2-SHA512; fail-closed)
+  --auth, --authentication Open verified optional auth hub (extras/auth/auth-cli.sh)
+                           for non-API-key backends (e.g. oauth_sts.py; Python >= 3.10
+                           stdlib only). API Key / B4LV2 remains the Core default.
+                           Commands: status | list-backends | oauth | wizard | defaults |
+                           login | exchange | revoke | list-profiles | describe | self-check
 
   Source Core to unlock Vault session (_B4L_RT_CTX) and auto-load completion:
     `. ./bash4llm` or `source ./bash4llm`
@@ -104,7 +110,7 @@ Maintenance & Runtime Controls:
   --bootstrap-only         Run bootstrap/checks and exit without API request
   --dry-run                Build payload locally without network calls
                            (cannot be combined with --validate-sml, --validate-regex,
-                           persistent commands, --vault, or interactive --provider)
+                           persistent commands, --vault, --auth, or interactive --provider)
   --quiet                  Suppress non-essential informational messages
   --debug                  Enable verbose debug logs on stderr
   --version                Print script name, version, and release date
@@ -113,7 +119,7 @@ Maintenance & Runtime Controls:
   --man-it                 Display verified Italian manual (docs/manual-it.txt)
 
 Key Environment Variables:
-  BASH4LLM_REQUIRE_VAULT=1       Reject env API keys; require encrypted Vault
+  BASH4LLM_REQUIRE_VAULT=1       Reject env API keys & ephemeral --auth tokens; require Vault
   BASH4LLM_VAULT_ENABLED=0       Disable Vault loading for command/session
   BASH4LLM_HOOK_MODULE=<name>    Opt-in vendor hook on sync requests (e.g. sml-gate)
   BASH4LLM_RATE_LIMIT=<num>      Max requests per 30s (requires --thread)
@@ -135,6 +141,8 @@ Examples:
   bash4llm --thread conv1 "Continue thread"
   bash4llm --rename-thread conv1 --title "Project Discussion"
   PATH="$HOME/.venv/bin:$PATH" ./bash4llm --gui
+  bash4llm --auth wizard
+  bash4llm --auth status
   bash4llm --explain-error 17
 
 Notes:

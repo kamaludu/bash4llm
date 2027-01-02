@@ -171,7 +171,7 @@ while [ $# -gt 0 ]; do
       ;;
     --key=*)
       val="${1#--key=}"
-      if [ -n "$val" ]; then
+      if [ -n "$val" ] && [ "${val:0:1}" != "-" ]; then
         KEY_FILE="$val"
         shift
       else
@@ -216,21 +216,44 @@ if [ -z "$KEY_FILE" ]; then
   KEY_FILE="$(dirname -- "$EXTRAS_DIR")/extras-private-key.pem"
 fi
 
-# Normalize KEY_FILE to absolute path and reject symlinks/non-regular files
+# Normalize KEY_FILE to absolute path, reject symlinks, and forbid storing keys inside EXTRAS_DIR
 _key_dir="$(dirname -- "$KEY_FILE")"
 _key_base="$(basename -- "$KEY_FILE")"
 if [ -L "$_key_dir" ]; then
   log_error "Private key parent directory must not be a symbolic link: $_key_dir"
   exit 1
 fi
-if [ -d "$_key_dir" ]; then
-  KEY_FILE="$(cd -- "$_key_dir" >/dev/null 2>&1 && pwd -P)/${_key_base}"
+_k_anc="$_key_dir"
+_k_tail=""
+while [ ! -d "$_k_anc" ] && [ "$_k_anc" != "/" ] && [ "$_k_anc" != "." ]; do
+  if [ -L "$_k_anc" ]; then
+    log_error "Private key ancestor directory must not be a symbolic link: $_k_anc"
+    exit 1
+  fi
+  _k_tail="/${_k_anc##*/}${_k_tail}"
+  _k_anc="$(dirname -- "$_k_anc")"
+done
+if [ -L "$_k_anc" ] || [ ! -d "$_k_anc" ]; then
+  log_error "Private key parent path is invalid or symlinked: $_key_dir"
+  exit 1
 fi
+_k_anc_abs="$(cd -- "$_k_anc" >/dev/null 2>&1 && pwd -P)" || {
+  log_error "Failed to resolve private key parent directory: $_key_dir"
+  exit 1
+}
+[ "$_k_anc_abs" = "/" ] && _k_anc_abs=""
+KEY_FILE="${_k_anc_abs}${_k_tail}/${_key_base}"
+case "$KEY_FILE" in
+  "${EXTRAS_DIR}"|"${EXTRAS_DIR}/"*)
+    log_error "Private key path must not reside inside EXTRAS_DIR: $KEY_FILE"
+    exit 1
+    ;;
+esac
 if [ -L "$KEY_FILE" ] || { [ -e "$KEY_FILE" ] && [ ! -f "$KEY_FILE" ]; }; then
   log_error "Unsafe symlink or non-regular file at private key path: $KEY_FILE"
   exit 1
 fi
-unset _key_dir _key_base
+unset _key_dir _key_base _k_anc _k_tail _k_anc_abs
 
 # Multi-OS OpenSSL resolver aligned with Core (supports PATH openssl, OpenBSD eopenssl,
 # Homebrew keg-only openssl@3, and /usr/local/bin/openssl).
@@ -355,22 +378,28 @@ unset _chk_f
 
 TMP_MANIFEST=""
 TMP_UNSORTED=""
+TMP_LIST=""
 TMP_SIG=""
 TMP_PUB=""
 TMP_KEY=""
+GENERATED_NEW_KEY=0
+SIGN_KEY_FILE="$KEY_FILE"
+OSSL_ED_BIN=""
 
 # Trap handler ensuring immediate cleanup of temporary files upon exit/signal
 _manifest_cleanup() {
   local _tf=""
-  for _tf in "${TMP_MANIFEST:-}" "${TMP_UNSORTED:-}" "${TMP_SIG:-}" "${TMP_PUB:-}" "${TMP_KEY:-}"; do
+  for _tf in "${TMP_MANIFEST:-}" "${TMP_UNSORTED:-}" "${TMP_LIST:-}" "${TMP_SIG:-}" "${TMP_PUB:-}" "${TMP_KEY:-}"; do
     if [ -n "$_tf" ] && [ ! -L "$_tf" ] && [ -f "$_tf" ]; then
       rm -f -- "$_tf" 2>/dev/null || true
     fi
   done
 }
-trap '_manifest_cleanup' EXIT INT TERM
+trap '_manifest_cleanup' EXIT
+trap '_manifest_cleanup; exit 130' INT
+trap '_manifest_cleanup; exit 143' TERM
 
-# Key generation if requested and private key does not yet exist
+# Pre-flight signing check before mutating any destination file
 if [ "$GENERATE_KEY" -eq 1 ] && [ ! -f "$KEY_FILE" ]; then
   _ossl_rc=0
   OSSL_ED_BIN="$(_resolve_openssl_bin "ed25519" 2>/dev/null)" || _ossl_rc=$?
@@ -378,7 +407,7 @@ if [ "$GENERATE_KEY" -eq 1 ] && [ ! -f "$KEY_FILE" ]; then
     _log_ed25519_resolver_error "$_ossl_rc"
     exit 1
   fi
-  log_info "Generating new Ed25519 key pair using ${OSSL_ED_BIN}..."
+  log_info "Generating new Ed25519 key pair in staging using ${OSSL_ED_BIN}..."
   _key_parent="$(dirname -- "$KEY_FILE")"
   if [ -L "$_key_parent" ]; then
     log_error "Private key parent directory must not be a symbolic link: $_key_parent"
@@ -398,17 +427,27 @@ if [ "$GENERATE_KEY" -eq 1 ] && [ ! -f "$KEY_FILE" ]; then
     exit 1
   }
   chmod 600 "$TMP_PUB"
-  if [ -L "$KEY_FILE" ] || [ -L "$PUBKEY_FILE" ]; then
-    log_error "Symbolic link detected at key destination path"
+  GENERATED_NEW_KEY=1
+  SIGN_KEY_FILE="$TMP_KEY"
+  unset _key_parent _ossl_rc
+elif [ "$GENERATE_KEY" -eq 1 ] && [ -f "$KEY_FILE" ]; then
+  log_info "Private key already exists at ${C_CYAN}${KEY_FILE}${C_RST}; reusing existing key."
+fi
+
+if [ "$GENERATED_NEW_KEY" -eq 0 ] && [ ! -f "$KEY_FILE" ] && [ "$ALLOW_MISSING_KEY" -ne 1 ]; then
+  log_error "Private key file not found at: $KEY_FILE"
+  printf '  Use --generate-key or pass --no-sign-if-missing-key\n' >&2
+  exit 1
+fi
+
+if [ -f "$SIGN_KEY_FILE" ] && [ -z "$OSSL_ED_BIN" ]; then
+  _ossl_rc=0
+  OSSL_ED_BIN="$(_resolve_openssl_bin "ed25519" 2>/dev/null)" || _ossl_rc=$?
+  if [ "$_ossl_rc" -ne 0 ] || [ -z "$OSSL_ED_BIN" ]; then
+    _log_ed25519_resolver_error "$_ossl_rc"
     exit 1
   fi
-  mv -f -- "$TMP_KEY" "$KEY_FILE"
-  TMP_KEY=""
-  mv -f -- "$TMP_PUB" "$PUBKEY_FILE"
-  TMP_PUB=""
-  log_info "Ed25519 Private Key saved to: ${C_CYAN}$KEY_FILE${C_RST}"
-  log_info "Ed25519 Public Key saved to: ${C_CYAN}$PUBKEY_FILE${C_RST}"
-  unset _key_parent _ossl_rc
+  unset _ossl_rc
 fi
 
 log_info "Scanning extras directory: ${C_CYAN}${EXTRAS_DIR}${C_RST}"
@@ -427,12 +466,18 @@ fi
 
 TMP_MANIFEST="$( ( umask 077; mktemp "${EXTRAS_DIR}/.b4l-gm.manifest.tmp.XXXXXX" ) )"
 TMP_UNSORTED="$( ( umask 077; mktemp "${EXTRAS_DIR}/.b4l-gm.unsorted.tmp.XXXXXX" ) )"
+TMP_LIST="$( ( umask 077; mktemp "${EXTRAS_DIR}/.b4l-gm.list.tmp.XXXXXX" ) )"
 
 {
   printf '# Bash4LLM Extras Integrity Manifest (SHA-256)\n'
   printf '# Format: <sha256_hash>  <relative_path_from_extras_dir>\n'
   printf '# Official release modules integrity verification table\n\n'
 } > "$TMP_MANIFEST"
+
+if ! ( cd -- "$EXTRAS_DIR" && LC_ALL=C find . -type f -print0 > "$TMP_LIST" ); then
+  log_error "Failed to enumerate files in extras directory: $EXTRAS_DIR"
+  exit 1
+fi
 
 has_excluded_unlisted=0
 excluded_examples=""
@@ -465,92 +510,89 @@ while IFS= read -r -d '' f; do
     exit 1
   fi
   printf '%s  %s\n' "$hash" "$rel" >> "$TMP_UNSORTED"
-done < <(cd -- "$EXTRAS_DIR" && LC_ALL=C find . -type f -print0)
+done < "$TMP_LIST"
+rm -f -- "$TMP_LIST" 2>/dev/null || true
+TMP_LIST=""
 
 LC_ALL=C sort -k2,2 "$TMP_UNSORTED" >> "$TMP_MANIFEST"
 rm -f -- "$TMP_UNSORTED" 2>/dev/null || true
 TMP_UNSORTED=""
 
-entry_count="$(grep -vE '^[[:space:]]*#' "$TMP_MANIFEST" | grep -vE '^[[:space:]]*$' | wc -l | tr -d ' ')"
+entry_count="$( { grep -vE '^[[:space:]]*#' "$TMP_MANIFEST" | grep -vE '^[[:space:]]*$' || true; } | wc -l | tr -d ' ')"
 
 if [ "${entry_count:-0}" -eq 0 ]; then
   log_error "No valid files found to register in manifest (directory is empty or all files are excluded)"
   exit 1
 fi
-
 chmod 600 "$TMP_MANIFEST"
-if [ -L "$MANIFEST_FILE" ] || { [ -e "$MANIFEST_FILE" ] && [ ! -f "$MANIFEST_FILE" ]; }; then
-  log_error "Unsafe symlink or non-regular file at manifest path: $MANIFEST_FILE"
-  exit 1
-fi
-mv -f -- "$TMP_MANIFEST" "$MANIFEST_FILE"
-TMP_MANIFEST=""
-
-log_info "Generated manifest.sha256 with ${C_BGREEN}${entry_count}${C_RST} registered entries"
 
 if [ "$has_excluded_unlisted" -eq 1 ]; then
   log_warn "Non-runtime/excluded files present in ${EXTRAS_DIR} (e.g. ${excluded_examples}). Core --install-extras enforces a closed allowlist: exclude tools/tests/keys from SRC_BASE before installing."
 fi
 
-# Signature phase
-if [ ! -f "$KEY_FILE" ]; then
-  if [ "$ALLOW_MISSING_KEY" -eq 1 ]; then
-    log_warn "Private key missing at $KEY_FILE. Skipping Ed25519 signature (--no-sign-if-missing-key active)."
-    if [ -e "$SIG_FILE" ]; then
-      log_warn "Existing signature is now STALE relative to manifest.sha256: $SIG_FILE (re-sign before --install-extras)."
-    fi
-    exit 0
-  else
-    log_error "Private key file not found at: $KEY_FILE"
-    printf '  Use --generate-key or pass --no-sign-if-missing-key\n' >&2
+# Unsigned mode (explicit opt-in only)
+if [ "$GENERATED_NEW_KEY" -eq 0 ] && [ ! -f "$KEY_FILE" ]; then
+  if [ -L "$MANIFEST_FILE" ] || { [ -e "$MANIFEST_FILE" ] && [ ! -f "$MANIFEST_FILE" ]; }; then
+    log_error "Unsafe symlink or non-regular file at manifest path: $MANIFEST_FILE"
     exit 1
   fi
+  mv -f -- "$TMP_MANIFEST" "$MANIFEST_FILE"
+  TMP_MANIFEST=""
+  log_info "Generated manifest.sha256 with ${C_BGREEN}${entry_count}${C_RST} registered entries"
+  log_warn "Private key missing at $KEY_FILE. Skipping Ed25519 signature (--no-sign-if-missing-key active)."
+  if [ -e "$SIG_FILE" ]; then
+    log_warn "Existing signature is now STALE relative to manifest.sha256: $SIG_FILE (re-sign before --install-extras)."
+  fi
+  exit 0
 fi
 
-_ossl_rc=0
-OSSL_ED_BIN="$(_resolve_openssl_bin "ed25519" 2>/dev/null)" || _ossl_rc=$?
-if [ "$_ossl_rc" -ne 0 ] || [ -z "$OSSL_ED_BIN" ]; then
-  _log_ed25519_resolver_error "$_ossl_rc"
-  exit 1
-fi
-
-log_info "Signing manifest using Ed25519 private key (${OSSL_ED_BIN})..."
+# Sign and self-verify strictly on staged temp files BEFORE committing anything
+log_info "Signing staged manifest using Ed25519 private key (${OSSL_ED_BIN})..."
 TMP_SIG="$( ( umask 077; mktemp "${EXTRAS_DIR}/.b4l-gm.sig.tmp.XXXXXX" ) )"
-err_out="$("$OSSL_ED_BIN" pkeyutl -sign -inkey "$KEY_FILE" -rawin -in "$MANIFEST_FILE" -out "$TMP_SIG" 2>&1)" || {
+err_out="$("$OSSL_ED_BIN" pkeyutl -sign -inkey "$SIGN_KEY_FILE" -rawin -in "$TMP_MANIFEST" -out "$TMP_SIG" 2>&1)" || {
   log_error "OpenSSL signing failed: ${err_out:-unknown error}"
   exit 1
 }
 chmod 600 "$TMP_SIG"
-if [ -L "$SIG_FILE" ] || { [ -e "$SIG_FILE" ] && [ ! -f "$SIG_FILE" ]; }; then
-  log_error "Unsafe symlink or non-regular file at signature path: $SIG_FILE"
-  exit 1
+
+if [ -z "$TMP_PUB" ]; then
+  TMP_PUB="$( ( umask 077; mktemp "${EXTRAS_DIR}/.b4l-gm.pub.tmp.XXXXXX" ) )"
+  err_out="$("$OSSL_ED_BIN" pkey -in "$SIGN_KEY_FILE" -pubout -out "$TMP_PUB" 2>&1)" || {
+    log_error "Failed to synchronize public key: ${err_out:-unknown error}"
+    exit 1
+  }
+  chmod 600 "$TMP_PUB"
 fi
-mv -f -- "$TMP_SIG" "$SIG_FILE"
-TMP_SIG=""
 
-log_info "Generated signature: ${C_CYAN}${SIG_FILE}${C_RST}"
-
-# Ensure official public key is synchronized atomically with active private key
-TMP_PUB="$( ( umask 077; mktemp "${EXTRAS_DIR}/.b4l-gm.pub.tmp.XXXXXX" ) )"
-err_out="$("$OSSL_ED_BIN" pkey -in "$KEY_FILE" -pubout -out "$TMP_PUB" 2>&1)" || {
-  log_error "Failed to synchronize public key: ${err_out:-unknown error}"
-  exit 1
-}
-chmod 600 "$TMP_PUB"
-if [ -L "$PUBKEY_FILE" ] || { [ -e "$PUBKEY_FILE" ] && [ ! -f "$PUBKEY_FILE" ]; }; then
-  log_error "Unsafe symlink or non-regular file at public key path: $PUBKEY_FILE"
-  exit 1
-fi
-mv -f -- "$TMP_PUB" "$PUBKEY_FILE"
-TMP_PUB=""
-
-# Verification self-test check
-if err_out="$("$OSSL_ED_BIN" pkeyutl -verify -pubin -inkey "$PUBKEY_FILE" -rawin -in "$MANIFEST_FILE" -sigfile "$SIG_FILE" 2>&1)"; then
-  log_info "${C_BGREEN}SUCCESS:${C_RST} Manifest successfully generated and cryptographically verified!"
-else
-  log_error "${C_BRED}SELF-TEST FAILED:${C_RST} Signature verification check failed!"
+if ! err_out="$("$OSSL_ED_BIN" pkeyutl -verify -pubin -inkey "$TMP_PUB" -rawin -in "$TMP_MANIFEST" -sigfile "$TMP_SIG" 2>&1)"; then
+  log_error "${C_BRED}SELF-TEST FAILED:${C_RST} Staged signature verification check failed (no destination files modified)!"
   if [ -n "$err_out" ]; then log_error "OpenSSL details: $err_out"; fi
   exit 1
 fi
 
+for _dst in "$MANIFEST_FILE" "$SIG_FILE" "$PUBKEY_FILE"; do
+  if [ -L "$_dst" ] || { [ -e "$_dst" ] && [ ! -f "$_dst" ]; }; then
+    log_error "Unsafe symlink or non-regular file at destination path: $_dst"
+    exit 1
+  fi
+done
+if [ "$GENERATED_NEW_KEY" -eq 1 ]; then
+  if [ -L "$KEY_FILE" ] || { [ -e "$KEY_FILE" ] && [ ! -f "$KEY_FILE" ]; }; then
+    log_error "Symbolic link or non-regular file detected at key destination path: $KEY_FILE"
+    exit 1
+  fi
+  mv -f -- "$TMP_KEY" "$KEY_FILE"
+  TMP_KEY=""
+  log_info "Ed25519 Private Key saved to: ${C_CYAN}$KEY_FILE${C_RST}"
+fi
+mv -f -- "$TMP_PUB" "$PUBKEY_FILE"
+TMP_PUB=""
+mv -f -- "$TMP_SIG" "$SIG_FILE"
+TMP_SIG=""
+mv -f -- "$TMP_MANIFEST" "$MANIFEST_FILE"
+TMP_MANIFEST=""
+
+log_info "Generated manifest.sha256 with ${C_BGREEN}${entry_count}${C_RST} registered entries"
+log_info "Generated signature: ${C_CYAN}${SIG_FILE}${C_RST}"
+log_info "${C_BGREEN}SUCCESS:${C_RST} Manifest successfully generated, committed, and cryptographically verified!"
 exit 0

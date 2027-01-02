@@ -37,7 +37,7 @@ The **`gui-py`** module is an optional, lightweight, high-performance web user i
 
 ### System Prerequisites
 
-* **Core bash4llm Dependencies**: Bash 4.0+, coreutils, findutils, util-linux, awk, curl, jq
+* **Core bash4llm Dependencies**: Bash 4.2+, coreutils, findutils, util-linux, awk, curl, jq
 * **Python Runtime**: Python >= 3.10 (with standard `pip` and `venv` modules)
 * **Required Python Libraries**:
   - fastapi (>=0.100.0)

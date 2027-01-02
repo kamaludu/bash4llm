@@ -35,7 +35,7 @@ _bash4llm_completions() {
         fi
     fi
 
-    # Static list of all CLI options accepted by bash4llm Core (v2.9.0.0)
+    # Static list of all CLI options accepted by bash4llm Core
     # Note: --test is a neutral placeholder reserved for future use (rc=15).
     local -a opts=(
         --no-color
@@ -92,6 +92,8 @@ _bash4llm_completions() {
         --install-extras
         --install-extra
         --vault
+        --auth
+        --authentication
         --version
         -h
         --help
@@ -109,14 +111,20 @@ _bash4llm_completions() {
         --print-model-file
     )
 
-    # Scan prior tokens (argument-aware) for active --provider and '--' terminator.
+    # Scan prior tokens (argument-aware) for active --provider, '--', and '--auth'.
     # Core does NOT support --provider=<val>; only space-separated syntax is valid.
-    local active_provider="" after_dd=0 tok="" nxt="" i=1
+    # Core breaks option parsing on --auth/--authentication and forwards remaining tokens.
+    local active_provider="" after_dd=0 in_auth=0 auth_start=0 tok="" nxt="" i=1
     for ((i = 1; i < cword; i++)); do
         tok="${words[i]:-}"
         case "$tok" in
             --)
                 after_dd=1
+                break
+                ;;
+            --auth|--authentication)
+                in_auth=1
+                auth_start=$i
                 break
                 ;;
             --provider|--providers)
@@ -159,6 +167,152 @@ _bash4llm_completions() {
         return 0
     fi
 
+    # Contextual completion strictly for tokens forwarded after --auth / --authentication
+    if (( in_auth == 1 )); then
+        local auth_top="status list-backends oauth wizard defaults login exchange revoke list-profiles describe self-check --help --version"
+        local auth_oauth_cmds="wizard defaults login exchange revoke list-profiles describe self-check --help --version --json-diagnostics --quiet --ack-ephemeral-policy"
+        local auth_profiles_all="openrouter-pkce huggingface-pkce huggingface-device openrouter-wif huggingface-tp generic-rfc8693 generic-rfc7523"
+        local auth_profiles_login="openrouter-pkce huggingface-pkce huggingface-device"
+        local auth_profiles_exchange="openrouter-wif huggingface-tp generic-rfc8693 generic-rfc7523"
+        local auth_profiles_revoke="huggingface-pkce huggingface-device huggingface-tp"
+        local auth_cmd_idx=$((auth_start + 1))
+        local auth_cmd="" auth_sub=""
+
+        if (( cword == auth_cmd_idx )); then
+            mapfile -t COMPREPLY < <(compgen -W "$auth_top" -- "$cur")
+            return 0
+        fi
+
+        auth_cmd="${words[auth_cmd_idx]:-}"
+        if [ "$auth_cmd" = "oauth" ]; then
+            auth_cmd_idx=$((auth_cmd_idx + 1))
+            while (( auth_cmd_idx < cword )); do
+                case "${words[auth_cmd_idx]:-}" in
+                    --json-diagnostics|--quiet|--ack-ephemeral-policy)
+                        auth_cmd_idx=$((auth_cmd_idx + 1))
+                        ;;
+                    *)
+                        break
+                        ;;
+                esac
+            done
+            if (( cword == auth_cmd_idx )); then
+                mapfile -t COMPREPLY < <(compgen -W "$auth_oauth_cmds" -- "$cur")
+                return 0
+            fi
+            auth_cmd="${words[auth_cmd_idx]:-}"
+        fi
+
+        # Value completions for flags inside auth commands
+        case "$prev" in
+            --profile)
+                case "$auth_cmd" in
+                    login)    mapfile -t COMPREPLY < <(compgen -W "$auth_profiles_login" -- "$cur") ;;
+                    exchange) mapfile -t COMPREPLY < <(compgen -W "$auth_profiles_exchange" -- "$cur") ;;
+                    revoke)   mapfile -t COMPREPLY < <(compgen -W "$auth_profiles_revoke" -- "$cur") ;;
+                    *)        mapfile -t COMPREPLY < <(compgen -W "$auth_profiles_all" -- "$cur") ;;
+                esac
+                return 0
+                ;;
+            --flow)
+                mapfile -t COMPREPLY < <(compgen -W "headless loopback device" -- "$cur")
+                return 0
+                ;;
+            --emit-mode)
+                mapfile -t COMPREPLY < <(compgen -W "tty-summary out-file stdout-raw stdout-nul" -- "$cur")
+                return 0
+                ;;
+            --expiration)
+                mapfile -t COMPREPLY < <(compgen -W "1-hour 1-day 7-days 30-days 90-days 180-days" -- "$cur")
+                return 0
+                ;;
+            --token-type-hint)
+                mapfile -t COMPREPLY < <(compgen -W "access_token refresh_token" -- "$cur")
+                return 0
+                ;;
+            --tmpdir|--bash4llm-dir)
+                if declare -F _filedir >/dev/null 2>&1; then
+                    _filedir -d
+                else
+                    mapfile -t COMPREPLY < <(compgen -d -- "$cur")
+                    if type compopt >/dev/null 2>&1; then
+                        compopt -o filenames 2>/dev/null || true
+                    fi
+                fi
+                return 0
+                ;;
+            --out-file|--subject-token-file|--token-file)
+                if declare -F _filedir >/dev/null 2>&1; then
+                    _filedir
+                else
+                    mapfile -t COMPREPLY < <(compgen -f -- "$cur")
+                    if type compopt >/dev/null 2>&1; then
+                        compopt -o filenames 2>/dev/null || true
+                    fi
+                fi
+                return 0
+                ;;
+            --client-id|--scope|--redirect-uri|--timeout|--max-wait|--limit-usd|--subject-token-type|--audience|--resource|--token-url)
+                return 0
+                ;;
+        esac
+
+        case "$auth_cmd" in
+            status)
+                return 0
+                ;;
+            list-backends)
+                mapfile -t COMPREPLY < <(compgen -W "--json" -- "$cur")
+                return 0
+                ;;
+            list-profiles)
+                mapfile -t COMPREPLY < <(compgen -W "--json --verbose -v --help" -- "$cur")
+                return 0
+                ;;
+            describe)
+                if (( cword == auth_cmd_idx + 1 )) && [[ "$cur" != -* ]]; then
+                    mapfile -t COMPREPLY < <(compgen -W "$auth_profiles_all" -- "$cur")
+                else
+                    mapfile -t COMPREPLY < <(compgen -W "--json --help" -- "$cur")
+                fi
+                return 0
+                ;;
+            self-check)
+                mapfile -t COMPREPLY < <(compgen -W "--json --tmpdir --bash4llm-dir --help" -- "$cur")
+                return 0
+                ;;
+            wizard)
+                mapfile -t COMPREPLY < <(compgen -W "--tmpdir --bash4llm-dir --help" -- "$cur")
+                return 0
+                ;;
+            defaults)
+                if (( cword == auth_cmd_idx + 1 )); then
+                    mapfile -t COMPREPLY < <(compgen -W "show clear --help" -- "$cur")
+                else
+                    auth_sub="${words[auth_cmd_idx + 1]:-}"
+                    case "$auth_sub" in
+                        show)  mapfile -t COMPREPLY < <(compgen -W "--json --tmpdir --bash4llm-dir --help" -- "$cur") ;;
+                        clear) mapfile -t COMPREPLY < <(compgen -W "--profile --tmpdir --bash4llm-dir --help" -- "$cur") ;;
+                    esac
+                fi
+                return 0
+                ;;
+            login)
+                mapfile -t COMPREPLY < <(compgen -W "--profile --flow --client-id --scope --redirect-uri --timeout --max-wait --open-browser --limit-usd --expiration --save-defaults --emit-mode --out-file --out-auto --tmpdir --bash4llm-dir --help" -- "$cur")
+                return 0
+                ;;
+            exchange)
+                mapfile -t COMPREPLY < <(compgen -W "--profile --subject-token-file --subject-token-type --client-id --scope --audience --strict-aud --resource --token-url --allow-custom-endpoint --allow-insecure-loopback-test --timeout --emit-mode --out-file --out-auto --tmpdir --bash4llm-dir --help" -- "$cur")
+                return 0
+                ;;
+            revoke)
+                mapfile -t COMPREPLY < <(compgen -W "--profile --token-file --token-type-hint --client-id --timeout --tmpdir --bash4llm-dir --help" -- "$cur")
+                return 0
+                ;;
+        esac
+        return 0
+    fi
+
     # Contextual completion based on the previous option
     local b4l_cmd="" raw_out="" line="" prev2=""
     local -a clean_items=()
@@ -187,11 +341,11 @@ _bash4llm_completions() {
                                 "$b4l_cmd" --dry-run --list-providers-raw </dev/null 2>/dev/null || true
                             )"
                             while IFS= read -r line; do
-                        line="${line%$'\r'}"
-                        if [ "$line" != "list" ] && [[ "$line" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]]; then
-                            clean_items+=("$line")
-                        fi
-                    done <<< "$raw_out"
+                                line="${line%$'\r'}"
+                                if [ "$line" != "list" ] && [[ "$line" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]]; then
+                                    clean_items+=("$line")
+                                fi
+                            done <<< "$raw_out"
                         fi
                         if [ "${#clean_items[@]}" -eq 0 ]; then
                             clean_items=("groq")
@@ -391,11 +545,11 @@ _bash4llm_completions() {
                         "$b4l_cmd" --dry-run --list-providers-raw </dev/null 2>/dev/null || true
                     )"
                     while IFS= read -r line; do
-                        line="${line%$'\r'}"
-                        if [ "$line" != "list" ] && [[ "$line" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]]; then
-                            clean_items+=("$line")
-                        fi
-                    done <<< "$raw_out"
+                                line="${line%$'\r'}"
+                                if [ "$line" != "list" ] && [[ "$line" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]]; then
+                                    clean_items+=("$line")
+                                fi
+                            done <<< "$raw_out"
                 fi
                 if [ "${#clean_items[@]}" -eq 0 ]; then
                     clean_items=("groq")

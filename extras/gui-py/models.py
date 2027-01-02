@@ -89,7 +89,7 @@ class ChatRequest(BaseModel):
     temperature: Optional[float] = Field(default=None, ge=0.0, le=2.0)
     max_tokens: Optional[int] = Field(default=None, ge=1, le=128000)
     system_prompt: Optional[str] = Field(default=None, max_length=10000)
-    target_bytes: Optional[int] = Field(default=None, ge=0, le=1048576)
+    target_bytes: Optional[int] = Field(default=None, ge=1, le=1048576)
     template: Optional[str] = Field(default=None, max_length=128)
     attachments: List[str] = Field(default_factory=list)
     validate_sml: bool = False

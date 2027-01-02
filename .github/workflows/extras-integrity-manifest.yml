@@ -10,6 +10,7 @@ on:
       - 'tools/generate-manifest.sh'
       - '!extras/manifest.sha256'
       - '!extras/manifest.sha256.sig'
+      - '!extras/official-ed25519.pub'
       - '.github/workflows/extras-integrity-manifest.yml'
   pull_request:
     branches: [ main ]
@@ -21,8 +22,61 @@ on:
       - '.github/workflows/extras-integrity-manifest.yml'
   workflow_dispatch:
 
+concurrency:
+  group: extras-manifest-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
 jobs:
+  verify:
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout Repository (Read-Only)
+        uses: actions/checkout@v4.2.2
+
+      - name: Verify Existing SHA-256 Manifest & Ed25519 Signature
+        run: |
+          set -euo pipefail
+          for req in extras/manifest.sha256 extras/manifest.sha256.sig extras/official-ed25519.pub; do
+            if [ ! -s "$req" ] || [ -L "$req" ]; then
+              echo "ERROR: Required integrity artifact missing or symlinked: $req"
+              exit 1
+            fi
+          done
+
+          CI_WORK="$(mktemp -d "${RUNNER_TEMP:-$PWD}/.b4l-verify.XXXXXX")"
+          trap 'rm -rf -- "${CI_WORK:-}"' EXIT
+          chmod 700 "$CI_WORK"
+          grep -vE '^[[:space:]]*#' extras/manifest.sha256 | grep -vE '^[[:space:]]*$' | tr -d '\r' > "${CI_WORK}/clean.sha256"
+          if [ ! -s "${CI_WORK}/clean.sha256" ]; then
+            echo "ERROR: extras/manifest.sha256 contains no valid hashes!"
+            exit 1
+          fi
+          ( cd extras && sha256sum --strict -c "${CI_WORK}/clean.sha256" )
+          openssl pkeyutl -verify -pubin -inkey extras/official-ed25519.pub -rawin \
+            -in extras/manifest.sha256 -sigfile extras/manifest.sha256.sig
+
+      - name: Functional Installer Sanity Test
+        run: |
+          set -euo pipefail
+          B4L_BIN="./bin/bash4llm"
+          [ -f "$B4L_BIN" ] || B4L_BIN="./bash4llm"
+          chmod +x "$B4L_BIN"
+          CI_WORK="$(mktemp -d "${RUNNER_TEMP:-$PWD}/.b4l-inst.XXXXXX")"
+          trap 'rm -rf -- "${CI_WORK:-}"' EXIT
+          mkdir -p "${CI_WORK}/bash4llm.d" "${CI_WORK}/extras-src"
+          chmod 700 "$CI_WORK" "${CI_WORK}/bash4llm.d" "${CI_WORK}/extras-src"
+          cp -R -P ./extras/. "${CI_WORK}/extras-src/"
+          chmod -R go-rwx -- "${CI_WORK}/extras-src"
+          BASH4LLM_DIR="${CI_WORK}/bash4llm.d" BASH4LLM_VAULT_ENABLED=0 "$B4L_BIN" --install-extras "${CI_WORK}/extras-src"
+
   update-and-verify:
+    if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -33,116 +87,58 @@ jobs:
           token: ${{ secrets.GH_AUTOMATION_TOKEN || github.token }}
           fetch-depth: 0
 
-      - name: 1. Generate and Sign Manifest
+      - name: 1. Generate and Sign Manifest (Fail-Closed if Key Missing)
         env:
           ED25519_PRIVATE_KEY: ${{ secrets.ED25519_SIGNING_KEY }}
         run: |
           set -euo pipefail
           chmod +x tools/generate-manifest.sh
-
-          if [ -n "${ED25519_PRIVATE_KEY:-}" ]; then
-            CI_KEY_DIR="$(mktemp -d "${RUNNER_TEMP:-$PWD}/.b4l-key.XXXXXX")"
-            trap 'rm -rf -- "${CI_KEY_DIR:-}"' EXIT
-            chmod 700 "$CI_KEY_DIR"
-            CI_KEY_FILE="${CI_KEY_DIR}/ed25519.pem"
-            ( umask 077; printf '%s\n' "$ED25519_PRIVATE_KEY" | tr -d '\r' > "$CI_KEY_FILE" )
-            chmod 600 "$CI_KEY_FILE"
-            ./tools/generate-manifest.sh --key "$CI_KEY_FILE"
-          else
-            echo "ℹ️ Private key secret not set. Generating manifest without signature..."
-            ./tools/generate-manifest.sh --no-sign-if-missing-key
+          if [ -z "${ED25519_PRIVATE_KEY:-}" ]; then
+            echo "INFO: ED25519_SIGNING_KEY secret not configured; skipping regeneration and verifying committed manifest."
+            exit 0
           fi
+          CI_KEY_DIR="$(mktemp -d "${RUNNER_TEMP:-$PWD}/.b4l-key.XXXXXX")"
+          trap 'rm -rf -- "${CI_KEY_DIR:-}"' EXIT
+          chmod 700 "$CI_KEY_DIR"
+          CI_KEY_FILE="${CI_KEY_DIR}/ed25519.pem"
+          ( umask 077; printf '%s\n' "$ED25519_PRIVATE_KEY" | tr -d '\r' > "$CI_KEY_FILE" )
+          chmod 600 "$CI_KEY_FILE"
+          ./tools/generate-manifest.sh --key "$CI_KEY_FILE"
 
-      - name: 2. Commit & Push Official Manifest Updates (Main & Dispatch Only)
-        if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' }}
-        uses: stefanzweifel/git-auto-commit-action@v5.1.0
-        with:
-          commit_message: "chore(security): auto-update extras manifest & signatures"
-          file_pattern: "extras/manifest.sha256* extras/official-ed25519.pub"
-
-      - name: 3. Direct Cryptographic SHA-256 Verification
+      - name: 2. Verify SHA-256, Ed25519 Signature & Installer BEFORE Commit
         run: |
           set -euo pipefail
-          
-          MANIFEST_FILE="extras/manifest.sha256"
-
-          if [ ! -f "$MANIFEST_FILE" ]; then
-            echo "❌ CRITICAL ERROR: $MANIFEST_FILE is missing!"
-            exit 1
-          fi
-
-          TMP_CLEAN_MANIFEST="$(mktemp)"
-          grep -vE '^[[:space:]]*#' "$MANIFEST_FILE" | grep -vE '^[[:space:]]*$' | tr -d '\r' > "$TMP_CLEAN_MANIFEST"
-
-          if [ ! -s "$TMP_CLEAN_MANIFEST" ]; then
-            echo "❌ ERROR: $MANIFEST_FILE contains no valid hashes!"
-            rm -f "$TMP_CLEAN_MANIFEST"
-            exit 1
-          fi
-
-          echo "🔍 Verifying SHA-256 digests in extras/..."
-          (
-            cd extras
-            sha256sum --strict -c "$TMP_CLEAN_MANIFEST"
-          )
-          rm -f "$TMP_CLEAN_MANIFEST"
-          echo "✅ All SHA-256 digests match manifest!"
-
-      - name: 4. Ed25519 Signature Verification (If Signature Present)
-        run: |
-          set -euo pipefail
-
-          SIG_FILE="extras/manifest.sha256.sig"
-          PUBKEY_FILE="extras/official-ed25519.pub"
-          MANIFEST_FILE="extras/manifest.sha256"
-
-          if [ -f "$SIG_FILE" ]; then
-            echo "🔍 Signature file detected ($SIG_FILE). Verifying Ed25519 signature..."
-            if [ ! -f "$PUBKEY_FILE" ]; then
-              echo "❌ ERROR: Signature file present ($SIG_FILE) but public key ($PUBKEY_FILE) is missing!"
+          for req in extras/manifest.sha256 extras/manifest.sha256.sig extras/official-ed25519.pub; do
+            if [ ! -s "$req" ] || [ -L "$req" ]; then
+              echo "ERROR: Required integrity artifact missing or symlinked: $req"
               exit 1
             fi
-
-            if command -v openssl >/dev/null 2>&1; then
-              openssl pkeyutl -verify -pubin -inkey "$PUBKEY_FILE" -rawin -in "$MANIFEST_FILE" -sigfile "$SIG_FILE"
-              echo "✅ Ed25519 signature verified successfully via OpenSSL!"
-            elif command -v ssh-keygen >/dev/null 2>&1; then
-              ssh-keygen -Y verify -f "$PUBKEY_FILE" -I "bash4llm-manifest" -n "file" -s "$SIG_FILE" < "$MANIFEST_FILE"
-              echo "✅ Ed25519 signature verified successfully via ssh-keygen!"
-            else
-              echo "❌ ERROR: Neither openssl nor ssh-keygen is available for signature verification!"
-              exit 1
-            fi
-          else
-            echo "ℹ️ No signature file ($SIG_FILE) present in repository. Skipping signature check."
-          fi
-
-      - name: 5. Functional Installer Sanity Test
-        run: |
-          set -euo pipefail
-          B4L_BIN="./bin/bash4llm"
-          [ -f "$B4L_BIN" ] || B4L_BIN="./bash4llm"
-          if [ ! -f "$B4L_BIN" ]; then
-            echo "❌ ERROR: Executable file 'bash4llm' not found in repository!"
-            exit 1
-          fi
-          chmod +x "$B4L_BIN"
+          done
 
           CI_WORK="$(mktemp -d "${RUNNER_TEMP:-$PWD}/.b4l-inst.XXXXXX")"
           trap 'rm -rf -- "${CI_WORK:-}"' EXIT
-          mkdir -p "${CI_WORK}/bash4llm.d" "${CI_WORK}/extras-src"
-          chmod 700 "$CI_WORK" "${CI_WORK}/bash4llm.d" "${CI_WORK}/extras-src"
-
-          # Stage ./extras unmodified (only tightening permissions to go-rwx for validate_path_security).
-          # With generate-manifest.sh moved to tools/, the entire extras/ tree must match the closed allowlist.
-          cp -R -P ./extras/. "${CI_WORK}/extras-src/"
-          chmod -R go-rwx -- "${CI_WORK}/extras-src"
-
-          # Core v2.9.0.0 requires a valid Ed25519 signature (fail-closed rc=17 if missing/invalid).
-          if [ ! -s "${CI_WORK}/extras-src/manifest.sha256.sig" ] || [ ! -s "${CI_WORK}/extras-src/official-ed25519.pub" ]; then
-            echo "FAIL/BLOCKED: extras/manifest.sha256.sig o official-ed25519.pub assenti (Core fail-closed rc=17)."
+          chmod 700 "$CI_WORK"
+          grep -vE '^[[:space:]]*#' extras/manifest.sha256 | grep -vE '^[[:space:]]*$' | tr -d '\r' > "${CI_WORK}/clean.sha256"
+          if [ ! -s "${CI_WORK}/clean.sha256" ]; then
+            echo "ERROR: extras/manifest.sha256 contains no valid hashes!"
             exit 1
           fi
+          ( cd extras && sha256sum --strict -c "${CI_WORK}/clean.sha256" )
+          openssl pkeyutl -verify -pubin -inkey extras/official-ed25519.pub -rawin \
+            -in extras/manifest.sha256 -sigfile extras/manifest.sha256.sig
 
+          B4L_BIN="./bin/bash4llm"
+          [ -f "$B4L_BIN" ] || B4L_BIN="./bash4llm"
+          chmod +x "$B4L_BIN"
+          mkdir -p "${CI_WORK}/bash4llm.d" "${CI_WORK}/extras-src"
+          chmod 700 "${CI_WORK}/bash4llm.d" "${CI_WORK}/extras-src"
+          cp -R -P ./extras/. "${CI_WORK}/extras-src/"
+          chmod -R go-rwx -- "${CI_WORK}/extras-src"
           BASH4LLM_DIR="${CI_WORK}/bash4llm.d" BASH4LLM_VAULT_ENABLED=0 "$B4L_BIN" --install-extras "${CI_WORK}/extras-src"
-          echo "✅ Installer sanity test passed (Ed25519 fail-closed verified)!"
+
+      - name: 3. Commit & Push Verified Manifest Updates (Main & Dispatch Only)
+        if: ${{ success() }}
+        uses: stefanzweifel/git-auto-commit-action@v5.1.0
+        with:
+          commit_message: "chore(security): auto-update extras manifest & signatures"
+          file_pattern: "extras/manifest.sha256 extras/manifest.sha256.sig extras/official-ed25519.pub"

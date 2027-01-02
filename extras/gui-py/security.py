@@ -190,6 +190,8 @@ def atomic_write_text(dest_path: str, content: str, mode: int = 0o600) -> None:
         raise PermissionError(f"Unsafe destination directory: {dest_dir}")
     if os.path.islink(dest_path) or (os.path.exists(dest_path) and not os.path.isfile(dest_path)):
         raise PermissionError(f"Destination is symlink or non-regular file: {dest_path}")
+    if os.path.exists(dest_path) and not verify_safe_regular_file(dest_path, check_nlink=True):
+        raise PermissionError(f"Existing destination failed security check: {dest_path}")
 
     fd, tmp_path = tempfile.mkstemp(prefix=".b4l-gui-", dir=dest_dir)
     try:
@@ -379,6 +381,18 @@ def verify_loopback_host(request: Request) -> None:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Malformed Host header"
+        )
+    try:
+        port = request.url.port
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Malformed Host port"
+        )
+    if port is not None and not (1 <= port <= 65535):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid Host port"
         )
     host_name = (request.url.hostname or "").lower()
     allowed_hostnames: Set[str] = {"127.0.0.1", "localhost", "::1"}

@@ -83,7 +83,7 @@ Definite in `SECTION: PRECORE_BOOT_SETUP_SHELL`:
 
 * `VALIDATE_SML` *(Integer, Default: `0`)*: Toggle principale per la validazione sintattica SML v2.0. Impostato a `1` quando viene passato `--validate-sml`.
 * `VALIDATE_REGEX` *(String, Default: `""`)*: Pattern POSIX Extended Regular Expression (ERE) passato tramite `--validate-regex`. Valutato concorrentemente con la validazione SML.
-* `BASH4LLM_ERR_PARSE` *(Integer, Constant: `13`)*: Codice di uscita POSIX canonico per violazioni di sintassi e parser (`BASH4LLMERR_PARSE=13`).
+* `BASH4LLM_ERR_PARSE` *(Integer, Constant: `13`)*: Codice di uscita POSIX canonico per violazioni di sintassi e parser.
 
 ### 2.2 Gatekeeper di Parsing CLI
 Analizzati in `SECTION: CORE_SETUP_CLI_PARSE`:
@@ -295,7 +295,7 @@ Defined in `SECTION: PRECORE_BOOT_SETUP_SHELL`:
 
 * `VALIDATE_SML` *(Integer, Default: `0`)*: Master toggle for SML v2.0 syntactic validation. Set to `1` when `--validate-sml` is passed.
 * `VALIDATE_REGEX` *(String, Default: `""`)*: POSIX Extended Regular Expression (ERE) pattern passed via `--validate-regex`. Evaluated concurrently with SML validation.
-* `BASH4LLM_ERR_PARSE` *(Integer, Constant: `13`)*: Canonical POSIX exit code for syntax and parser violations (`BASH4LLMERR_PARSE=13`).
+* `BASH4LLM_ERR_PARSE` *(Integer, Constant: `13`)*: Canonical POSIX exit code for syntax and parser violations.
 
 ### 2.2 CLI Parsing Gatekeepers
 Parsed in `SECTION: CORE_SETUP_CLI_PARSE`:

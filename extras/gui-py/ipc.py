@@ -12,6 +12,7 @@
 
 import asyncio
 import codecs
+import gzip
 import hashlib
 import json
 import os
@@ -27,6 +28,7 @@ from typing import Dict, Any, List, Optional, Tuple
 from models import Job, JobState, TerminationCause
 from security import (
     MAX_ATTACHMENTS,
+    MAX_REQUEST_BODY_BYTES,
     MAX_RESPONSE_BYTES,
     MAX_UPLOAD_BYTES,
     MODEL_NAME_REGEX,
@@ -313,6 +315,12 @@ async def execute_job_subprocess(
             cmd.append("--sanitize")
 
         stdin_payload = (job.prompt or "").encode("utf-8")
+        if stdin_payload and not validate_text_bytes(stdin_payload):
+            _fail_job_sync(job, sse_queue, 17, "Prompt rejected: invalid UTF-8 or forbidden control/bidi bytes")
+            return
+        if job.system_prompt and not validate_text_bytes(job.system_prompt.encode("utf-8")):
+            _fail_job_sync(job, sse_queue, 17, "System prompt rejected: invalid UTF-8 or forbidden control/bidi bytes")
+            return
 
         if job.attachments:
             if len(job.attachments) > MAX_ATTACHMENTS:
@@ -410,6 +418,8 @@ async def execute_job_subprocess(
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass
 
+        out_chunks: List[str] = []
+
         async def stdout_reader():
             if not process or not process.stdout:
                 return
@@ -433,7 +443,7 @@ async def execute_job_subprocess(
                     continue
                 segment = decoder.decode(chunk, final=False)
                 if segment:
-                    job.prompt_response += segment
+                    out_chunks.append(segment)
                     job.sse_sequence += 1
                     await sse_queue.put({
                         "id": job.sse_sequence,
@@ -443,7 +453,7 @@ async def execute_job_subprocess(
             if not truncated:
                 tail = decoder.decode(b"", final=True)
                 if tail:
-                    job.prompt_response += tail
+                    out_chunks.append(tail)
                     job.sse_sequence += 1
                     await sse_queue.put({
                         "id": job.sse_sequence,
@@ -479,6 +489,7 @@ async def execute_job_subprocess(
                         pass
 
         await asyncio.gather(stdin_writer(), stdout_reader(), stderr_reader(), process.wait())
+        job.prompt_response = "".join(out_chunks)
 
         job.exit_code = process.returncode
 
@@ -622,11 +633,9 @@ def read_thread_history_ndjson(history_dir: str, thread_id: str) -> List[Dict[st
         except OSError:
             continue
         base_matches = []
-        seg_matches = []
+        seg_matches: List[Tuple[int, str]] = []
         for fname in entries:
-            if fname.endswith(".gz"):
-                continue
-            if not _matches_thread_segment(fname, sha256_hex, thread_id, allow_gz=False):
+            if not _matches_thread_segment(fname, sha256_hex, thread_id, allow_gz=True):
                 continue
             full_p = os.path.join(d, fname)
             if not verify_safe_regular_file(full_p, check_nlink=True):
@@ -634,8 +643,12 @@ def read_thread_history_ndjson(history_dir: str, thread_id: str) -> List[Dict[st
             if fname in (f"{sha256_hex}.ndjson", f"{thread_id}.ndjson"):
                 base_matches.append(full_p)
             else:
-                seg_matches.append(full_p)
-        files_to_read.extend(base_matches + seg_matches)
+                stem = fname[len(sha256_hex) + 1 :] if fname.startswith(f"{sha256_hex}.") else fname[len(thread_id) + 1 :]
+                idx_s = stem[:-10] if stem.endswith(".ndjson.gz") else stem[:-7]
+                seg_idx = int(idx_s) if idx_s.isdigit() else 0
+                seg_matches.append((seg_idx, full_p))
+        seg_matches.sort(key=lambda item: item[0])
+        files_to_read.extend([p for _, p in seg_matches] + base_matches)
         if files_to_read:
             break
 
@@ -649,7 +662,29 @@ def read_thread_history_ndjson(history_dir: str, thread_id: str) -> List[Dict[st
         if remaining <= 0:
             break
         try:
-            raw = read_safe_bytes(file_path, remaining, check_nlink=True)
+            if file_path.endswith(".gz"):
+                if not is_path_no_symlinks(file_path, allow_nonexistent=False):
+                    continue
+                rfd = os.open(file_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                try:
+                    st = os.fstat(rfd)
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
+                    if sys.platform != "win32" and (
+                        st.st_uid != os.geteuid() or (st.st_mode & 0o022) != 0 or (st.st_mode & 0o7000) != 0 or st.st_nlink != 1
+                    ):
+                        continue
+                    with os.fdopen(rfd, "rb") as raw_fh:
+                        rfd = -1
+                        with gzip.GzipFile(fileobj=raw_fh, mode="rb") as gz_fh:
+                            raw = gz_fh.read(remaining + 1)
+                            if len(raw) > remaining:
+                                raw = raw[:remaining]
+                finally:
+                    if rfd != -1:
+                        os.close(rfd)
+            else:
+                raw = read_safe_bytes(file_path, remaining, check_nlink=True)
         except Exception:
             continue
         total_read += len(raw)

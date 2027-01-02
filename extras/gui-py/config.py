@@ -122,6 +122,21 @@ class Config:
         os.path.join(_resolve_default_bash4llm_dir(), "templates")
     ))
 
+    @staticmethod
+    def _verify_core_file(path: str) -> bool:
+        if not _is_path_no_symlinks_local(path):
+            return False
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return False
+        if not stat.S_ISREG(st.st_mode) or not os.access(path, os.R_OK):
+            return False
+        if sys.platform != "win32":
+            if st.st_uid != os.geteuid() or (st.st_mode & 0o022) != 0 or (st.st_mode & 0o7000) != 0 or st.st_nlink != 1:
+                return False
+        return True
+
     @property
     def core_script_path(self) -> str:
         """
@@ -130,26 +145,24 @@ class Config:
         """
         env_core = os.environ.get("BASH4LLM_CORE_SCRIPT")
         if env_core:
-            if not _is_path_no_symlinks_local(env_core) or not os.path.isfile(env_core) or not os.access(env_core, os.R_OK):
+            if not self._verify_core_file(env_core):
                 raise PermissionError(
-                    f"BASH4LLM_CORE_SCRIPT is missing, unreadable, non-regular, or traverses a symlink: {env_core}"
+                    f"BASH4LLM_CORE_SCRIPT is missing, unreadable, non-regular, insecure, or traverses a symlink: {env_core}"
                 )
             return os.path.abspath(env_core)
 
-        # 1. Fallback per runtime installato (3 livelli: bash4llm.d/extras/gui-py/ -> ../../../bash4llm)
-        path_3_up = os.path.abspath(os.path.join(self.script_dir, "..", "..", "..", "bash4llm"))
-        if os.path.islink(path_3_up):
-            raise PermissionError(f"Core script path must not be a symlink: {path_3_up}")
-        if _is_path_no_symlinks_local(path_3_up) and os.path.isfile(path_3_up) and os.access(path_3_up, os.R_OK):
-            return path_3_up
-
-        # 2. Fallback per sorgente repository (2 livelli: extras/gui-py/ -> ../../bash4llm)
-        path_2_up = os.path.abspath(os.path.join(self.script_dir, "..", "..", "bash4llm"))
-        if os.path.islink(path_2_up):
-            raise PermissionError(f"Core script path must not be a symlink: {path_2_up}")
-        if _is_path_no_symlinks_local(path_2_up) and os.path.isfile(path_2_up) and os.access(path_2_up, os.R_OK):
-            return path_2_up
+        candidates = (
+            os.path.abspath(os.path.join(self.script_dir, "..", "..", "..", "bin", "bash4llm")),
+            os.path.abspath(os.path.join(self.script_dir, "..", "..", "..", "bash4llm")),
+            os.path.abspath(os.path.join(self.script_dir, "..", "..", "bin", "bash4llm")),
+            os.path.abspath(os.path.join(self.script_dir, "..", "..", "bash4llm")),
+        )
+        for cand in candidates:
+            if os.path.islink(cand):
+                raise PermissionError(f"Core script path must not be a symlink: {cand}")
+            if self._verify_core_file(cand):
+                return cand
 
         raise FileNotFoundError(
-            f"Core script bash4llm not found at canonical locations: {path_3_up} or {path_2_up}"
+            f"Core script bash4llm not found at canonical locations: {', '.join(candidates)}"
         )

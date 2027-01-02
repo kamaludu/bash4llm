@@ -105,10 +105,7 @@ function syncSettingsFormFields() {
 
 // 1. Application Initialization Lifecycle
 document.addEventListener("DOMContentLoaded", async () => {
-  // A. Load fundamental UI localization
-  await loadLocalization();
-
-  // B. DEFENSE-IN-DEPTH EARLY-EXIT GUARD (Anti-Loop & Unauthenticated Protection)
+  // A. DEFENSE-IN-DEPTH EARLY-EXIT GUARD (Anti-Loop & Unauthenticated Protection)
   const pageType = document.body.dataset.page;
   const isStaticOrNonWorkspace = pageType === "error" || 
                                  pageType === "help" || 
@@ -116,13 +113,17 @@ document.addEventListener("DOMContentLoaded", async () => {
                                  !$("chat-form");
 
   if (isStaticOrNonWorkspace) {
+    await loadLocalization();
     return;
   }
 
-  // C. AUTH URL CLEANUP (Bootstrap UX enhancement without triggering navigation/reload)
+  // B. AUTH URL CLEANUP before async fetches so the one-time token never lingers in the address bar
   if (window.location.pathname === "/auth") {
     window.history.replaceState({}, document.title, "/");
   }
+
+  // C. Load fundamental UI localization
+  await loadLocalization();
 
   // Restore saved active thread from LocalStorage only if valid
   const savedThread = localStorage.getItem("bash4llm_current_thread");
@@ -742,13 +743,22 @@ function setupEventListeners() {
     currentProvider = $("select-provider")?.value || currentProvider;
     currentModel = $("select-model")?.value || currentModel;
     systemPrompt = $("input-system-prompt")?.value.trim() || "";
-    temperature = parseFloat($("input-temperature")?.value || "1.0");
 
-    const maxTokVal = $("input-max-tokens")?.value;
-    maxTokens = maxTokVal ? parseInt(maxTokVal) : null;
+    const rawTemp = parseFloat($("input-temperature")?.value || "1.0");
+    temperature = (Number.isFinite(rawTemp) && rawTemp >= 0.0 && rawTemp <= 2.0) ? rawTemp : 1.0;
 
-    threadWindow = parseInt($("input-thread-window")?.value || "10");
-    targetBytes = parseInt($("select-target-bytes")?.value || "32768");
+    const maxTokRaw = ($("input-max-tokens")?.value || "").trim();
+    const parsedMaxTok = maxTokRaw ? parseInt(maxTokRaw, 10) : null;
+    maxTokens = (parsedMaxTok !== null && Number.isInteger(parsedMaxTok) && parsedMaxTok >= 1 && parsedMaxTok <= 128000) ? parsedMaxTok : null;
+
+    contextMode = $("select-context-mode")?.value || contextMode;
+
+    const parsedWin = parseInt($("input-thread-window")?.value || "10", 10);
+    threadWindow = (Number.isInteger(parsedWin) && parsedWin >= 0 && parsedWin <= 100) ? parsedWin : 10;
+
+    const parsedTarget = parseInt($("select-target-bytes")?.value || "32768", 10);
+    targetBytes = (Number.isInteger(parsedTarget) && parsedTarget >= 1 && parsedTarget <= 1048576) ? parsedTarget : 32768;
+
     sanitizeOutput = $("check-sanitize")?.checked ?? true;
     isStreamEnabled = $("check-settings-stream")?.checked ?? true;
 
@@ -763,6 +773,7 @@ function setupEventListeners() {
     if ($("input-master-password")) $("input-master-password").value = "";
     if ($("input-confirm-password")) $("input-confirm-password").value = "";
     if ($("input-vault-api-key")) $("input-vault-api-key").value = "";
+    if ($("input-vault-custom-provider")) $("input-vault-custom-provider").value = "";
     if ($("vault-recovery-key")) $("vault-recovery-key").textContent = "";
     $("vault-recovery-notice")?.classList.add("hidden");
   };

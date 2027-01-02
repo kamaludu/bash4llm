@@ -41,16 +41,30 @@ if [ -n "${BASH4LLM_CORE_SCRIPT:-}" ]; then
     printf 'bash4llm-gui: FATAL ERROR: Resolved BASH4LLM_CORE_SCRIPT is unsafe.\n' >&2
     exit 17
   fi
-elif [ -L "${SCRIPT_DIR}/../../bash4llm" ] || [ -L "${SCRIPT_DIR}/../../../bash4llm" ]; then
-  printf 'bash4llm-gui: FATAL ERROR: Core script candidate is a symbolic link.\n' >&2
-  exit 17
-elif [ -f "${SCRIPT_DIR}/../../bash4llm" ] && [ -r "${SCRIPT_DIR}/../../bash4llm" ]; then
-  CORE_SCRIPT="$(cd -P -- "${SCRIPT_DIR}/../../" >/dev/null 2>&1 && pwd -P)/bash4llm"
-elif [ -f "${SCRIPT_DIR}/../../../bash4llm" ] && [ -r "${SCRIPT_DIR}/../../../bash4llm" ]; then
-  CORE_SCRIPT="$(cd -P -- "${SCRIPT_DIR}/../../../" >/dev/null 2>&1 && pwd -P)/bash4llm"
 else
-  printf 'bash4llm-gui: FATAL ERROR: Core script bash4llm not found at canonical path.\n' >&2
-  exit 15
+  _cand_2="$(cd -P -- "${SCRIPT_DIR}/../.." >/dev/null 2>&1 && pwd -P || true)"
+  _cand_3="$(cd -P -- "${SCRIPT_DIR}/../../.." >/dev/null 2>&1 && pwd -P || true)"
+  CORE_SCRIPT=""
+  for _cand in \
+    "${_cand_3:+${_cand_3}/bin/bash4llm}" \
+    "${_cand_3:+${_cand_3}/bash4llm}" \
+    "${_cand_2:+${_cand_2}/bin/bash4llm}" \
+    "${_cand_2:+${_cand_2}/bash4llm}"; do
+    [ -n "$_cand" ] || continue
+    if [ -L "$_cand" ]; then
+      printf 'bash4llm-gui: FATAL ERROR: Core script candidate must not be a symbolic link: %s\n' "$_cand" >&2
+      exit 17
+    fi
+    if [ -f "$_cand" ] && [ -r "$_cand" ]; then
+      CORE_SCRIPT="$_cand"
+      break
+    fi
+  done
+  unset _cand_2 _cand_3 _cand
+  if [ -z "$CORE_SCRIPT" ]; then
+    printf 'bash4llm-gui: FATAL ERROR: Core script bash4llm not found at canonical path.\n' >&2
+    exit 15
+  fi
 fi
 export BASH4LLM_CORE_SCRIPT="${CORE_SCRIPT}"
 
@@ -92,5 +106,41 @@ if [ -n "$MISSING_DEPS" ]; then
   exit 15
 fi
 
-# 4. Delegate Execution to Python Adapter Entrypoint (-B avoids writing .pyc into signed extras)
+# 4. Verify integrity of Python GUI modules via Core Ed25519 + SHA-256 before execution
+_gui_extras_dir="${BASH4LLM_EXTRAS_DIR:-}"
+if [ -z "$_gui_extras_dir" ]; then
+  _gui_extras_dir="$(cd -P -- "${SCRIPT_DIR}/.." >/dev/null 2>&1 && pwd -P || true)"
+fi
+(
+  _gui_stg=""
+  trap '[ -n "${_gui_stg:-}" ] && [ ! -L "$_gui_stg" ] && rm -f -- "$_gui_stg" 2>/dev/null || true' EXIT
+  trap '[ -n "${_gui_stg:-}" ] && [ ! -L "$_gui_stg" ] && rm -f -- "$_gui_stg" 2>/dev/null || true; exit 130' INT
+  trap '[ -n "${_gui_stg:-}" ] && [ ! -L "$_gui_stg" ] && rm -f -- "$_gui_stg" 2>/dev/null || true; exit 143' TERM
+  BASH4LLM_EXTRAS_DIR="${_gui_extras_dir}"
+  export BASH4LLM_EXTRAS_DIR
+  BASH4LLM_SOURCE_ONLY=1
+  BASH4LLM_VAULT_ENABLED=0
+  # shellcheck source=/dev/null
+  . "$CORE_SCRIPT" >/dev/null || exit $?
+  validate_path_security "$CORE_SCRIPT" || exit 17
+  safe_mkdir "$BASH4LLM_TMPDIR" 700 || exit $?
+  for _pyf in main.py config.py models.py security.py ipc.py; do
+    _pysrc="${SCRIPT_DIR}/${_pyf}"
+    if [ -L "$_pysrc" ] || [ ! -f "$_pysrc" ] || [ ! -r "$_pysrc" ] || ! validate_path_security "$_pysrc"; then
+      exit 17
+    fi
+    _gui_stg="$(_tmpf file "$BASH4LLM_TMPDIR" "staged.gui" 2>/dev/null || true)"
+    [ -n "$_gui_stg" ] && _safe_copy_regular_file "$_pysrc" "$_gui_stg" && [ ! -L "$_gui_stg" ] && [ -f "$_gui_stg" ] || exit 17
+    verify_module_integrity "$_gui_stg" "vendor" "gui-py/${_pyf}" || exit 17
+    rm -f -- "$_gui_stg" 2>/dev/null || true
+    _gui_stg=""
+  done
+) || {
+  _iv_rc=$?
+  printf 'bash4llm-gui: FATAL ERROR: Integrity verification failed for GUI Python modules (rc=%d).\n' "$_iv_rc" >&2
+  exit "$_iv_rc"
+}
+unset _gui_extras_dir
+
+# 5. Delegate Execution to Python Adapter Entrypoint (-B avoids writing .pyc into signed extras)
 exec "$PYTHON_BIN" -B "${MAIN_PY}" "$@"
