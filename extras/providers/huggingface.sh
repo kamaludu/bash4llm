@@ -42,7 +42,12 @@ buildpayload_huggingface() {
     endpoint_url="$(B4L_MODEL="${MODEL:-}" LC_ALL=C _run_clean_env awk -F'|' '
       { sub(/\r$/, "") }
       /^[[:space:]]*($|#)/ { next }
-      $1 == ENVIRON["B4L_MODEL"] { print $2; exit }
+      {
+        m = $1; u = $2
+        sub(/^[[:space:]]+/, "", m); sub(/[[:space:]]+$/, "", m)
+        sub(/^[[:space:]]+/, "", u); sub(/[[:space:]]+$/, "", u)
+        if (m == ENVIRON["B4L_MODEL"]) { print u; exit }
+      }
     ' "$hf_file" 2>/dev/null || true)"
     if [ -n "$endpoint_url" ] && ! _validate_provider_url "$endpoint_url"; then
       log_error "SEC" "Rejected disallowed endpoint URL from hf_endpoints (D1)"
@@ -145,7 +150,12 @@ call_api_huggingface() {
     endpoint_url="$(B4L_MODEL="${MODEL:-}" LC_ALL=C _run_clean_env awk -F'|' '
       { sub(/\r$/, "") }
       /^[[:space:]]*($|#)/ { next }
-      $1 == ENVIRON["B4L_MODEL"] { print $2; exit }
+      {
+        m = $1; u = $2
+        sub(/^[[:space:]]+/, "", m); sub(/[[:space:]]+$/, "", m)
+        sub(/^[[:space:]]+/, "", u); sub(/[[:space:]]+$/, "", u)
+        if (m == ENVIRON["B4L_MODEL"]) { print u; exit }
+      }
     ' "$hf_file" 2>/dev/null || true)"
     if [ -n "$endpoint_url" ]; then
       if ! _validate_provider_url "$endpoint_url"; then
@@ -221,7 +231,12 @@ call_api_streaming_huggingface() {
     endpoint_url="$(B4L_MODEL="${MODEL:-}" LC_ALL=C _run_clean_env awk -F'|' '
       { sub(/\r$/, "") }
       /^[[:space:]]*($|#)/ { next }
-      $1 == ENVIRON["B4L_MODEL"] { print $2; exit }
+      {
+        m = $1; u = $2
+        sub(/^[[:space:]]+/, "", m); sub(/[[:space:]]+$/, "", m)
+        sub(/^[[:space:]]+/, "", u); sub(/[[:space:]]+$/, "", u)
+        if (m == ENVIRON["B4L_MODEL"]) { print u; exit }
+      }
     ' "$hf_file" 2>/dev/null || true)"
     if [ -n "$endpoint_url" ]; then
       if ! _validate_provider_url "$endpoint_url"; then
@@ -387,10 +402,12 @@ hf_add_endpoint() {
   local hf_file="${hf_dir}/hf_endpoints"
   local tmp_file=""
 
-  if [ "${DRY_RUN:-0}" = "1" ]; then
-    printf 'hf_add_endpoint: ERROR: Cannot modify hf_endpoints in DRY_RUN mode.\n' >&2
-    return "${BASH4LLM_ERR_TMP:-15}"
-  fi
+  case "${DRY_RUN:-0}" in
+    1|true|TRUE|True|yes|YES|Yes)
+      printf 'hf_add_endpoint: ERROR: Cannot modify hf_endpoints in DRY_RUN mode.\n' >&2
+      return "${BASH4LLM_ERR_TMP:-15}"
+      ;;
+  esac
   if [ -z "$model" ] || [ -z "$url" ]; then
     printf 'Usage: hf_add_endpoint "<model_id>" "<endpoint_url>"\n' >&2
     return 1
@@ -420,6 +437,10 @@ hf_add_endpoint() {
 
   if [ -L "$hf_dir" ] || [ -L "$hf_file" ] || { [ -e "$hf_file" ] && [ ! -f "$hf_file" ]; }; then
     printf 'hf_add_endpoint: ERROR: Unsafe symlink or non-regular path: %s\n' "$hf_file" >&2
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if [ -f "$hf_file" ] && type validate_path_security >/dev/null 2>&1 && ! validate_path_security "$hf_file"; then
+    printf 'hf_add_endpoint: ERROR: hf_endpoints failed path security validation: %s\n' "$hf_file" >&2
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
   if [ ! -d "$hf_dir" ]; then
@@ -454,10 +475,12 @@ hf_remove_endpoint() {
   local hf_file="${hf_dir}/hf_endpoints"
   local tmp_file=""
 
-  if [ "${DRY_RUN:-0}" = "1" ]; then
-    printf 'hf_remove_endpoint: ERROR: Cannot modify hf_endpoints in DRY_RUN mode.\n' >&2
-    return "${BASH4LLM_ERR_TMP:-15}"
-  fi
+  case "${DRY_RUN:-0}" in
+    1|true|TRUE|True|yes|YES|Yes)
+      printf 'hf_remove_endpoint: ERROR: Cannot modify hf_endpoints in DRY_RUN mode.\n' >&2
+      return "${BASH4LLM_ERR_TMP:-15}"
+      ;;
+  esac
   if [ -z "$model" ]; then
     printf 'Usage: hf_remove_endpoint "<model_id>"\n' >&2
     return 1
@@ -470,6 +493,10 @@ hf_remove_endpoint() {
   esac
   if [ -L "$hf_dir" ] || [ -L "$hf_file" ] || { [ -e "$hf_file" ] && [ ! -f "$hf_file" ]; }; then
     printf 'hf_remove_endpoint: ERROR: Unsafe symlink or non-regular path: %s\n' "$hf_file" >&2
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  if [ -f "$hf_file" ] && type validate_path_security >/dev/null 2>&1 && ! validate_path_security "$hf_file"; then
+    printf 'hf_remove_endpoint: ERROR: hf_endpoints failed path security validation: %s\n' "$hf_file" >&2
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
   if [ ! -f "$hf_file" ]; then
