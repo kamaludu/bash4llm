@@ -293,7 +293,8 @@ if ! type read_secure_input >/dev/null 2>&1; then
       unset -f _rsi_cleanup 2>/dev/null || true
     }
 
-    trap '_rsi_cleanup; printf "\012" >&2; return 1' INT TERM
+    trap '_rsi_cleanup; printf "\012" >&2; return 130' INT
+    trap '_rsi_cleanup; printf "\012" >&2; return 143' TERM
 
     # Disable echo ON /dev/tty BEFORE displaying prompt
     if [ "$_is_tty" -eq 1 ]; then
@@ -491,7 +492,7 @@ _vault_encrypt_to_file() {
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
   if [ ! -d "$dest_dir" ]; then
-    safe_mkdir "$dest_dir" 700 || return 1
+    safe_mkdir "$dest_dir" 700 || return $?
   fi
   [ -w "$dest_dir" ] || return 1
 
@@ -633,6 +634,9 @@ _vault_decrypt_file() {
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
   [ -r "$src_file" ] || return 1
+  if type validate_path_security >/dev/null 2>&1; then
+    validate_path_security "$src_file" || return "${BASH4LLM_ERR_SEC:-17}"
+  fi
 
   src_base="$(basename -- "$src_file")"
   if [ -z "$expected_role" ]; then
@@ -1216,7 +1220,7 @@ vault_recover() {
     printf '  %sError: OpenSSL B4LV2/PBKDF2 support is missing.%s\n' "${C_RED:-}" "${C_RST:-}" >&2
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
-  if [ -L "${_B4L_CFG_DIR%/}" ] || [ -L "$_VAULT_REC_FILE" ] || [ -L "$_VAULT_FILE" ]; then
+  if [ -L "${_B4L_CFG_DIR%/}" ] || [ -L "$_VAULT_REC_FILE" ] || [ -L "$_VAULT_FILE" ] || [ -L "$_VAULT_DAT_FILE" ]; then
     printf '  %sSecurity Error: Symbolic link detected on vault path.%s\n' "${C_RED:-}" "${C_RST:-}" >&2
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
@@ -1408,17 +1412,20 @@ vault_manage_keys() {
             ;;
         esac
 
-        tmp_k="$(_tmpf file "${RUN_TMPDIR:-${BASH4LLM_TMPDIR:-${_B4L_CFG_DIR%/}}}" vault.k 2>/dev/null || true)"
-        if [ -z "$tmp_k" ] || [ -L "$tmp_k" ] || ! printf '%s' "$key_val" > "$tmp_k" 2>/dev/null; then
-          [ -n "$tmp_k" ] && [ ! -L "$tmp_k" ] && rm -f -- "$tmp_k" 2>/dev/null || true
-          key_val=""
-          printf '  %sError: Failed to stage key safely. Operation aborted.%s\n' "${C_BRED:-}" "${C_RST:-}" >&2
-          continue
-        fi
+        updated_payload="$(
+          tmp_k=""
+          trap '[ -n "${tmp_k:-}" ] && [ ! -L "$tmp_k" ] && rm -f -- "$tmp_k" 2>/dev/null || true' EXIT
+          trap '[ -n "${tmp_k:-}" ] && [ ! -L "$tmp_k" ] && rm -f -- "$tmp_k" 2>/dev/null || true; exit 130' INT
+          trap '[ -n "${tmp_k:-}" ] && [ ! -L "$tmp_k" ] && rm -f -- "$tmp_k" 2>/dev/null || true; exit 143' TERM
+          tmp_k="$(_tmpf file "${RUN_TMPDIR:-${BASH4LLM_TMPDIR:-${_B4L_CFG_DIR%/}}}" vault.k 2>/dev/null || true)"
+          [ -n "$tmp_k" ] && [ ! -L "$tmp_k" ] && printf '%s' "$key_val" > "$tmp_k" 2>/dev/null || exit 1
+          if type _run_clean_env >/dev/null 2>&1; then
+            printf '%s' "$current_payload" | _run_clean_env "$jq_bin" -c --arg p "$prov" --rawfile k "$tmp_k" '.[$p] = $k' 2>/dev/null
+          else
+            printf '%s' "$current_payload" | "$jq_bin" -c --arg p "$prov" --rawfile k "$tmp_k" '.[$p] = $k' 2>/dev/null
+          fi
+        )" || updated_payload=""
         key_val=""
-        updated_payload="$(printf '%s' "$current_payload" | "$jq_bin" -c --arg p "$prov" --rawfile k "$tmp_k" '.[$p] = $k' 2>/dev/null || true)"
-        rm -f -- "$tmp_k" 2>/dev/null || true
-        tmp_k=""
 
         if [ -n "$updated_payload" ] && printf '%s' "$updated_payload" | "$jq_bin" -e 'type == "object"' >/dev/null 2>&1; then
           if _vault_encrypt_to_file "$updated_payload" "$_VAULT_DAT_FILE" "$vault_key" "dat"; then
@@ -1595,11 +1602,51 @@ diagnose_tls_connection() {
     *[@%*]*) return 1 ;;
   esac
 
+  if type _validate_provider_url >/dev/null 2>&1; then
+    _validate_provider_url "$url" || return 1
+  fi
+
   if [[ "$authority" == \[* ]]; then
     if [[ "$authority" =~ ^\[([0-9a-fA-F:.]+)\](:([1-9][0-9]{0,4}))?$ ]]; then
       host="${BASH_REMATCH[1]}"
       [ -n "${BASH_REMATCH[3]:-}" ] && port="${BASH_REMATCH[3]}"
       is_ip=1
+      # Validate IPv6 structure when Core _validate_provider_url is unavailable
+      if ! type _validate_provider_url >/dev/null 2>&1; then
+        local _has_dc=0 _left="" _right="" _side="" _grp="" _gcnt=0 _sidx=0 _o=""
+        local -a _garr=()
+        [[ "$host" == *:::* ]] && return 1
+        if [[ "$host" == *::* ]]; then
+          _has_dc=1; _left="${host%%::*}"; _right="${host#*::}"
+          [[ "$_right" == *::* ]] && return 1
+        else
+          [[ "$host" == :* || "$host" == *: ]] && return 1
+          _left="$host"; _right=""
+        fi
+        for _sidx in 0 1; do
+          if [ "$_sidx" -eq 0 ]; then _side="$_left"; else _side="$_right"; fi
+          [ -z "$_side" ] && continue
+          [[ "$_side" == :* || "$_side" == *: ]] && return 1
+          IFS=':' read -r -a _garr <<< "$_side"
+          for _grp in ${_garr[@]+"${_garr[@]}"}; do
+            [ -n "$_grp" ] || return 1
+            if [[ "$_grp" == *.* ]]; then
+              [ "$_sidx" -eq 1 ] || [ "$_has_dc" -eq 0 ] || return 1
+              [ "$_grp" = "${_garr[$((${#_garr[@]} - 1))]}" ] || return 1
+              [[ "$_grp" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+              for _o in "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "${BASH_REMATCH[4]}"; do
+                [ "$((10#$_o))" -le 255 ] || return 1
+              done
+              _gcnt=$((_gcnt + 2))
+            elif [[ "$_grp" =~ ^[0-9a-fA-F]{1,4}$ ]]; then
+              _gcnt=$((_gcnt + 1))
+            else
+              return 1
+            fi
+          done
+        done
+        if [ "$_has_dc" -eq 1 ]; then [ "$_gcnt" -lt 8 ] || return 1; else [ "$_gcnt" -eq 8 ] || return 1; fi
+      fi
     else
       return 1
     fi
@@ -1609,6 +1656,14 @@ diagnose_tls_connection() {
     case "$host" in
       ""|-*|*-|*..*|.*|*.) return 1 ;;
     esac
+    [ "${#host}" -le 253 ] || return 1
+    local _lbl=""
+    local -a _lbls=()
+    IFS='.' read -r -a _lbls <<< "$host"
+    for _lbl in ${_lbls[@]+"${_lbls[@]}"}; do
+      [ -n "$_lbl" ] && [ "${#_lbl}" -le 63 ] || return 1
+      [[ "$_lbl" != -* && "$_lbl" != *- ]] || return 1
+    done
     if [[ "$host" =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
       if [ "$((10#${BASH_REMATCH[1]}))" -le 255 ] && [ "$((10#${BASH_REMATCH[2]}))" -le 255 ] \
          && [ "$((10#${BASH_REMATCH[3]}))" -le 255 ] && [ "$((10#${BASH_REMATCH[4]}))" -le 255 ]; then
@@ -1628,7 +1683,7 @@ diagnose_tls_connection() {
   ossl_bin="$(_resolve_openssl_bin "any" 2>/dev/null || true)"
   [ -n "$ossl_bin" ] && [ -x "$ossl_bin" ] && [ ! -d "$ossl_bin" ] || return 1
 
-  if timeout_bin="$(type -P timeout 2>/dev/null || true)" && [ -n "$timeout_bin" ]; then
+  if timeout_bin="$(type -P timeout 2>/dev/null || type -P gtimeout 2>/dev/null || true)" && [ -n "$timeout_bin" ]; then
     t_cmd=("$timeout_bin" 5)
   fi
 
