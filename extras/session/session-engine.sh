@@ -75,6 +75,26 @@ _se_validate_sid() {
   [[ "$sid" =~ ^[A-Za-z0-9._-]{1,128}$ ]]
 }
 
+# Validate bounded non-negative integers fail-closed (avoids 64-bit arithmetic overflow).
+_se_validate_int() {
+  local name="${1:-VALUE}" raw="${2:-}" def="${3:-0}" min="${4:-0}" max="${5:-104857600}" val=0
+  if [ -z "$raw" ]; then
+    printf '%s' "$def"
+    return 0
+  fi
+  if [[ ! "$raw" =~ ^[0-9]{1,12}$ ]]; then
+    _se_log err "invalid ${name} (expected integer ${min}..${max}): ${raw}"
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+  val="$((10#$raw))"
+  if [ "$val" -lt "$min" ] || [ "$val" -gt "$max" ]; then
+    _se_log err "invalid ${name} (expected integer ${min}..${max}): ${raw}"
+    return "${BASH4LLM_ERR_TMP:-15}"
+  fi
+  printf '%s' "$val"
+  return 0
+}
+
 _se_tmpf() {
   local base="${RUN_TMPDIR:-${BASH4LLM_TMPDIR:-}}" f=""
   [ -n "$base" ] && [ ! -L "${base%/}" ] && [ -d "$base" ] && [ -w "$base" ] || return 1
@@ -204,10 +224,10 @@ _se_list_segments_rev0() {
 # Safely decompresses a .gz segment into <dst> with strict decompression byte cap.
 # Return codes: 0=ok, 1=error/corrupt/missing gzip, 17=symlink or gzip bomb (> max_gz bytes).
 _se_decompress_safe() {
-  local src="${1:-}" dst="${2:-}" gzip_bin="" max_gz="${BASH4LLM_SESSION_MAX_GZ_BYTES:-10485760}"
+  local src="${1:-}" dst="${2:-}" gzip_bin="" max_gz=""
   local out_sz=0 rc_gz=0 rc_cap=0
   local -a ps=()
-  [[ "$max_gz" =~ ^[1-9][0-9]*$ ]] || max_gz=10485760
+  max_gz="$(_se_validate_int "BASH4LLM_SESSION_MAX_GZ_BYTES" "${BASH4LLM_SESSION_MAX_GZ_BYTES:-}" 10485760 1 104857600)" || return $?
   if [ -L "$src" ] || [ ! -f "$src" ] || [ ! -r "$src" ] || [ -L "$dst" ]; then
     return "${BASH4LLM_ERR_SEC:-17}"
   fi
@@ -332,27 +352,13 @@ _se_rotate_locked() {
   return 0
 }
 
-_se_segment_rotate_if_needed() {
-  local session_file="${1:-}" max_bytes="${BASH4LLM_SESSION_SEGMENT_MAX_BYTES:-1048576}"
-  local max_files="${BASH4LLM_SESSION_SEGMENT_MAX_FILES:-100}" lockfile="${session_file}.lock"
-  local sz=0 r_rc=0 dir="" base="" p="" bn="" stem="" idx="" excess=0 c_rc=0 rec=""
+_se_rotate_and_compress_locked() {
+  local session_file="${1:-}" max_bytes="${2:-1048576}" max_files="${3:-100}"
+  local r_rc=0 dir="" base="" p="" bn="" stem="" idx="" excess=0 c_rc=0 rec="" i=0
   local -a uncomp=() sorted_uncomp=()
 
-  [[ "$max_bytes" =~ ^[1-9][0-9]*$ ]] || max_bytes=1048576
-  [[ "$max_files" =~ ^[1-9][0-9]*$ ]] || max_files=100
-  if [ -L "$session_file" ] || { [ -e "$session_file" ] && [ ! -f "$session_file" ]; }; then
-    return "${BASH4LLM_ERR_SEC:-17}"
-  fi
-  [ -f "$session_file" ] || return 0
-  sz="$(_se_file_size "$session_file")" || return 1
-  [ "$sz" -gt "$max_bytes" ] || return 0
-
-  lock_exec "$lockfile" 10 -- _se_rotate_locked "$session_file" "$max_bytes" || r_rc=$?
-  if [ "$r_rc" -ne 0 ]; then
-    [ "$r_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ] && return "${BASH4LLM_ERR_SEC:-17}"
-    _se_log err "segment rotation failed for $session_file"
-    return 1
-  fi
+  _se_rotate_locked "$session_file" "$max_bytes" || r_rc=$?
+  [ "$r_rc" -eq 0 ] || return "$r_rc"
 
   if [ "${BASH4LLM_SESSION_COMPRESSION_ENABLED:-0}" = "1" ]; then
     dir="$(dirname -- "$session_file")"
@@ -373,7 +379,6 @@ _se_segment_rotate_if_needed() {
         [ -n "$rec" ] || continue
         sorted_uncomp+=("${rec#*|}")
       done < <(printf '%s\n' "${uncomp[@]}" | LC_ALL=C sort -t'|' -k1,1n)
-      local i=0
       for ((i = 0; i < excess; i++)); do
         c_rc=0
         _se_compress_segment "${sorted_uncomp[$i]}" || c_rc=$?
@@ -384,6 +389,29 @@ _se_segment_rotate_if_needed() {
         fi
       done
     fi
+  fi
+  return 0
+}
+
+_se_segment_rotate_if_needed() {
+  local session_file="${1:-}" max_bytes="" max_files="" lockfile=""
+  lockfile="${session_file}.lock"
+  local sz=0 r_rc=0
+
+  max_bytes="$(_se_validate_int "BASH4LLM_SESSION_SEGMENT_MAX_BYTES" "${BASH4LLM_SESSION_SEGMENT_MAX_BYTES:-}" 1048576 1 104857600)" || return $?
+  max_files="$(_se_validate_int "BASH4LLM_SESSION_SEGMENT_MAX_FILES" "${BASH4LLM_SESSION_SEGMENT_MAX_FILES:-}" 100 1 10000)" || return $?
+  if [ -L "$session_file" ] || { [ -e "$session_file" ] && [ ! -f "$session_file" ]; }; then
+    return "${BASH4LLM_ERR_SEC:-17}"
+  fi
+  [ -f "$session_file" ] || return 0
+  sz="$(_se_file_size "$session_file")" || return 1
+  [ "$sz" -gt "$max_bytes" ] || return 0
+
+  lock_exec "$lockfile" 10 -- _se_rotate_and_compress_locked "$session_file" "$max_bytes" "$max_files" || r_rc=$?
+  if [ "$r_rc" -ne 0 ]; then
+    [ "$r_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ] && return "${BASH4LLM_ERR_SEC:-17}"
+    _se_log err "segment rotation failed for $session_file"
+    return 1
   fi
   return 0
 }
@@ -408,7 +436,7 @@ _se_append_locked() {
 _se_dedupe_check() {
   local session_file="${1:-}" role="${2:-}" content="${3:-}" window="${4:-20}"
   local tmp="" f_cnt="" rc=1
-  [[ "$window" =~ ^[1-9][0-9]*$ ]] || window=20
+  window="$(_se_validate_int "BASH4LLM_SESSION_DEDUP_WINDOW" "$window" 20 1 1000)" || return 1
   if [ -L "$session_file" ] || [ ! -f "$session_file" ]; then
     return 1
   fi
@@ -597,19 +625,20 @@ session_engine_append() {
     ( umask 077; touch "${marker_dir}/done" ) 2>/dev/null || true
   fi
 
+  _se_invalidate_cache_for_sid "$sid"
+
+  # Update thread metadata while the active segment still holds the new turn (before rotation)
+  if type _thread_meta_and_index_locked >/dev/null 2>&1 && [ -n "${HISTORY_LOCK:-}" ]; then
+    lock_exec "$HISTORY_LOCK" 10 -- _thread_meta_and_index_locked "$sid" "$session_file" "true" "" \
+      || _se_log warn "failed to update thread meta/index for $sid"
+  fi
+
   _rot_rc=0
   _se_segment_rotate_if_needed "$session_file" || _rot_rc=$?
   if [ "$_rot_rc" -eq "${BASH4LLM_ERR_SEC:-17}" ]; then
     return "${BASH4LLM_ERR_SEC:-17}"
   elif [ "$_rot_rc" -ne 0 ]; then
     _se_log warn "append: post-append rotation failed for $session_file"
-  fi
-
-  _se_invalidate_cache_for_sid "$sid"
-
-  if type _thread_meta_and_index_locked >/dev/null 2>&1 && [ -n "${HISTORY_LOCK:-}" ]; then
-    lock_exec "$HISTORY_LOCK" 10 -- _thread_meta_and_index_locked "$sid" "$session_file" "true" "" \
-      || _se_log warn "failed to update thread meta/index for $sid"
   fi
 
   return 0
@@ -637,31 +666,12 @@ session_engine_build_window() {
     _verify_path_no_symlinks "$out" 1 || return "${BASH4LLM_ERR_SEC:-17}"
   fi
 
-  [ -n "$N" ] || N=0
-  if [[ ! "$N" =~ ^[0-9]+$ ]]; then
-    _se_log err "build_window: invalid N (expected non-negative integer): $N"
-    return 1
-  fi
-  N="$((10#$N))"
-
-  target="${target_bytes:-${BASH4LLM_SESSION_TARGET_BYTES:-32768}}"
-  if [[ ! "$target" =~ ^[1-9][0-9]*$ ]]; then
-    _se_log err "build_window: invalid target_bytes: $target"
-    return 1
-  fi
-  target="$((10#$target))"
-
-  min_msgs="${BASH4LLM_SESSION_MIN_MESSAGES:-3}"
-  max_msgs="${BASH4LLM_SESSION_MAX_MESSAGES:-200}"
-  [[ "$min_msgs" =~ ^[0-9]+$ ]] || min_msgs=3
-  [[ "$max_msgs" =~ ^[1-9][0-9]*$ ]] || max_msgs=200
-  min_msgs="$((10#$min_msgs))"
-  max_msgs="$((10#$max_msgs))"
+  N="$(_se_validate_int "N" "${N:-}" 0 0 100000)" || return $?
+  target="$(_se_validate_int "target_bytes" "${target_bytes:-${BASH4LLM_SESSION_TARGET_BYTES:-}}" 32768 1 104857600)" || return $?
+  min_msgs="$(_se_validate_int "BASH4LLM_SESSION_MIN_MESSAGES" "${BASH4LLM_SESSION_MIN_MESSAGES:-}" 3 0 10000)" || return $?
+  max_msgs="$(_se_validate_int "BASH4LLM_SESSION_MAX_MESSAGES" "${BASH4LLM_SESSION_MAX_MESSAGES:-}" 200 1 10000)" || return $?
   [ "$min_msgs" -le "$max_msgs" ] || min_msgs="$max_msgs"
-
-  ttl="${SESSION_CACHE_TTL_SEC:-30}"
-  [[ "$ttl" =~ ^[0-9]+$ ]] || ttl=30
-  ttl="$((10#$ttl))"
+  ttl="$(_se_validate_int "SESSION_CACHE_TTL_SEC" "${SESSION_CACHE_TTL_SEC:-}" 30 0 86400)" || return $?
 
   if type ensure_run_tmpdir >/dev/null 2>&1; then
     ensure_run_tmpdir >/dev/null 2>&1 || return 1
@@ -693,29 +703,37 @@ session_engine_build_window() {
     out_tmp="$( ( umask 077; mktemp "${out_dir%/}/.se-win.XXXXXX" ) 2>/dev/null || true )"
     [ -n "$out_tmp" ] && [ ! -L "$out_tmp" ] || return 1
     printf '%s' '{"messages":[]}' > "$out_tmp" 2>/dev/null && chmod 600 "$out_tmp" 2>/dev/null || { rm -f -- "$out_tmp" 2>/dev/null || true; return 1; }
-    [ ! -L "$out" ] || { rm -f -- "$out_tmp" 2>/dev/null || true; return "${BASH4LLM_ERR_SEC:-17}"; }
+    if [ -L "$out" ] || { [ -e "$out" ] && [ ! -f "$out" ]; }; then
+      rm -f -- "$out_tmp" 2>/dev/null || true; return "${BASH4LLM_ERR_SEC:-17}"
+    fi
     mv -f -- "$out_tmp" "$out" 2>/dev/null || { rm -f -- "$out_tmp" 2>/dev/null || true; return 1; }
     return 0
   fi
 
-  # Compute full multi-segment signature for safe cache validation
-  local _s_one="" _sig_all=""
+  # Compute full multi-segment signature; disable cache if any segment stat fails
+  local _s_one="" _sig_all="" _sig_ok=1
   for seg in "${seg_arr[@]}"; do
-    _s_one="$(_se_file_sig "$seg" 2>/dev/null || echo "x")"
-    _sig_all+="${seg}:${_s_one};"
+    if _s_one="$(_se_file_sig "$seg" 2>/dev/null)" && [ -n "$_s_one" ]; then
+      _sig_all+="${seg}:${_s_one};"
+    else
+      _sig_ok=0
+      break
+    fi
   done
   params_hash="$(_se_sha256_str "${N}|${target}|${min_msgs}|${max_msgs}" 2>/dev/null || printf '%s_%s_%s_%s' "$N" "$target" "$min_msgs" "$max_msgs")"
   cache_key="${sid}|${params_hash}"
 
-  if [ "${SESSION_CACHE_ENABLED:-1}" = "1" ] && ! is_truthy "${DRY_RUN:-0}"; then
+  if [ "$_sig_ok" -eq 1 ] && [ "$ttl" -gt 0 ] && [ "${SESSION_CACHE_ENABLED:-1}" = "1" ] && ! is_truthy "${DRY_RUN:-0}"; then
     stored_ts="${SE_CACHE_STORED_TS[$cache_key]:-}"
     printf -v now '%(%s)T' -1 2>/dev/null || now=0
     if [ "${SE_CACHE_SIG[$cache_key]:-}" = "$_sig_all" ] && [ -n "${SE_CACHE_WINDOW[$cache_key]:-}" ]; then
-      if [ "$ttl" -eq 0 ] || { [[ "$stored_ts" =~ ^[1-9][0-9]*$ ]] && [ $((now - stored_ts)) -le "$ttl" ]; }; then
+      if [[ "$stored_ts" =~ ^[1-9][0-9]*$ ]] && [ $((now - stored_ts)) -le "$ttl" ]; then
         out_tmp="$( ( umask 077; mktemp "${out_dir%/}/.se-win.XXXXXX" ) 2>/dev/null || true )"
         [ -n "$out_tmp" ] && [ ! -L "$out_tmp" ] || return 1
         printf '%s' "${SE_CACHE_WINDOW[$cache_key]}" > "$out_tmp" 2>/dev/null && chmod 600 "$out_tmp" 2>/dev/null || { rm -f -- "$out_tmp" 2>/dev/null || true; return 1; }
-        [ ! -L "$out" ] || { rm -f -- "$out_tmp" 2>/dev/null || true; return "${BASH4LLM_ERR_SEC:-17}"; }
+        if [ -L "$out" ] || { [ -e "$out" ] && [ ! -f "$out" ]; }; then
+          rm -f -- "$out_tmp" 2>/dev/null || true; return "${BASH4LLM_ERR_SEC:-17}"
+        fi
         mv -f -- "$out_tmp" "$out" 2>/dev/null || { rm -f -- "$out_tmp" 2>/dev/null || true; return 1; }
         return 0
       fi
@@ -831,7 +849,7 @@ session_engine_build_window() {
     return 1
   fi
 
-  if [ "${SESSION_CACHE_ENABLED:-1}" = "1" ] && ! is_truthy "${DRY_RUN:-0}"; then
+  if [ "$_sig_ok" -eq 1 ] && [ "$ttl" -gt 0 ] && [ "${SESSION_CACHE_ENABLED:-1}" = "1" ] && ! is_truthy "${DRY_RUN:-0}"; then
     local _se_now_ts=0
     printf -v _se_now_ts '%(%s)T' -1 2>/dev/null || _se_now_ts=0
     SE_CACHE_SIG["$cache_key"]="$_sig_all"
