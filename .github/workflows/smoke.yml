@@ -28,7 +28,7 @@ jobs:
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
           sudo apt-get -yq update
-          sudo apt-get -yq install --no-install-recommends bash coreutils findutils gawk sed grep curl jq util-linux
+          sudo apt-get -yq install --no-install-recommends bash coreutils findutils gawk sed grep curl jq util-linux openssl python3
 
       - name: Make bash4llm and test scripts executable
         shell: bash
@@ -42,7 +42,7 @@ jobs:
             echo "FAIL: bash4llm non trovato in bin/bash4llm o ./bash4llm"
             exit 2
           fi
-          chmod +x tests/smoke.sh tests/regression_tests.sh
+          chmod +x tests/smoke.sh tests/regression_tests.sh tests/extras_tests.sh
 
       - name: Run offline smoke test
         shell: bash
@@ -51,3 +51,7 @@ jobs:
       - name: Run offline regression suite
         shell: bash
         run: ./tests/regression_tests.sh
+
+      - name: Run offline extras suite
+        shell: bash
+        run: ./tests/extras_tests.sh
