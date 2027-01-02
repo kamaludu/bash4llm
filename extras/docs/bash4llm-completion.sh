@@ -35,7 +35,7 @@ _bash4llm_completions() {
         fi
     fi
 
-    # Static list of all CLI options accepted by bash4llm Core (v2.9.0.0)
+    # Static list of all CLI options accepted by bash4llm Core
     # Note: --test is a neutral placeholder reserved for future use (rc=15).
     local -a opts=(
         --no-color
@@ -341,11 +341,11 @@ _bash4llm_completions() {
                                 "$b4l_cmd" --dry-run --list-providers-raw </dev/null 2>/dev/null || true
                             )"
                             while IFS= read -r line; do
-                        line="${line%$'\r'}"
-                        if [ "$line" != "list" ] && [[ "$line" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]]; then
-                            clean_items+=("$line")
-                        fi
-                    done <<< "$raw_out"
+                                line="${line%$'\r'}"
+                                if [ "$line" != "list" ] && [[ "$line" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]]; then
+                                    clean_items+=("$line")
+                                fi
+                            done <<< "$raw_out"
                         fi
                         if [ "${#clean_items[@]}" -eq 0 ]; then
                             clean_items=("groq")
@@ -545,11 +545,11 @@ _bash4llm_completions() {
                         "$b4l_cmd" --dry-run --list-providers-raw </dev/null 2>/dev/null || true
                     )"
                     while IFS= read -r line; do
-                        line="${line%$'\r'}"
-                        if [ "$line" != "list" ] && [[ "$line" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]]; then
-                            clean_items+=("$line")
-                        fi
-                    done <<< "$raw_out"
+                                line="${line%$'\r'}"
+                                if [ "$line" != "list" ] && [[ "$line" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_-]*$ ]]; then
+                                    clean_items+=("$line")
+                                fi
+                            done <<< "$raw_out"
                 fi
                 if [ "${#clean_items[@]}" -eq 0 ]; then
                     clean_items=("groq")
