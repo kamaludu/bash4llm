@@ -29,12 +29,22 @@ CORE_SCRIPT="${BASH4LLM_CORE_SCRIPT:-}"
 if [ -z "$CORE_SCRIPT" ]; then
   _cand_2="$(cd -- "$_TUI_SCRIPT_DIR/../.." >/dev/null 2>&1 && pwd -P || true)"
   _cand_3="$(cd -- "$_TUI_SCRIPT_DIR/../../.." >/dev/null 2>&1 && pwd -P || true)"
-  if [ -n "$_cand_3" ] && [ ! -L "$_cand_3/bash4llm" ] && [ -f "$_cand_3/bash4llm" ]; then
-    CORE_SCRIPT="$_cand_3/bash4llm"
-  elif [ -n "$_cand_2" ] && [ ! -L "$_cand_2/bash4llm" ] && [ -f "$_cand_2/bash4llm" ]; then
-    CORE_SCRIPT="$_cand_2/bash4llm"
-  fi
-  unset _cand_2 _cand_3
+  for _cand in \
+    "${_cand_3:+${_cand_3}/bin/bash4llm}" \
+    "${_cand_3:+${_cand_3}/bash4llm}" \
+    "${_cand_2:+${_cand_2}/bin/bash4llm}" \
+    "${_cand_2:+${_cand_2}/bash4llm}"; do
+    [ -n "$_cand" ] || continue
+    if [ -L "$_cand" ]; then
+      printf 'tui-repl.sh: SECURITY ERROR: Core script candidate must not be a symbolic link: %s\n' "$_cand" >&2
+      exit 17
+    fi
+    if [ -f "$_cand" ] && [ -r "$_cand" ]; then
+      CORE_SCRIPT="$_cand"
+      break
+    fi
+  done
+  unset _cand_2 _cand_3 _cand
 fi
 
 if [ -z "$CORE_SCRIPT" ] || [ -L "$CORE_SCRIPT" ] || [ ! -f "$CORE_SCRIPT" ] || [ ! -r "$CORE_SCRIPT" ]; then
@@ -47,6 +57,31 @@ if [ -z "$CORE_SCRIPT" ] || [ -L "$CORE_SCRIPT" ] || [ ! -f "$CORE_SCRIPT" ] || 
   exit 15
 fi
 
+# Minimal pre-source ownership and permission guard before executing Core
+_cs_parent="$(dirname -- "$CORE_SCRIPT")"
+if [ -L "$_cs_parent" ] || [ ! -d "$_cs_parent" ] || [ ! -O "$CORE_SCRIPT" ] || [ ! -O "$_cs_parent" ]; then
+  printf 'tui-repl.sh: SECURITY ERROR: Core script or parent directory failed pre-source ownership/symlink check.\n' >&2
+  exit 17
+fi
+if _pre_stat="$(type -P stat 2>/dev/null || type -P gnustat 2>/dev/null || type -P gstat 2>/dev/null || true)" && [ -n "$_pre_stat" ]; then
+  for _pre_item in "$CORE_SCRIPT" "$_cs_parent"; do
+    _pre_mode=""
+    if _pre_mode="$(LC_ALL=C "$_pre_stat" -c '%a' -- "$_pre_item" 2>/dev/null)" && [[ "$_pre_mode" =~ ^[0-7]{1,4}$ ]]; then
+      :
+    elif _pre_mode="$(LC_ALL=C "$_pre_stat" -f '%p' -- "$_pre_item" 2>/dev/null)" && [[ "$_pre_mode" =~ ^[0-7]{1,7}$ ]]; then
+      :
+    else
+      _pre_mode=""
+    fi
+    if [ -n "$_pre_mode" ] && [ $(( (8#$_pre_mode) & 8#0022 )) -ne 0 ]; then
+      printf 'tui-repl.sh: SECURITY ERROR: Core path is group/world-writable: %s\n' "$_pre_item" >&2
+      exit 17
+    fi
+  done
+  unset _pre_mode _pre_item
+fi
+unset _cs_parent _pre_stat
+
 export BASH4LLM_SOURCE_ONLY=1
 # shellcheck source=/dev/null
 . "$CORE_SCRIPT"
@@ -55,6 +90,45 @@ export BASH4LLM_SOURCE_ONLY=0
 if type validate_path_security >/dev/null 2>&1 && ! validate_path_security "$CORE_SCRIPT"; then
   printf 'tui-repl.sh: SECURITY ERROR: Core script failed path security check.\n' >&2
   exit "${BASH4LLM_ERR_SEC:-17}"
+fi
+
+# Load verified Session Engine explicitly when enabled (Core exits before CORE_SETUP_SESSION_ENGINE under BASH4LLM_SOURCE_ONLY=1)
+if [ "${BASH4LLM_SESSION_ENGINE:-on}" != "off" ] && ! type session_engine_build_window >/dev/null 2>&1; then
+  _tui_ext_base="${BASH4LLM_EXTRAS_DIR:-}"
+  _tui_ext_base="${_tui_ext_base%/}"
+  if [ -n "$_tui_ext_base" ]; then
+    _tui_se_src="${_tui_ext_base}/session/session-engine.sh"
+    if [ -L "$_tui_se_src" ] || [ -e "$_tui_se_src" ]; then
+      if [ -L "$_tui_se_src" ] || [ ! -f "$_tui_se_src" ] || [ ! -r "$_tui_se_src" ] || ! validate_path_security "$_tui_se_src"; then
+        log_error "SEC" "Refusing unsafe or unreadable Session Engine module: $_tui_se_src"
+        exit "${BASH4LLM_ERR_SEC:-17}"
+      fi
+      safe_mkdir "$BASH4LLM_TMPDIR" 700 || exit $?
+      _tui_se_staged="$(_tmpf file "$BASH4LLM_TMPDIR" "staged.tui.se" 2>/dev/null || true)"
+      if [ -z "$_tui_se_staged" ] || ! _safe_copy_regular_file "$_tui_se_src" "$_tui_se_staged" || [ -L "$_tui_se_staged" ] || [ ! -f "$_tui_se_staged" ]; then
+        [ -n "${_tui_se_staged:-}" ] && [ ! -L "$_tui_se_staged" ] && rm -f -- "$_tui_se_staged" 2>/dev/null || true
+        log_error "SEC" "Failed to stage Session Engine module safely: $_tui_se_src"
+        exit "${BASH4LLM_ERR_SEC:-17}"
+      fi
+      if ! verify_module_integrity "$_tui_se_staged" "vendor" "session/session-engine.sh"; then
+        rm -f -- "$_tui_se_staged" 2>/dev/null || true
+        log_error "SEC" "Session Engine failed integrity or Ed25519 signature verification: $_tui_se_src"
+        exit "${BASH4LLM_ERR_SEC:-17}"
+      fi
+      _tui_se_ok=1
+      if ! bash -n "$_tui_se_staged" >/dev/null 2>&1 || ! . "$_tui_se_staged" 2>/dev/null; then
+        _tui_se_ok=0
+      fi
+      rm -f -- "$_tui_se_staged" 2>/dev/null || true
+      if [ "$_tui_se_ok" -ne 1 ]; then
+        log_error "SEC" "Session Engine failed syntax validation or sourcing: $_tui_se_src"
+        exit "${BASH4LLM_ERR_SEC:-17}"
+      fi
+      unset _tui_se_ok
+    fi
+    unset _tui_se_src _tui_se_staged
+  fi
+  unset _tui_ext_base
 fi
 
 # Ensure an interactive TTY environment is active when executed
@@ -448,9 +522,18 @@ export HISTSIZE=1000
 export HISTFILESIZE=1000
 export HISTFILE="${BASH4LLM_HISTORY_DIR:-}/tui_history"
 
-# Securely initialize the local command history storage file if missing
+# Securely initialize the local command history storage file if missing (reject symlinks)
+if [ -L "$HISTFILE" ] || { [ -e "$HISTFILE" ] && [ ! -f "$HISTFILE" ]; }; then
+  log_error "SEC" "Symbolic link or non-regular file detected at HISTFILE: $HISTFILE"
+  exit "${BASH4LLM_ERR_SEC:-17}"
+fi
+if type _verify_path_no_symlinks >/dev/null 2>&1 && ! _verify_path_no_symlinks "$HISTFILE" 1; then
+  log_error "SEC" "HISTFILE path failed symlink verification: $HISTFILE"
+  exit "${BASH4LLM_ERR_SEC:-17}"
+fi
 if [ ! -f "$HISTFILE" ]; then
-  : > "$HISTFILE" 2>/dev/null
+  safe_mkdir "$(dirname -- "$HISTFILE")" 700 || exit $?
+  ( umask 077; : > "$HISTFILE" ) 2>/dev/null || exit "${BASH4LLM_ERR_TMP:-15}"
   chmod 600 "$HISTFILE" 2>/dev/null || true
 fi
 
@@ -702,12 +785,9 @@ print_banner() {
   b_help="$(color_attributes "$b_help")"
 
   # Print banner outputs directly to stderr to safeguard standard output redirection
-  printf '%b' "
-${C_LOGO:-} Bash4LLM⁺ ${C_RST:-} ${C_BGREEN:-} ${b_title} ${C_RST:-}
-  ${b_sess}
-  ${b_help}
-${C_BGREEN:-}----------------------------------------${C_RST:-}
-" >&2
+  printf '\n%s Bash4LLM⁺ %s %s %s %s\n  %s\n  %s\n%s----------------------------------------%s\n' \
+    "${C_LOGO:-}" "${C_RST:-}" "${C_BGREEN:-}" "$b_title" "${C_RST:-}" \
+    "$b_sess" "$b_help" "${C_BGREEN:-}" "${C_RST:-}" >&2
 }
 
 # Standardize date output strings safely
@@ -837,15 +917,16 @@ load_threads_wizard() {
     w_title="$(_msg wizard_title)"
     w_page="$(_msg wizard_page "$((current_page + 1))" "$total_pages" "$total_threads")"
 
-    printf '\n%b' "  ${C_BANNER:-}  ${w_title}  ${C_RST:-}\n\n" >&2
-    printf "  %s\n" "${w_page}" >&2
-    printf '%b' "  ${C_BBLUE:-}----------------------------------------${C_RST:-}\n\n" >&2
+    printf '\n  %s  %s  %s\n\n' "${C_BANNER:-}" "${w_title}" "${C_RST:-}" >&2
+    printf '  %s\n' "${w_page}" >&2
+    printf '  %s----------------------------------------%s\n\n' "${C_BBLUE:-}" "${C_RST:-}" >&2
 
     local start_idx=$((current_page * page_size))
     local end_idx=$((start_idx + page_size))
     [ "$end_idx" -gt "$total_threads" ] && end_idx="$total_threads"
 
-    local new_session_label="<$(_msg wizard_new_session)>"
+    local new_session_label=""
+    new_session_label="<$(_msg wizard_new_session)>"
     local colored_new_session
     colored_new_session="$(color_attributes "$new_session_label")"
 
@@ -1110,7 +1191,8 @@ select_model_wizard() {
     printf '%b----------------------------------------%b\n' "${C_BBLUE:-}" "${C_RST:-}" >&2
 
     local btn_prev="${BG_WHITE:-}${C_BBLUE:-}< [ -/p ]${C_RST:-}"
-    local btn_quit="${BG_WHITE:-}${C_BBLUE:-}[ q ] $(_msg word_exit)${C_RST:-}"
+    local btn_quit=""
+    btn_quit="${BG_WHITE:-}${C_BBLUE:-}[ q ] $(_msg word_exit)${C_RST:-}"
     local btn_next="${BG_WHITE:-}${C_BBLUE:-}[ +/n ] >${C_RST:-}"
     
     printf "  %s  %s  %s\n\n" "$btn_prev" "$btn_quit" "$btn_next" >&2
@@ -1216,8 +1298,9 @@ _tui_store_key_non_exported() {
 # Display and handle settings wizard inputs
 show_config_menu() {
   while true; do
-    local config_title=" $(_msg config_title) "
-    printf '\n%b%b%s%b\n' "${C_BANNER:-}" "$config_title" "${C_RST:-}" >&2
+    local config_title=""
+    config_title=" $(_msg config_title) "
+    printf '\n%s%s%s\n' "${C_BANNER:-}" "$config_title" "${C_RST:-}" >&2
 
     local key_var_disp=""
     key_var_disp="$(provider_api_env_var_name "${PROVIDER:-groq}")"
@@ -1381,8 +1464,8 @@ show_config_menu() {
         local new_tokens
         if IFS= read -r new_tokens; then
           new_tokens="$(trim_space "$new_tokens")"
-          if [[ "$new_tokens" =~ ^[0-9]+$ ]] && [ "$new_tokens" -ge 1 ] && [ "$new_tokens" -le 32768 ]; then
-            MAX_TOKENS="$new_tokens"
+          if [[ "$new_tokens" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$((10#$new_tokens))" -ge 1 ] && [ "$((10#$new_tokens))" -le 32768 ]; then
+            MAX_TOKENS="$((10#$new_tokens))"
             save_all_configs_to_file || true
             printf '\n  %s%s%s\n' "${C_GREEN:-}" "$(_msg config_tokens_success)" "${C_RST:-}" >&2
           else
@@ -1396,7 +1479,7 @@ show_config_menu() {
         local new_threshold
         if IFS= read -r new_threshold; then
           new_threshold="$(trim_space "$new_threshold")"
-          if [[ "$new_threshold" =~ ^[0-9]+$ ]] && [ "$new_threshold" -ge 0 ] && [ "$new_threshold" -le 10485760 ]; then
+          if [[ "$new_threshold" =~ ^[0-9]{1,8}$ ]] && [ "$((10#$new_threshold))" -ge 0 ] && [ "$((10#$new_threshold))" -le 10485760 ]; then
             THRESHOLD="$new_threshold"
             save_all_configs_to_file || true
             printf '\n  %s%s%s\n' "${C_GREEN:-}" "$(_msg config_threshold_success)" "${C_RST:-}" >&2
@@ -1437,8 +1520,9 @@ show_config_menu() {
         fi
         ;;
       10)
-        local cached_title=" $(_msg config_cached_title "$PROVIDER") "
-        printf '\n%b%b%s%b\n\n' "${BG_WHITE:-}" "${C_BBLUE:-}" "$cached_title" "${C_RST:-}" >&2
+        local cached_title=""
+        cached_title=" $(_msg config_cached_title "$PROVIDER") "
+        printf '\n%s%s%s%s\n\n' "${BG_WHITE:-}" "${C_BBLUE:-}" "$cached_title" "${C_RST:-}" >&2
         list_models_cli >&2 || true
         printf '%b----------------------------------------%b\n' "${C_BBLUE:-}" "${C_RST:-}" >&2
         ;;
@@ -1485,8 +1569,9 @@ show_thread_menu() {
     fi
     [ -n "$current_friendly_title" ] || current_friendly_title="$THREAD_ID"
 
-    local thread_title=" $(_msg tools_title) "
-    printf '\n%b%b%s%b\n' "${C_BANNER:-}" "$thread_title" "${C_RST:-}" >&2
+    local thread_title=""
+    thread_title=" $(_msg tools_title) "
+    printf '\n%s%s%s\n' "${C_BANNER:-}" "$thread_title" "${C_RST:-}" >&2
     print_menu_item 1 "$(_msg tools_opt_rename)" "${current_friendly_title}"
     print_menu_item 2 "$(_msg tools_opt_delete)"
     print_menu_item 3 "$(_msg tools_opt_start)"
@@ -1594,7 +1679,11 @@ show_thread_menu() {
           done
 
           if command -v less >/dev/null 2>&1; then
-            LESSSECURE=1 less -- "$tmp_preview"
+            if type _run_clean_env >/dev/null 2>&1; then
+              LESSSECURE=1 _run_clean_env less -- "$tmp_preview"
+            else
+              LESSSECURE=1 less -- "$tmp_preview"
+            fi
           else
             head -n 100 -- "$tmp_preview"
           fi
@@ -1758,7 +1847,7 @@ run_repl() {
         fi
         if [ -f "$thread_file" ] && [ -s "$thread_file" ]; then
           local tmp_undo="" undo_rc=0
-          tmp_undo="$(_tmpf file "${RUN_TMPDIR:-$BASH4LLM_TMPDIR}" undo 2>/dev/null || true)"
+          tmp_undo="$( ( umask 077; mktemp "${hist_dir%/}/threads/.tui-undo.XXXXXX" ) 2>/dev/null || true )"
           if [ -z "$tmp_undo" ]; then
             printf '%s\n' "$(_msg cmd_undo_error_tmp)" >&2
             continue
@@ -1804,8 +1893,9 @@ run_repl() {
           msg_count="$(wc -l < "$thread_file" 2>/dev/null | tr -d ' ' || echo 0)"
           size_bytes="$(file_size "$thread_file" 2>/dev/null || echo 0)"
         fi
-        local stat_title=" $(_msg cmd_status_title) "
-        printf '\n%b%b%s%b\n\n' "${BG_WHITE:-}" "${C_BBLUE:-}" "$stat_title" "${C_RST:-}" >&2
+        local stat_title=""
+        stat_title=" $(_msg cmd_status_title) "
+        printf '\n%s%s%s%s\n\n' "${BG_WHITE:-}" "${C_BBLUE:-}" "$stat_title" "${C_RST:-}" >&2
 
         printf "  %b%s%b : %s\n" "${C_CYAN:-}" "$(_msg cmd_status_provider)" "${C_RST:-}" "$(color_attributes "${PROVIDER:-}")" >&2
         printf "  %b%s%b : %s\n" "${C_CYAN:-}" "$(_msg cmd_status_model)" "${C_RST:-}" "$(color_attributes "${MODEL:-}")" >&2
@@ -1899,8 +1989,8 @@ run_repl() {
         else
           local val="${userline#/max }"
           val="$(trim_space "$val")"
-          if [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -ge 1 ] && [ "$val" -le 32768 ]; then
-            MAX_TOKENS="$val"
+          if [[ "$val" =~ ^[1-9][0-9]{0,4}$ ]] && [ "$((10#$val))" -ge 1 ] && [ "$((10#$val))" -le 32768 ]; then
+            MAX_TOKENS="$((10#$val))"
             save_all_configs_to_file || true
             printf '\n%s%s%s\n\n' "${C_GREEN:-}" "$(_msg cmd_tokens_success "${MAX_TOKENS}")" "${C_RST:-}" >&2
           else
@@ -1915,8 +2005,8 @@ run_repl() {
         else
           local val="${userline#/threshold }"
           val="$(trim_space "$val")"
-          if [[ "$val" =~ ^[0-9]+$ ]] && [ "$val" -ge 0 ] && [ "$val" -le 10485760 ]; then
-            THRESHOLD="$val"
+          if [[ "$val" =~ ^[0-9]{1,8}$ ]] && [ "$((10#$val))" -ge 0 ] && [ "$((10#$val))" -le 10485760 ]; then
+            THRESHOLD="$((10#$val))"
             save_all_configs_to_file || true
             printf '\n%s%s%s\n\n' "${C_GREEN:-}" "$(_msg cmd_threshold_success "${THRESHOLD}")" "${C_RST:-}" >&2
           else
@@ -1973,6 +2063,9 @@ run_repl() {
           fi
         fi
         file_prompt="$(trim_space "$file_prompt")"
+        if [[ "$file_path" =~ ^~(/|$) ]]; then
+          file_path="${HOME%/}${file_path#\~}"
+        fi
 
         local _fv_rc=0
         if type _verify_path_no_symlinks >/dev/null 2>&1; then
