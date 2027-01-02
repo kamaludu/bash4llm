@@ -189,7 +189,7 @@ refresh_models_mistral() {
   awk '{
     g=$0
     sub(/^models\//,"",g)
-    if (g ~ /^[[:alnum:]._\/:-]+$/) print g
+    if (g ~ /^[[:alnum:]._\/:-]+$/ && g != "." && index(g, "..") == 0) print g
   }' "$tmp_parsed" | awk -v M="${MAX_MODELS:-200}" 'NR<=M{print}' > "$tmp_trim" 2>/dev/null || true
 
   if [ ! -s "$tmp_trim" ]; then
