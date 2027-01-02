@@ -30,6 +30,7 @@ from typing import Dict, Optional, Tuple, List, Any
 
 import uvicorn
 from fastapi import FastAPI, Request, Response, HTTPException, status, Depends, Header, UploadFile, File
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -100,6 +101,10 @@ server_has_seen_first_client: bool = False
 grace_started_at: Optional[float] = None
 
 
+class _BodyTooLargeError(Exception):
+    pass
+
+
 def _safe_int(value: Any, default: Optional[int] = None) -> Optional[int]:
     if value is None:
         return default
@@ -107,8 +112,11 @@ def _safe_int(value: Any, default: Optional[int] = None) -> Optional[int]:
     if not val_str:
         return default
     try:
-        return int(float(val_str))
-    except (ValueError, TypeError):
+        fval = float(val_str)
+        if not math.isfinite(fval):
+            return default
+        return int(fval)
+    except (ValueError, TypeError, OverflowError):
         return default
 
 
@@ -119,8 +127,9 @@ def _safe_float(value: Any, default: Optional[float] = None) -> Optional[float]:
     if not val_str:
         return default
     try:
-        return float(val_str)
-    except (ValueError, TypeError):
+        fval = float(val_str)
+        return fval if math.isfinite(fval) else default
+    except (ValueError, TypeError, OverflowError):
         return default
 
 
@@ -303,17 +312,26 @@ def _read_persisted_threads() -> List[str]:
     return sorted(list(threads_set), key=lambda x: (x != "default", x))
 
 
+def _canonical_thread_index_id(thread_id: str) -> str:
+    if thread_id == "default":
+        return "default"
+    if len(thread_id) == 64 and all(c in "0123456789abcdefABCDEF" for c in thread_id):
+        return thread_id.lower()
+    return hashlib.sha256(thread_id.encode("utf-8")).hexdigest()
+
+
 def _save_thread_to_index(thread_id: str) -> None:
     if not THREAD_ID_REGEX.match(thread_id):
         return
+    canon_id = _canonical_thread_index_id(thread_id)
     index_file = _get_threads_index_path()
     if not index_file:
         return
     threads = _read_persisted_threads()
-    if thread_id not in threads:
+    if canon_id not in threads:
         if len(threads) >= MAX_THREADS_INDEX:
             return
-        threads.append(thread_id)
+        threads.append(canon_id)
         threads = sorted(list(set(threads)), key=lambda x: (x != "default", x))
     try:
         atomic_write_text(index_file, json.dumps({"threads": threads}, indent=2), mode=0o600)
@@ -325,7 +343,8 @@ def _remove_thread_from_index(thread_id: str) -> None:
     index_file = _get_threads_index_path()
     if not index_file:
         return
-    threads = [t for t in _read_persisted_threads() if t != thread_id]
+    canon_id = _canonical_thread_index_id(thread_id)
+    threads = [t for t in _read_persisted_threads() if t not in (thread_id, canon_id)]
     if "default" not in threads:
         threads.insert(0, "default")
     try:
@@ -344,8 +363,7 @@ def get_canonical_env(include_vault_ctx: bool = False) -> Dict[str, str]:
         k: v for k, v in os.environ.items()
         if k not in _STRIPPED_ENV_KEYS
         and not k.startswith(_STRIPPED_ENV_PREFIXES)
-        and not k.endswith("_SECRET")
-        and not k.endswith("_TOKEN")
+        and not k.endswith(("_SECRET", "_TOKEN", "_PASSWORD", "_PASS", "_PWD", "_CRED", "_CREDENTIAL"))
     }
     env["BASH4LLM_DIR"] = config.BASH4LLM_DIR
     env["BASH4LLM_TMPDIR"] = config.BASH4LLM_TMPDIR
@@ -367,15 +385,18 @@ def prune_expired_memory_records() -> None:
     and expired idempotency records while protecting active executing jobs.
     """
     now = time.time()
-    MAX_RECORDS = 200
-    TTL_SECONDS = 7200.0
+    MAX_RECORDS = 50
+    TTL_SECONDS = 1800.0
 
     expired_job_ids = [
         jid for jid, j in jobs_registry.items()
         if j.completed_at and (now - j.completed_at) > TTL_SECONDS
     ]
     for jid in expired_job_ids:
-        jobs_registry.pop(jid, None)
+        j = jobs_registry.pop(jid, None)
+        if j is not None:
+            j.prompt = ""
+            j.prompt_response = ""
         job_queues.pop(jid, None)
 
     if len(jobs_registry) > MAX_RECORDS:
@@ -389,7 +410,10 @@ def prune_expired_memory_records() -> None:
         )
         excess_count = len(jobs_registry) - MAX_RECORDS
         for jid in sorted_inactive[:excess_count]:
-            jobs_registry.pop(jid, None)
+            j = jobs_registry.pop(jid, None)
+            if j is not None:
+                j.prompt = ""
+                j.prompt_response = ""
             job_queues.pop(jid, None)
 
     orphan_queues = [jid for jid in job_queues if jid not in jobs_registry]
@@ -398,7 +422,7 @@ def prune_expired_memory_records() -> None:
 
     expired_idem_keys = [
         k for k, j in idempotency_store.items()
-        if j.completed_at and (now - j.completed_at) > TTL_SECONDS
+        if j.job_id not in jobs_registry or (j.completed_at and (now - j.completed_at) > TTL_SECONDS)
     ]
     for k in expired_idem_keys:
         idempotency_store.pop(k, None)
@@ -577,6 +601,78 @@ async def security_and_auth_middleware(request: Request, call_next):
     response = await call_next(request)
     apply_security_response_headers(response)
     return response
+
+
+class _BoundedBodyMiddleware:
+    def __init__(self, app_asgi: Any) -> None:
+        self.app = app_asgi
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or scope.get("method") != "POST":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        if path == "/api/upload":
+            limit = MAX_UPLOAD_BYTES + 1048576
+        elif path == "/api/chat":
+            limit = MAX_REQUEST_BODY_BYTES
+        elif path.startswith("/api/vault/"):
+            limit = 65536
+        else:
+            await self.app(scope, receive, send)
+            return
+
+        total = 0
+
+        async def _limited_receive() -> Dict[str, Any]:
+            nonlocal total
+            msg = await receive()
+            if msg.get("type") == "http.request":
+                total += len(msg.get("body", b""))
+                if total > limit:
+                    raise _BodyTooLargeError()
+            return msg
+
+        try:
+            await self.app(scope, _limited_receive, send)
+        except _BodyTooLargeError:
+            resp = JSONResponse(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                content={"detail": "Request body exceeds maximum allowed size"}
+            )
+            apply_security_response_headers(resp)
+            await resp(scope, receive, send)
+
+
+app.add_middleware(_BoundedBodyMiddleware)
+
+
+@app.exception_handler(_BodyTooLargeError)
+async def body_too_large_handler(request: Request, exc: _BodyTooLargeError):
+    resp = JSONResponse(
+        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+        content={"detail": "Request body exceeds maximum allowed size"}
+    )
+    apply_security_response_headers(resp)
+    return resp
+
+
+@app.exception_handler(RequestValidationError)
+async def sanitized_validation_exception_handler(request: Request, exc: RequestValidationError):
+    safe_errors = [
+        {
+            "loc": err.get("loc"),
+            "msg": err.get("msg"),
+            "type": err.get("type"),
+        }
+        for err in exc.errors()
+    ]
+    resp = JSONResponse(
+        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        content={"detail": safe_errors}
+    )
+    apply_security_response_headers(resp)
+    return resp
 
 
 @app.exception_handler(HTTPException)
@@ -1117,7 +1213,7 @@ async def rename_thread(thread_id: str, payload: RenameThreadRequest, request: R
     verify_security_headers(request, active_csrf_token, session_id)
     if not THREAD_ID_REGEX.match(thread_id):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid thread_id format")
-    if any(c in payload.title for c in ("\n", "\r", "\x00")):
+    if not validate_text_bytes(payload.title.encode("utf-8")) or any(c in payload.title for c in ("\n", "\r")):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid control character in title")
 
     rc, _, stderr = await _run_core_cmd(
@@ -1142,8 +1238,9 @@ async def create_chat_job(
 ):
     verify_security_headers(request, active_csrf_token, session_id)
 
-    if idempotency_key is not None and len(idempotency_key) > 256:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Idempotency-Key too long")
+    if idempotency_key is not None:
+        if len(idempotency_key) > 256 or any(ord(c) < 32 or ord(c) == 127 for c in idempotency_key):
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid Idempotency-Key")
 
     active_count = sum(
         1 for j in jobs_registry.values()
