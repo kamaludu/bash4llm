@@ -1,3 +1,5 @@
+name: Security & Process List Leak Audit
+
 on:
   push:
     branches: [ main ]
