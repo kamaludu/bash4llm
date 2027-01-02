@@ -143,6 +143,19 @@ _unset_b4l_env() {
         BASH4LLM_SESSION_ENGINE BASH4LLM_HOOK_MODULE \
         BASH4LLM_SKIP_NETWORK BASH4LLM_ENFORCE_NO_NETWORK_IF_QUIET \
         BASH4LLM_RATE_LIMIT BASH4LLM_MAX_INPUT_BYTES \
+        BASH4LLM_MAX_STREAM_RAW_BYTES MAX_STAGE_BYTES \
+        BASH4LLM_LOCK_TIMEOUT_TMP BASH4LLM_LOCK_TIMEOUT_MODELS BASH4LLM_LOCK_TIMEOUT_HISTORY \
+        BASH4LLM_SESSION_SEGMENT_MAX_BYTES BASH4LLM_SESSION_SEGMENT_MAX_FILES \
+        BASH4LLM_SESSION_COMPRESSION_ENABLED BASH4LLM_SESSION_COMPRESSION_CMD \
+        BASH4LLM_SESSION_MAX_GZ_BYTES BASH4LLM_SESSION_TARGET_BYTES \
+        BASH4LLM_SESSION_MIN_MESSAGES BASH4LLM_SESSION_MAX_MESSAGES \
+        BASH4LLM_SESSION_DEDUP_ENABLED BASH4LLM_SESSION_DEDUP_WINDOW \
+        SESSION_CACHE_ENABLED SESSION_CACHE_TTL_SEC \
+        BASH4LLM_SML_GATE_RATE_LIMIT BASH4LLM_SML_CHECK_SECRETS \
+        BASH4LLM_SML_CHECK_INVISIBLES BASH4LLM_SML_UNWRAP_FENCES \
+        BASH4LLM_SML_NORMALIZE_CRLF BASH4LLM_SML_FAIL_ON_HALT_TRANSITION \
+        BASH4LLM_SML_ALLOWED_EVIDENCE BASH4LLM_SML_DENY_EVIDENCE \
+        BASH4LLM_SML_BLOCK_TRANSITIONS BASH4LLM_SML_GATE_LOG \
         BASH4LLM_ROTATE_HISTORY BASH4LLM_LOG BASH4LLM_SOURCE_ONLY \
         BASH4LLM_DECRYPTED_VAULT_JSON BASH4LLM_VAULT_PASS BASH4LLM_DEBUG \
         BASH4LLM_STAT_BIN BASH4LLM_STAT_DIALECT BASH4LLM_HEAD_C_BIN BASH4LLM_ENV_BIN \
@@ -255,10 +268,10 @@ if [ -f "$_mf_real" ] && [ ! -L "$_mf_real" ]; then
     {
       if (NF != 2) { bad=1; next }
       h = tolower($1); p = $2; sub(/^\*/, "", p)
-      if (length(h) != 64 || h !~ /^[0-9a-f]+$/ || p == "" || p ~ /^\// || p ~ /\/\// || p ~ /\\/ || p ~ /(^|\/)\.\.?(\/|$)/) { bad=1; next }
-      print h tab p
+      if (length(h) != 64 || h !~ /^[0-9a-f]+$/ || p == "" || p ~ /^\// || p ~ /\/\// || p ~ /\\/ || p ~ /(^|\/)\.\.?(\/|$)/ || p ~ /[[:cntrl:]]/ || seen[p]++) { bad=1; next }
+      cnt++; print h tab p
     }
-    END { if (bad) exit 1 }
+    END { if (bad || cnt == 0) exit 1 }
   ' "$_mf_real" > "$_mf_list" || _mf_err="malformed_manifest"
   if [ -z "$_mf_err" ]; then
     _tab_ch="$(printf '\t')"
@@ -284,7 +297,7 @@ if [ -f "$_mf_real" ] && [ ! -L "$_mf_real" ]; then
     while IFS= read -r -d '' _disk_p; do
       _rel_d="${_disk_p#"${EXTRAS_DIR}/"}"
       case "$_rel_d" in
-        manifest.sha256|manifest.sha256.sig|official-ed25519.pub|*/__pycache__/*) continue ;;
+        manifest.sha256|manifest.sha256.sig|official-ed25519.pub) continue ;;
       esac
       if ! B4L_D="$_rel_d" LC_ALL=C awk 'BEGIN{FS=sprintf("%c",9); t=ENVIRON["B4L_D"]} $2==t{f=1;exit} END{exit(f?0:1)}' "$_mf_list"; then
         _mf_err="unlisted:${_rel_d}"; break
@@ -488,15 +501,15 @@ MIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA
 EOF_SEC_SAN
 )
 _s3_out="$(printf '%s\n' "$_s3_in" | bash "$_san_bin" 2>/dev/null)" || _s3_out="__ERR__"
-if printf '%s' "$_s3_out" | grep -qF '[REDACTED:GROQ_KEY]' \
-   && printf '%s' "$_s3_out" | grep -qF '[REDACTED:OPENROUTER_KEY]' \
-   && printf '%s' "$_s3_out" | grep -qF '[REDACTED:GOOGLE_KEY]' \
-   && printf '%s' "$_s3_out" | grep -qF '[REDACTED:JWT]' \
-   && printf '%s' "$_s3_out" | grep -qF '[REDACTED:BEARER_TOKEN]' \
-   && printf '%s' "$_s3_out" | grep -qF '[REDACTED:URL_SECRET]' \
-   && printf '%s' "$_s3_out" | grep -qF '[REDACTED:CREDENTIAL]' \
-   && printf '%s' "$_s3_out" | grep -qF '[REDACTED:PRIVATE_KEY]' \
-   && ! printf '%s' "$_s3_out" | grep -qE 'gsk_abcd|topsecretpass|MIIBVQIBADAN|super_secret_bearer|very_secret_assignment'; then
+if grep -qF '[REDACTED:GROQ_KEY]' <<< "$_s3_out" \
+   && grep -qF '[REDACTED:OPENROUTER_KEY]' <<< "$_s3_out" \
+   && grep -qF '[REDACTED:GOOGLE_KEY]' <<< "$_s3_out" \
+   && grep -qF '[REDACTED:JWT]' <<< "$_s3_out" \
+   && grep -qF '[REDACTED:BEARER_TOKEN]' <<< "$_s3_out" \
+   && grep -qF '[REDACTED:URL_SECRET]' <<< "$_s3_out" \
+   && grep -qF '[REDACTED:CREDENTIAL]' <<< "$_s3_out" \
+   && grep -qF '[REDACTED:PRIVATE_KEY]' <<< "$_s3_out" \
+   && ! grep -qE 'gsk_abcd|topsecretpass|MIIBVQIBADAN|super_secret_bearer|very_secret_assignment' <<< "$_s3_out"; then
   record_pass "EX-SAN-03" "SANITIZER" "Redacts provider keys, JWT, Bearer, URL creds, KV, and PEM blocks"
 else
   record_fail "EX-SAN-03" "SANITIZER" "Secret redaction" "out=${_s3_out}"
@@ -795,6 +808,201 @@ assert not security.validate_text_bytes(b"bad\xe2\x80\xaebidi")
   fi
 else
   record_skip "EX-GUI-01" "GUI" "gui-py runtime validation" "optional fastapi/pydantic/uvicorn not installed in active Python"
+fi
+
+# EX-SAN-06: --max-bytes SIGPIPE preservation (rc=15), 64-bit overflow cap (rc=15) & Basic/token@host/api-key redaction
+_s6_sig_rc=0
+awk 'BEGIN{for(i=0;i<3000;i++) print "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}' \
+  | bash "$_san_bin" --max-bytes 100 >/dev/null 2>&1 || _s6_sig_rc=$?
+_s6_ovf_rc=0
+printf '0123456789ABCDEF\n' | bash "$_san_bin" --max-bytes 9223372036854775808 >/dev/null 2>&1 || _s6_ovf_rc=$?
+_s6_red="$(
+  printf 'api-key: abcdefghijkl123\nAuthorization: Basic dXNlcjpwYXNzMTIzNA==\nhttps://mysecret12345@example.com\n' \
+    | bash "$_san_bin" 2>/dev/null
+)" || _s6_red="__ERR__"
+if [ "$_s6_sig_rc" -eq 15 ] && [ "$_s6_ovf_rc" -eq 15 ] \
+   && grep -qF '[REDACTED:CREDENTIAL]' <<< "$_s6_red" \
+   && grep -qF '[REDACTED:BASIC_AUTH]' <<< "$_s6_red" \
+   && grep -qF '[REDACTED:URL_SECRET]' <<< "$_s6_red" \
+   && ! grep -qE 'abcdefghijkl123|dXNlcjpwYXNzMTIzNA==|mysecret12345' <<< "$_s6_red"; then
+  record_pass "EX-SAN-06" "SANITIZER" "--max-bytes SIGPIPE/overflow (rc=15) and Basic/api-key/token@host redaction hold"
+else
+  record_fail "EX-SAN-06" "SANITIZER" "Hardened sanitizer bounds/redaction" "sig=$_s6_sig_rc ovf=$_s6_ovf_rc red=$_s6_red"
+fi
+
+# EX-SML-02: subject_token redaction, NORMALIZE_CRLF=0 behavior & BLOCK_TRANSITIONS regex validation
+_sml_st_txt="${_valid_sml/Verified./subject_token=abcdefghijkl123}"
+_sml_crlf_txt="${_valid_sml//$'\n'/$'\r\n'}"
+_sml2a_rc=0
+( _unset_b4l_env; source "$_sml_hook"; export RAW_RESPONSE_TEXT="$_sml_st_txt"; post_execution_hook SUCCESS 0 200 ) >/dev/null 2>&1 || _sml2a_rc=$?
+_sml2b_rc=0
+_sml2b_out="$( _unset_b4l_env; source "$_sml_hook"; export BASH4LLM_SML_NORMALIZE_CRLF=0 RAW_RESPONSE_TEXT="${_valid_sml}"$'\n'; post_execution_hook SUCCESS 0 200 2>/dev/null )" || _sml2b_rc=$?
+_sml2c_rc=0
+( _unset_b4l_env; source "$_sml_hook"; export BASH4LLM_SML_NORMALIZE_CRLF=0 RAW_RESPONSE_TEXT="$_sml_crlf_txt"; post_execution_hook SUCCESS 0 200 ) >/dev/null 2>&1 || _sml2c_rc=$?
+_sml2d_rc=0
+( _unset_b4l_env; source "$_sml_hook"; export BASH4LLM_SML_BLOCK_TRANSITIONS='[unclosed' RAW_RESPONSE_TEXT="$_valid_sml"; post_execution_hook SUCCESS 0 200 ) >/dev/null 2>&1 || _sml2d_rc=$?
+_sml2e_rc=0
+( _unset_b4l_env; source "$_sml_hook"; export BASH4LLM_SML_BLOCK_TRANSITIONS='FORBIDDEN_OP' RAW_RESPONSE_TEXT="${_valid_sml/CONTINUE/FORBIDDEN_OP}"; post_execution_hook SUCCESS 0 200 ) >/dev/null 2>&1 || _sml2e_rc=$?
+if [ "$_sml2a_rc" -eq 17 ] && [ "$_sml2b_rc" -eq 0 ] && [ -z "$_sml2b_out" ] \
+   && [ "$_sml2c_rc" -eq 13 ] && [ "$_sml2d_rc" -eq 17 ] && [ "$_sml2e_rc" -eq 17 ]; then
+  record_pass "EX-SML-02" "HOOK" "sml-gate enforces subject_token, NORMALIZE_CRLF=0 & BLOCK_TRANSITIONS validation"
+else
+  record_fail "EX-SML-02" "HOOK" "sml-gate hardening checks" "a=$_sml2a_rc b=$_sml2b_rc:${_sml2b_out} c=$_sml2c_rc d=$_sml2d_rc e=$_sml2e_rc"
+fi
+
+# EX-SE-04: Post-rotation metadata preservation & bounded integer overflow rejection (rc=15)
+_se4_w="${TEST_WORK}/session_rot_meta"
+mkdir -p "${_se4_w}/bash4llm.d/tmp/run" "${_se4_w}/fake-home"
+chmod 700 "$_se4_w" "${_se4_w}/bash4llm.d" "${_se4_w}/bash4llm.d/tmp" "${_se4_w}/bash4llm.d/tmp/run" "${_se4_w}/fake-home"
+_se4_res="$(
+  _unset_b4l_env
+  export HOME="${_se4_w}/fake-home" BASH4LLM_DIR="${_se4_w}/bash4llm.d" BASH4LLM_EXTRAS_DIR="$EXTRAS_DIR"
+  export BASH4LLM_VAULT_ENABLED=0 BASH4LLM_SOURCE_ONLY=1
+  export BASH4LLM_SESSION_SEGMENT_MAX_BYTES=10 BASH4LLM_SESSION_DEDUP_ENABLED=0
+  # shellcheck source=/dev/null
+  source "$CORE_PATH"
+  # shellcheck source=/dev/null
+  source "${EXTRAS_DIR}/session/session-engine.sh"
+  session_engine_append "rot1" "user" "hello world long msg" "{}" >/dev/null 2>&1 || exit 1
+  jq -e '.msg_count == 1 and (.last_ts | length > 0)' "${_se4_w}/bash4llm.d/config/ui_state/threads/rot1.json" >/dev/null 2>&1 || exit 1
+  ovf_rc=0
+  session_engine_build_window "rot1" 0 "9223372036854775808" "${_se4_w}/win.json" >/dev/null 2>&1 || ovf_rc=$?
+  [ "$ovf_rc" -eq 15 ] || exit 1
+  printf 'SE4_OK'
+)" || _se4_res="__ERR__"
+if [ "$_se4_res" = "SE4_OK" ]; then
+  record_pass "EX-SE-04" "SESSION" "session-engine preserves post-rotation metadata & rejects integer overflow (rc=15)"
+else
+  record_fail "EX-SE-04" "SESSION" "session-engine rotation/overflow" "got=${_se4_res}"
+fi
+
+# EX-GM-01: tools/generate-manifest.sh refuses key inside EXTRAS_DIR & preserves clean state on missing key
+_gm_tool="${ROOT_DIR}/tools/generate-manifest.sh"
+if [ -f "$_gm_tool" ]; then
+  _gm_w="${TEST_WORK}/gen_manifest"
+  mkdir -p "${_gm_w}/ext"
+  chmod 700 "$_gm_w" "${_gm_w}/ext"
+  printf 'x\n' > "${_gm_w}/ext/a.sh"
+  chmod 600 "${_gm_w}/ext/a.sh"
+  _gm_in_rc=0
+  bash "$_gm_tool" --extras-dir "${_gm_w}/ext" --key "${_gm_w}/ext/priv.pem" >/dev/null 2>&1 || _gm_in_rc=$?
+  _gm_miss_rc=0
+  bash "$_gm_tool" --extras-dir "${_gm_w}/ext" --key "${_gm_w}/missing.pem" >/dev/null 2>&1 || _gm_miss_rc=$?
+  _gm_nocl=0
+  [ ! -e "${_gm_w}/ext/manifest.sha256" ] && _gm_nocl=1
+
+  _gm_ossl_ok=0
+  _gm_cand=""
+  for _gm_cand in "$(type -P openssl 2>/dev/null || true)" "$(type -P eopenssl 2>/dev/null || true)" /usr/local/bin/eopenssl /usr/local/bin/eopenssl35 /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl /usr/local/bin/openssl; do
+    [ -n "$_gm_cand" ] && [ -x "$_gm_cand" ] && [ ! -d "$_gm_cand" ] || continue
+    if LC_ALL=C "$_gm_cand" genpkey -algorithm Ed25519 -out "${_gm_w}/probe.pem" >/dev/null 2>&1 \
+       && grep -q -- '-rawin' < <(LC_ALL=C "$_gm_cand" pkeyutl -help 2>&1); then
+      _gm_ossl_ok=1
+      rm -f -- "${_gm_w}/probe.pem" 2>/dev/null || true
+      break
+    fi
+    rm -f -- "${_gm_w}/probe.pem" 2>/dev/null || true
+  done
+
+  if [ "$_gm_in_rc" -eq 1 ] && [ "$_gm_miss_rc" -eq 1 ] && [ "$_gm_nocl" -eq 1 ]; then
+    if [ "$_gm_ossl_ok" -eq 1 ]; then
+      _gm_sign_rc=0
+      bash "$_gm_tool" --extras-dir "${_gm_w}/ext" --key "${_gm_w}/priv.pem" --generate-key >/dev/null 2>&1 || _gm_sign_rc=$?
+      if [ "$_gm_sign_rc" -eq 0 ] && [ -s "${_gm_w}/ext/manifest.sha256" ] && [ -s "${_gm_w}/ext/manifest.sha256.sig" ] && [ -s "${_gm_w}/ext/official-ed25519.pub" ]; then
+        record_pass "EX-GM-01" "MANIFEST" "generate-manifest.sh enforces key isolation, non-clobber & Ed25519 self-test"
+      else
+        record_fail "EX-GM-01" "MANIFEST" "generate-manifest.sh signing" "sign_rc=$_gm_sign_rc"
+      fi
+    else
+      record_pass "EX-GM-01a" "MANIFEST" "generate-manifest.sh enforces key isolation & non-clobber on missing key"
+      record_skip "EX-GM-01b" "MANIFEST" "generate-manifest.sh Ed25519 signing" "Ed25519-capable OpenSSL (-rawin) unavailable"
+    fi
+  else
+    record_fail "EX-GM-01" "MANIFEST" "generate-manifest.sh guards" "in_rc=$_gm_in_rc miss_rc=$_gm_miss_rc nocl=$_gm_nocl"
+  fi
+else
+  record_skip "EX-GM-01" "MANIFEST" "generate-manifest.sh checks" "tools/generate-manifest.sh not found"
+fi
+
+# EX-TUI-02: tui-repl.sh blocks dangling HISTFILE symlink & loads verified Session Engine
+_tui2_w="${TEST_WORK}/tui2"
+mkdir -p "${_tui2_w}/bash4llm.d/history" "${_tui2_w}/bash4llm.d/tmp/run" "${_tui2_w}/fake-home"
+chmod 700 "$_tui2_w" "${_tui2_w}/bash4llm.d" "${_tui2_w}/bash4llm.d/history" "${_tui2_w}/bash4llm.d/tmp" "${_tui2_w}/bash4llm.d/tmp/run" "${_tui2_w}/fake-home"
+_tui2_sym_rc=0
+if ln -s "${_tui2_w}/SYMLINK_TARGET" "${_tui2_w}/bash4llm.d/history/tui_history" 2>/dev/null; then
+  (
+    _unset_b4l_env
+    export HOME="${_tui2_w}/fake-home" BASH4LLM_DIR="${_tui2_w}/bash4llm.d" BASH4LLM_EXTRAS_DIR="$EXTRAS_DIR"
+    export BASH4LLM_CORE_SCRIPT="$CORE_PATH" BASH4LLM_VAULT_ENABLED=0 B4L_TUI_SOURCE_ONLY=1 BASH4LLM_SESSION_ENGINE=off
+    # shellcheck source=/dev/null
+    source "${EXTRAS_DIR}/chat/tui-repl.sh"
+  ) >/dev/null 2>&1 || _tui2_sym_rc=$?
+  rm -f -- "${_tui2_w}/bash4llm.d/history/tui_history" 2>/dev/null || true
+else
+  _tui2_sym_rc=17
+fi
+
+_tui2_se_ok="skip"
+if [ -f "${ROOT_DIR}/tools/generate-manifest.sh" ]; then
+  _tui2_ossl=""
+  for _gm_cand in "$(type -P openssl 2>/dev/null || true)" "$(type -P eopenssl 2>/dev/null || true)" /usr/local/bin/eopenssl /usr/local/bin/eopenssl35 /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl /usr/local/bin/openssl; do
+    [ -n "$_gm_cand" ] && [ -x "$_gm_cand" ] && [ ! -d "$_gm_cand" ] || continue
+    if LC_ALL=C "$_gm_cand" genpkey -algorithm Ed25519 -out "${_tui2_w}/probe.pem" >/dev/null 2>&1 \
+       && grep -q -- '-rawin' < <(LC_ALL=C "$_gm_cand" pkeyutl -help 2>&1); then
+      _tui2_ossl="$_gm_cand"
+      rm -f -- "${_tui2_w}/probe.pem" 2>/dev/null || true
+      break
+    fi
+    rm -f -- "${_tui2_w}/probe.pem" 2>/dev/null || true
+  done
+  if [ -n "$_tui2_ossl" ]; then
+    mkdir -p "${_tui2_w}/ext"
+    chmod 700 "${_tui2_w}/ext"
+    cp -R -P "${EXTRAS_DIR}/." "${_tui2_w}/ext/"
+    chmod -R go-rwx -- "${_tui2_w}/ext"
+    if bash "${ROOT_DIR}/tools/generate-manifest.sh" --extras-dir "${_tui2_w}/ext" --key "${_tui2_w}/priv.pem" --generate-key >/dev/null 2>&1; then
+      _tui2_se_out="$(
+        _unset_b4l_env
+        export HOME="${_tui2_w}/fake-home" BASH4LLM_DIR="${_tui2_w}/bash4llm.d" BASH4LLM_EXTRAS_DIR="${_tui2_w}/ext"
+        export BASH4LLM_CORE_SCRIPT="$CORE_PATH" BASH4LLM_VAULT_ENABLED=0 B4L_TUI_SOURCE_ONLY=1 BASH4LLM_SESSION_ENGINE=on
+        # shellcheck source=/dev/null
+        source "${_tui2_w}/ext/chat/tui-repl.sh"
+        type session_engine_build_window >/dev/null 2>&1 && printf 'TUI_SE_OK'
+      )" || _tui2_se_out="ERR"
+      if [ "$_tui2_se_out" = "TUI_SE_OK" ]; then
+        _tui2_se_ok="ok"
+      else
+        _tui2_se_ok="fail:${_tui2_se_out}"
+      fi
+    else
+      _tui2_se_ok="fail:manifest"
+    fi
+  fi
+fi
+
+if [ "$_tui2_sym_rc" -eq 17 ] && [ ! -e "${_tui2_w}/SYMLINK_TARGET" ]; then
+  if [ "$_tui2_se_ok" = "ok" ]; then
+    record_pass "EX-TUI-02" "TUI" "tui-repl.sh blocks dangling HISTFILE symlink (rc=17) & loads verified Session Engine"
+  elif [ "$_tui2_se_ok" = "skip" ]; then
+    record_pass "EX-TUI-02a" "TUI" "tui-repl.sh blocks dangling HISTFILE symlink without target creation (rc=17)"
+    record_skip "EX-TUI-02b" "TUI" "tui-repl.sh Session Engine verification" "Ed25519-capable OpenSSL (-rawin) unavailable"
+  else
+    record_fail "EX-TUI-02" "TUI" "tui-repl.sh Session Engine verification" "state=$_tui2_se_ok"
+  fi
+else
+  record_fail "EX-TUI-02" "TUI" "tui-repl.sh dangling HISTFILE symlink" "sym_rc=$_tui2_sym_rc target_exists=$([ -e "${_tui2_w}/SYMLINK_TARGET" ] && echo 1 || echo 0)"
+fi
+
+# EX-GUI-02: Syntax check of gui-py/static/app.js via node --check (if node available)
+_node_bin="$(type -P node 2>/dev/null || true)"
+if [ -n "$_node_bin" ] && [ -f "${EXTRAS_DIR}/gui-py/static/app.js" ]; then
+  if "$_node_bin" --check "${EXTRAS_DIR}/gui-py/static/app.js" >/dev/null 2>&1; then
+    record_pass "EX-GUI-02" "GUI" "gui-py/static/app.js passes node --check syntax validation"
+  else
+    record_fail "EX-GUI-02" "GUI" "gui-py/static/app.js syntax validation" "node --check failed"
+  fi
+else
+  record_skip "EX-GUI-02" "GUI" "gui-py/static/app.js syntax validation" "node unavailable in PATH"
 fi
 
 # =============================================================================
