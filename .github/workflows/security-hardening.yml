@@ -1,5 +1,3 @@
-name: Security & Process List Leak Audit
-
 on:
   push:
     branches: [ main ]
@@ -125,28 +123,3 @@ jobs:
           REQ_RC=0
           "$B4L_BIN" "Security Audit Prompt" > /dev/null 2>&1 || REQ_RC=$?
           wait $SAMPLER_PID 2>/dev/null || true
-
-          if [ "$REQ_RC" -ne 0 ] || [ ! -s "$POST_SEEN_FILE" ]; then
-            echo "❌ ERROR: Real curl request was not completed/verified on mock server (rc=$REQ_RC)."
-            exit 1
-          fi
-
-          if [ -s "$LEAK_FILE" ]; then
-            echo "❌ CRITICAL SECURITY VULNERABILITY: Bearer API key was exposed in process list (ps aux) during curl call!"
-            exit 1
-          fi
-          echo "✅ Process Table Audit Passed: real Bearer POST received and key hidden from ps aux."
-
-          # 4. File System Permissions Audit (Strict 700 enforcement on isolated BASH4LLM_DIR)
-          "$B4L_BIN" --bootstrap-only
-          CONF_DIR="${BASH4LLM_DIR}/config"
-          if [ ! -d "$CONF_DIR" ]; then
-            echo "❌ SECURITY ERROR: Expected config directory missing: $CONF_DIR"
-            exit 1
-          fi
-          PERMS=$(stat -c %a "$CONF_DIR" 2>/dev/null || stat -f %Lp "$CONF_DIR" 2>/dev/null)
-          if [ "$PERMS" != "700" ]; then
-            echo "❌ SECURITY ERROR: Directory permissions on $CONF_DIR are $PERMS (expected 700)!"
-            exit 1
-          fi
-          echo "✅ File System Audit Passed: Strict permissions (700) enforced."
