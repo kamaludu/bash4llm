@@ -163,7 +163,7 @@ call_api_gemini() {
           choices: [{
             index: 0,
             message: {role: "assistant", content: $txt},
-            finish_reason: ((.candidates[0]?.finishReason // "stop") | ascii_downcase)
+            finish_reason: (if (.candidates[0]?.finishReason | type) == "string" then (.candidates[0].finishReason | ascii_downcase) else "stop" end)
           }]
         } + (if (.usageMetadata | type) == "object" then {
           usage: {
@@ -311,7 +311,7 @@ call_api_streaming_gemini() {
                (.outputs[]?.content?.parts[]?.text? | select(type == "string"))] | join("")
             ) | join(""))
           },
-          finish_reason: (($last.candidates[0]?.finishReason // "stop") | ascii_downcase)
+          finish_reason: (if ($last.candidates[0]?.finishReason | type) == "string" then ($last.candidates[0].finishReason | ascii_downcase) else "stop" end)
         }]
       } + (if ($last.usageMetadata | type) == "object" then {
         usage: {
@@ -394,7 +394,10 @@ refresh_models_gemini() {
     */v1beta|*/v1) api_base="$clean_url" ;;
     *)             api_base="${clean_url}/v1beta" ;;
   esac
-  api_url="${api_base}/models?pageSize=${MAX_MODELS:-200}"
+  local _gm_ps="${MAX_MODELS:-200}"
+  [[ "$_gm_ps" =~ ^[1-9][0-9]{0,6}$ ]] || _gm_ps=200
+  [ "$((10#$_gm_ps))" -gt 1000 ] && _gm_ps=1000
+  api_url="${api_base}/models?pageSize=$((10#$_gm_ps))"
   if ! _validate_provider_url "$api_url"; then
     log_error "SEC" "Rejected disallowed Gemini models URL (D1)"
     return "${BASH4LLM_ERR_SEC:-17}"
@@ -421,7 +424,7 @@ refresh_models_gemini() {
       select(.supportedGenerationMethods | index("generateContent") != null)
     else . end |
     (.name // empty) | select(type == "string")
-  ' "$out" | awk 'NF{print}' | sed -E 's/^[[:space:]]+//;s/[[:space:]]+$//;s/^models\///' | sort -u > "$tmp_parsed" 2>/dev/null || true
+  ' "$out" | LC_ALL=C awk 'NF{print}' | LC_ALL=C sed -E 's/^[[:space:]]+//;s/[[:space:]]+$//;s/^models\///' | LC_ALL=C sort -u > "$tmp_parsed" 2>/dev/null || true
 
   tmp_trim="$tmpd/parsed_trimmed.txt"
   awk -v M="${MAX_MODELS:-200}" '
