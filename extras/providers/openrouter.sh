@@ -185,14 +185,14 @@ refresh_models_openrouter() {
       (if type == "object" and has("data") and (.data | type) == "array" then .data
        elif type == "array" then . else [] end) |
       .[] | select(type == "object" and (.id | type) == "string" and (.id | length > 0)) |
-      select((.id | endswith(":free")) or ((.pricing | type) == "object" and .pricing.prompt == "0" and .pricing.completion == "0")) |
+      select((.id | endswith(":free")) or ((.pricing | type) == "object" and (.pricing.prompt == "0" or .pricing.prompt == "0.0") and (.pricing.completion == "0" or .pricing.completion == "0.0"))) |
       .id
     ' "$out" 2>/dev/null
     _run_clean_env jq -r '
       (if type == "object" and has("data") and (.data | type) == "array" then .data
        elif type == "array" then . else [] end) |
       .[] | select(type == "object" and (.id | type) == "string" and (.id | length > 0)) |
-      select((.id | endswith(":free") | not) and (((.pricing | type) != "object") or .pricing.prompt != "0" or .pricing.completion != "0")) |
+      select((.id | endswith(":free") | not) and (((.pricing | type) != "object") or (.pricing.prompt != "0" and .pricing.prompt != "0.0") or (.pricing.completion != "0" and .pricing.completion != "0.0"))) |
       .id
     ' "$out" 2>/dev/null
   } | LC_ALL=C awk -v M="${MAX_MODELS:-200}" '
