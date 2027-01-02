@@ -9968,17 +9968,47 @@ while [ $# -gt 0 ]; do
           log_error "SEC" "Help file failed security or readability check: $help_file"
           exit "${BASH4LLM_ERR_SEC:-17}"
         fi
-        if [ -z "${C_BCYAN:-}" ]; then
-          cat "$help_file"
-        else
-          sed \
-            -e "s/^\([A-Za-z][A-Za-z[:blank:]&]*:\)/${C_BCYAN}\1${C_RST}/" \
-            -e "s/\(--[a-zA-Z0-9-][a-zA-Z0-9-]*\)/${C_BGREEN}\1${C_RST}/g" \
-            -e "s/\([[:blank:],]\)\(-[a-zA-Z0-9]\)/\1${C_BGREEN}\2${C_RST}/g" \
-            -e "s/\(<[a-zA-Z0-9_]\{1,\}>\)/${C_YELLOW}\1${C_RST}/g" \
-            -e "s/\`\([^\`]*\)\`/${C_BYELLOW}\1${C_RST}/g" \
-            "$help_file"
+        if [ -z "${BASH4LLM_TMPDIR:-}" ]; then
+          log_error "SEC" "BASH4LLM_TMPDIR is unset; cannot stage help file"
+          exit "${BASH4LLM_ERR_SEC:-17}"
         fi
+        if [ ! -d "$BASH4LLM_TMPDIR" ]; then
+          if is_truthy "${DRY_RUN:-0}"; then
+            log_error "SEC" "BASH4LLM_TMPDIR unavailable for staging help file under --dry-run"
+            exit "${BASH4LLM_ERR_SEC:-17}"
+          fi
+          safe_mkdir "$BASH4LLM_TMPDIR" 700 || exit $?
+        fi
+        if [ -L "${BASH4LLM_TMPDIR%/}" ] || [ ! -d "$BASH4LLM_TMPDIR" ] || [ ! -w "$BASH4LLM_TMPDIR" ]; then
+          log_error "SEC" "BASH4LLM_TMPDIR unavailable or unsafe for staging help file"
+          exit "${BASH4LLM_ERR_SEC:-17}"
+        fi
+        (
+          help_staged=""
+          trap '[ -n "${help_staged:-}" ] && [ ! -L "$help_staged" ] && rm -f -- "$help_staged" 2>/dev/null || true' EXIT
+          trap '[ -n "${help_staged:-}" ] && [ ! -L "$help_staged" ] && rm -f -- "$help_staged" 2>/dev/null || true; exit 130' INT
+          trap '[ -n "${help_staged:-}" ] && [ ! -L "$help_staged" ] && rm -f -- "$help_staged" 2>/dev/null || true; exit 143' TERM
+          help_staged="$( ( umask 077; mktemp "${BASH4LLM_TMPDIR%/}/.staged.help.XXXXXX" ) 2>/dev/null || true )"
+          if [ -z "$help_staged" ] || ! _safe_copy_regular_file "$help_file" "$help_staged" || [ -L "$help_staged" ] || [ ! -f "$help_staged" ]; then
+            log_error "SEC" "Failed to stage help file safely: $help_file"
+            exit "${BASH4LLM_ERR_SEC:-17}"
+          fi
+          if ! verify_module_integrity "$help_staged" "vendor" "docs/help.txt"; then
+            log_error "SEC" "Help file failed integrity or Ed25519 signature check: $help_file"
+            exit "${BASH4LLM_ERR_SEC:-17}"
+          fi
+          if [ -z "${C_BCYAN:-}" ]; then
+            cat -- "$help_staged"
+          else
+            sed \
+              -e "s/^\([A-Za-z][A-Za-z[:blank:]&]*:\)/${C_BCYAN}\1${C_RST}/" \
+              -e "s/\(--[a-zA-Z0-9-][a-zA-Z0-9-]*\)/${C_BGREEN}\1${C_RST}/g" \
+              -e "s/\([[:blank:],]\)\(-[a-zA-Z0-9]\)/\1${C_BGREEN}\2${C_RST}/g" \
+              -e "s/\(<[a-zA-Z0-9_]\{1,\}>\)/${C_YELLOW}\1${C_RST}/g" \
+              -e "s/\`\([^\`]*\)\`/${C_BYELLOW}\1${C_RST}/g" \
+              -- "$help_staged"
+          fi
+        ) || exit $?
       else
         printf 'Help file not found: %s\n' "$help_file" >&2
       fi
