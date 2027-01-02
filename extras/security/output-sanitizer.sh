@@ -93,8 +93,8 @@ sanitize_stream() {
           return 2
         fi
         val="$2"
-        if [[ ! "$val" =~ ^[1-9][0-9]*$ ]]; then
-          printf 'output-sanitizer: ERROR: invalid --max-bytes value: %s\n' "$val" >&2
+        if [[ ! "$val" =~ ^[1-9][0-9]{0,11}$ ]] || [ "$((10#$val))" -gt 104857600 ]; then
+          printf 'output-sanitizer: ERROR: invalid --max-bytes value (expected integer 1..104857600): %s\n' "$val" >&2
           return 15
         fi
         max_bytes="$((10#$val))"
@@ -102,8 +102,8 @@ sanitize_stream() {
         ;;
       --max-bytes=*)
         val="${opt#--max-bytes=}"
-        if [[ ! "$val" =~ ^[1-9][0-9]*$ ]]; then
-          printf 'output-sanitizer: ERROR: invalid --max-bytes value: %s\n' "$val" >&2
+        if [[ ! "$val" =~ ^[1-9][0-9]{0,11}$ ]] || [ "$((10#$val))" -gt 104857600 ]; then
+          printf 'output-sanitizer: ERROR: invalid --max-bytes value (expected integer 1..104857600): %s\n' "$val" >&2
           return 15
         fi
         max_bytes="$((10#$val))"
@@ -248,6 +248,39 @@ function redact_bearer(s,   out, rest, mstart, mlen, bpos, blen, ok, ch) {
   return out rest
 }
 
+function redact_basic(s,   out, rest, mstart, mlen, bpos, blen, ok, ch) {
+  out = ""
+  rest = s
+  while (match(rest, /[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn][ \t]*:[ \t]*[Bb][Aa][Ss][Ii][Cc][ \t]+/)) {
+    mstart = RSTART
+    mlen = RLENGTH
+    ok = 1
+    if (mstart > 1 && is_ident(substr(rest, mstart - 1, 1))) ok = 0
+    bpos = mstart + mlen
+    blen = 0
+    if (ok) {
+      if (substr(rest, bpos, 9) == "[REDACTED") ok = 0
+      else {
+        while (bpos + blen <= length(rest)) {
+          ch = substr(rest, bpos + blen, 1)
+          if (ch ~ /^[A-Za-z0-9+\/=_-]$/) blen++
+          else break
+        }
+        if (blen < 8) ok = 0
+      }
+    }
+    if (ok) {
+      out = out substr(rest, 1, bpos - 1) "[REDACTED:BASIC_AUTH]"
+      rest = substr(rest, bpos + blen)
+      cnt_secrets++
+    } else {
+      out = out substr(rest, 1, mstart + mlen - 1)
+      rest = substr(rest, mstart + mlen)
+    }
+  }
+  return out rest
+}
+
 function redact_url_userinfo(s,   out, rest, mstart, mlen, apos, i, n, ch, colon_pos, at_pos, user, pass) {
   out = ""
   rest = s
@@ -273,6 +306,14 @@ function redact_url_userinfo(s,   out, rest, mstart, mlen, apos, i, n, ch, colon
         cnt_secrets++
         continue
       }
+    } else if (at_pos > apos && colon_pos == 0) {
+      user = substr(rest, apos, at_pos - apos)
+      if (length(user) >= 12 && substr(user, 1, 9) != "[REDACTED") {
+        out = out substr(rest, 1, apos - 1) "[REDACTED:URL_SECRET]@"
+        rest = substr(rest, at_pos + 1)
+        cnt_secrets++
+        continue
+      }
     }
     out = out substr(rest, 1, mstart + mlen - 1)
     rest = substr(rest, mstart + mlen)
@@ -282,6 +323,7 @@ function redact_url_userinfo(s,   out, rest, mstart, mlen, apos, i, n, ch, colon
 
 function is_secret_kv_name(name,   low) {
   low = tolower(name)
+  gsub(/-/, "_", low)
   if (low ~ /^(api_key|apikey|secret|secret_key|access_key|auth_token|access_token|refresh_token|bearer_token|client_secret|private_key|password|passwd|token|subject_token|id_token|device_code|code_verifier)$/) return 1
   if (low ~ /_(api_key|apikey|secret_key|access_key|auth_token|access_token|refresh_token|bearer_token|session_token|oauth_token|private_key|password|passwd|secret|subject_token|id_token|device_code|code_verifier)$/) return 1
   return 0
@@ -290,7 +332,7 @@ function is_secret_kv_name(name,   low) {
 function redact_kv(s,   out, rest, mstart, mlen, ident, pos, n, qk, delim, qv, vstart, vend, val, ch, ok) {
   out = ""
   rest = s
-  while (match(rest, /[A-Za-z_][A-Za-z0-9_]*/)) {
+  while (match(rest, /[A-Za-z_][A-Za-z0-9_-]*/)) {
     mstart = RSTART
     mlen = RLENGTH
     ident = substr(rest, mstart, mlen)
@@ -330,9 +372,10 @@ function redact_kv(s,   out, rest, mstart, mlen, ident, pos, n, qk, delim, qv, v
     while (vend <= n) {
       ch = substr(rest, vend, 1)
       if (qv != "") {
+        if (ch == "\\" && vend < n) { vend += 2; continue }
         if (ch == qv) break
       } else {
-        if (ch == sq || ch == "]" || ch ~ /^[ \t",;)}]$/) break
+        if (ch == sq || ch == "]" || ch == "\r" || ch ~ /^[ \t",;)}]$/) break
       }
       vend++
     }
@@ -408,6 +451,7 @@ function redact_line(s) {
   s = redact_prefixed(s, "[rs]k_(live|test)_", "[0-9A-Za-z]", 16, 0, "[REDACTED:STRIPE_KEY]")
   s = redact_jwt(s)
   s = redact_bearer(s)
+  s = redact_basic(s)
   s = redact_url_userinfo(s)
   s = redact_kv(s)
   return s
@@ -661,6 +705,10 @@ END {
     ps=("${PIPESTATUS[@]}")
   fi
 
+  # Preserve awk exit 15 (--max-bytes) when early exit causes SIGPIPE upstream
+  if [ "${ps[1]:-1}" -eq 15 ]; then
+    return 15
+  fi
   if [ "${ps[0]:-1}" -ne 0 ]; then
     return "${ps[0]:-15}"
   fi
